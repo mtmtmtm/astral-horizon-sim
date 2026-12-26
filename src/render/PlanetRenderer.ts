@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, Vec3 } from '../core/types.ts';
 
@@ -104,282 +105,424 @@ function disposeObject(root: THREE.Object3D): void {
   });
 }
 
-const ATMOS_VERT = /* glsl */ `
-varying vec3 vWorldPos;
-varying vec3 vNormalW;
+// One periodic noise volume shared by all worlds. RGB holds central differences,
+// alpha holds the scalar field. Hardware mip filtering keeps grain stable in orbit.
+function makeNoiseVolume(): THREE.Data3DTexture {
+  const size = 64;
+  const data = new Uint8Array(size ** 3 * 4);
+  let seed = 0x19a35e;
+  for (let i = 3; i < data.length; i += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    data[i] = seed >>> 24;
+  }
+  const offset = (x: number, y: number, z: number) =>
+    4 * ((x & 63) + ((y & 63) << 6) + ((z & 63) << 12));
+  const sample = (x: number, y: number, z: number) => data[offset(x, y, z) + 3];
+  for (let z = 0; z < size; z++) {
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = offset(x, y, z);
+        data[i] = (255 + sample(x + 1, y, z) - sample(x - 1, y, z)) / 2;
+        data[i + 1] = (255 + sample(x, y + 1, z) - sample(x, y - 1, z)) / 2;
+        data[i + 2] = (255 + sample(x, y, z + 1) - sample(x, y, z - 1)) / 2;
+      }
+    }
+  }
+  const volume = new THREE.Data3DTexture(data, size, size, size);
+  volume.wrapS = volume.wrapT = volume.wrapR = THREE.RepeatWrapping;
+  volume.magFilter = THREE.LinearFilter;
+  volume.minFilter = THREE.LinearMipmapLinearFilter;
+  volume.generateMipmaps = true;
+  volume.needsUpdate = true;
+  return volume;
+}
+
+const VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
+varying vec3 vEyePos;
+varying vec3 vPlanet;
+#ifdef SURFACE
+  attribute vec3 aPlanet;
+  attribute float aHeight;
+  uniform float uSea;
+  varying vec3 vBase;
+  varying vec3 vNormal;
+  varying float vHeight;
+#endif
 void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
-  gl_Position = projectionMatrix * viewMatrix * wp;
+  vec3 pos = position;
+  #ifdef SURFACE
+    vPlanet = aPlanet;
+    vHeight = aHeight;
+    vBase = color;
+    vNormal = normal;
+    #ifdef WATER
+      // Raise the same patch to sea level, retaining the skirt drop.
+      vec3 delta = normalize(aPlanet) * (uSea - aHeight);
+      pos += delta;
+      vPlanet += delta;
+    #endif
+  #elif defined(DECK)
+    vPlanet = position;
+  #else
+    vPlanet = mat3(modelMatrix) * position;
+  #endif
+  vEyePos = (modelMatrix * vec4(pos, 1.0)).xyz;
+  gl_Position = projectionMatrix * viewMatrix * vec4(vEyePos, 1.0);
+  #include <logdepthbuf_vertex>
 }
 `;
 
-const ATMOS_FRAG = /* glsl */ `
-uniform vec3 uSunDir;
+const FRAGMENT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_fragment>
+varying vec3 vEyePos;
+varying vec3 vPlanet;
+uniform sampler3D uNoise;
+uniform vec3 uSunDir, uStar, uAtmoColor, uSunsetColor;
+uniform float uTime, uSeed, uRadius, uDensity, uScaleHeight;
+
+vec4 field(vec3 p) {
+  return texture(uNoise, (p + uSeed) / 64.0) - 0.5;
+}
+float noise3(vec3 p) { return field(p).a; }
+float dusk(float sun) { return exp(-56.0 * sun * sun); }
+vec3 sunlight(float sun) {
+  return mix(uStar, uSunsetColor, dusk(sun) * min(1.0, uDensity) * 0.87);
+}
+vec3 airlight(vec3 col, vec3 up, float sun) {
+  float grazing = 1.0 - saturate(dot(up, normalize(-vEyePos)));
+  float distanceFog = 1.0 - exp(-length(vEyePos) / max(1.0, uScaleHeight * 2.8));
+  float amount = distanceFog * (0.028 + 0.6 * pow4(grazing)) * min(1.3, uDensity);
+  vec3 haze = uAtmoColor * (0.01 + 0.85 * smoothstep(-0.23, 0.42, sun));
+  return mix(col, haze + uSunsetColor * dusk(sun) * 0.75, amount);
+}
+`;
+
+const OUTPUT = /* glsl */ `
+  #include <logdepthbuf_fragment>
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+const TERRAIN_FRAG = FRAGMENT + /* glsl */ `
+varying vec3 vBase;
+varying vec3 vNormal;
+varying float vHeight;
+uniform float uAmplitude, uSea;
+uniform bool uCities, uVolcanic, uGlints, uGas;
+uniform vec3 uPad;
+
+// Surface gradients from three orthogonal sections of the noise volume.
+vec4 triplanar(vec3 p, vec3 n) {
+  vec3 w = n * n;
+  w *= w;
+  w /= dot(w, vec3(1.0));
+  vec4 a = field(vec3(p.yz, 6.5));
+  vec4 b = field(vec3(p.zx, 21.5));
+  vec4 c = field(vec3(p.xy, 44.5));
+  return w.x * vec4(0.0, a.xy, a.w) + w.y * vec4(b.y, 0.0, b.x, b.w)
+       + w.z * vec4(c.xy, 0.0, c.w);
+}
+
+float streets(vec3 p, vec3 up) {
+  // Exclude the direction normal to the local ground from the street grid.
+  vec3 cell = p / 32.0 + field(p * 0.004).xyz * 0.65;
+  vec3 width = max(fwidth(cell), vec3(0.001));
+  vec3 lines = 1.0 - smoothstep(vec3(0.022), vec3(0.045) + width * 0.48,
+                               abs(fract(cell + 0.5) - 0.5));
+  lines *= (1.0 - up * up) / (1.0 + 6.0 * width);
+  float grid = max3(lines);
+  float blocks = noise3(p * 0.12);
+  float city = noise3(p * 0.006) + noise3(p * 0.019) * 0.44;
+  float cluster = smoothstep(0.11, 0.33, city + 0.21 * blocks);
+  return cluster * (0.025 + grid * 0.8 + smoothstep(0.062, 0.34, blocks) * 3.5);
+}
+
+void main() {
+  vec3 up = normalize(vPlanet);
+  vec3 eye = normalize(-vEyePos);
+  vec3 n = normalize(vNormal);
+  float sun = dot(up, uSunDir);
+  float day = smoothstep(-0.055, 0.09, sun);
+  float cliff = smoothstep(0.012, 0.17, 1.0 - dot(n, up));
+  float elevation = vHeight / max(uAmplitude, 1.0);
+  vec3 albedo = vBase;
+  vec3 emission = vec3(0.0);
+
+  if (uGas) {
+    float swirl = noise3(up * 11.0 + uTime * 0.003);
+    float bands = sin(up.y * 135.0 + swirl * 3.0 + noise3(up * 48.0));
+    albedo *= 1.0 + 0.09 * bands + 0.1 * swirl;
+  } else {
+    vec4 rock = field(vPlanet * 0.31);
+    vec4 grain = triplanar(vPlanet * 5.3, n) + 0.56 * triplanar(vPlanet * 37.0, n);
+    float broad = noise3(vPlanet * 0.028);
+    vec3 bump = rock.xyz * 0.26 + grain.xyz * (0.34 + 0.35 * cliff);
+    n = normalize(n - bump + n * dot(n, bump));
+    float strata = vHeight * 2.6 + broad * 6.0 + rock.a * 1.7;
+    float layers = sin(strata) * (1.0 - smoothstep(0.8, 3.0, fwidth(strata)));
+    vec3 stone = mix(albedo, vec3(dot(albedo, vec3(0.3, 0.6, 0.1))), 0.4);
+    albedo = mix(albedo * 1.04, stone * (0.62 + 0.16 * layers), cliff);
+    albedo *= 1.0 + 0.32 * broad + 0.22 * rock.a + 0.31 * grain.a;
+
+    if (uCities) {
+      float lowland = smoothstep(0.0, 1.6, vHeight - uSea)
+                    * (1.0 - smoothstep(0.13, 0.28, elevation)) * (1.0 - cliff);
+      lowland *= smoothstep(0.03, 0.055, length(up - uPad));
+      float night = 1.0 - smoothstep(-0.24, -0.025, sun);
+      emission = vec3(1.0, 0.52, 0.145) * streets(vPlanet, up) * night * lowland;
+    }
+    if (uVolcanic) {
+      float basin = 1.0 - smoothstep(-0.31, -0.065, elevation);
+      float fault = abs(noise3(vPlanet * 0.014) + broad * 0.34 + rock.a * 0.07);
+      float core = 1.0 - smoothstep(0.004, 0.035, fault);
+      float heat = 0.93 + 0.07 * sin(1.7 * uTime + broad * 13.0);
+      emission = basin * heat * (vec3(0.9, 0.065, 0.004) * exp(-12.0 * fault)
+               + vec3(5.2, 1.18, 0.065) * core);
+    }
+    if (uGlints) {
+      vec3 h = normalize(eye + uSunDir);
+      float facet = pow(saturate(dot(n, h)), 245.0);
+      float sparkle = smoothstep(0.12, 0.35, rock.a + grain.a);
+      emission = day * vec3(0.77, 0.91, 1.0) * facet * (0.22 + 2.4 * sparkle);
+    }
+  }
+  float diffuse = max(0.0, dot(n, uSunDir)) * day;
+  vec3 bounce = vec3(0.012, 0.016, 0.028) + uAtmoColor * min(1.0, uDensity)
+              * (0.013 + 0.16 * smoothstep(-0.18, 0.45, sun)) * (1.0 - cliff * 0.52);
+  vec3 col = albedo * (bounce + sunlight(sun) * diffuse * 1.18) + emission;
+  gl_FragColor = vec4(airlight(col, up, sun), 1.0);
+` + OUTPUT;
+
+const OCEAN_FRAG = FRAGMENT + /* glsl */ `
+varying float vHeight;
+uniform float uSea, uAmplitude;
+uniform vec3 uOceanColor, uDeepColor;
+void main() {
+  vec3 up = normalize(vPlanet);
+  vec3 eye = normalize(-vEyePos);
+  vec3 wind = vec3(0.71, -0.27, 0.46) * uTime;
+  vec3 ripple = field(vPlanet * 0.14 + wind * 0.42).xyz * 0.15
+              + field(vPlanet * 1.45 - wind).xyz * 0.24
+              + field(vPlanet * 5.8 + wind.yzx * 1.8).xyz * 0.11;
+  vec3 n = normalize(up + ripple);
+  float sun = dot(up, uSunDir);
+  float light = smoothstep(-0.07, 0.16, sun);
+  float depth = max(0.0, uSea - vHeight);
+  float shallow = exp(-depth / max(1.0, uAmplitude * 0.13));
+  vec3 lagoon = uOceanColor * vec3(0.86, 1.46, 1.0);
+  vec3 water = mix(uDeepColor * 0.48, lagoon, shallow);
+  float fresnel = 0.025 + 0.975 * pow(1.0 - saturate(dot(n, eye)), 5.0);
+  vec3 sky = mix(uAtmoColor * uAtmoColor * 0.58, uAtmoColor + 0.17, fresnel);
+  sky = mix(sky, uSunsetColor, dusk(sun) * 0.83);
+  float nh = saturate(dot(n, normalize(uSunDir + eye)));
+  float path = pow(nh, 110.0) * 0.48 + pow(nh, 1650.0) * 6.8;
+  vec3 col = water * (0.028 + light * (0.17 + 0.84 * max(dot(n, uSunDir), 0.0)));
+  col = mix(col, sky * (0.012 + light), fresnel);
+  col += sunlight(sun) * path * light;
+  gl_FragColor = vec4(airlight(col, up, sun), 1.0);
+` + OUTPUT;
+
+// The shell's back face is also the sky dome. Integrate from the camera (or
+// entry point in space) to the exit, so there is no switch at the atmosphere top.
+const ATMOS_FRAG = FRAGMENT + /* glsl */ `
 uniform vec3 uPlanetCenter;
-uniform vec3 uAtmoColor;
-uniform vec3 uSunsetColor;
-uniform float uRadius;
 uniform float uAtmoRadius;
-uniform float uDensity;
-varying vec3 vWorldPos;
-varying vec3 vNormalW;
-
 void main() {
-  vec3 planetToFrag = vWorldPos - uPlanetCenter;
-  float r = length(planetToFrag);
-  vec3 n = planetToFrag / max(r, 1.0);
-  vec3 viewDir = normalize(vWorldPos);
-  float ndotl = dot(n, uSunDir);
-  float day = smoothstep(-0.18, 0.42, ndotl);
-  float night = 1.0 - smoothstep(-0.35, 0.08, ndotl);
-  float terminator = exp(-pow((ndotl - 0.02) * 4.2, 2.0));
-
-  float heightT = clamp((r - uRadius) / max(uAtmoRadius - uRadius, 1.0), 0.0, 1.0);
-  float limb = pow(1.0 - abs(dot(n, -viewDir)), 2.4);
-  float optical = pow(1.0 - heightT, 1.35) * (0.35 + limb * 1.15);
-
-  vec3 rayleigh = uAtmoColor * (0.55 + 0.85 * day);
-  vec3 sunset = uSunsetColor * terminator * 1.35;
-  vec3 col = rayleigh * optical + sunset * optical * 0.95;
-  col *= mix(0.08, 1.0, day);
-  col += uAtmoColor * 0.04 * (1.0 - night);
-
-  float alpha = clamp(optical * (0.42 + 0.5 * uDensity) * mix(0.18, 1.0, day + terminator * 0.6), 0.0, 0.92);
+  vec3 ray = normalize(vEyePos);
+  float mid = dot(uPlanetCenter, ray);
+  float h = length(cross(uPlanetCenter, ray));
+  float halfChord = sqrt(max(0.0, uAtmoRadius * uAtmoRadius - h * h));
+  float entry = max(mid - halfChord, 0.0);
+  float span = max(0.0, mid + halfChord - entry);
+  vec3 start = ray * entry - uPlanetCenter;
+  float mu = clamp(dot(ray, uSunDir), -1.0, 1.0);
+  float rayleigh = 0.75 * (1.0 + mu * mu);
+  const float g = 0.79;
+  float mie = (1.0 - g*g) / pow(1.0 + g*g - 2.0*g*mu, 1.5);
+  float stepSize = span / 8.0;
+  vec3 scatter = vec3(0.0);
+  float optical = 0.0;
+  float atmoHeight = uAtmoRadius - uRadius;
+  for (int i = 0; i < 8; i++) {
+    vec3 p = start + ray * ((float(i) + 0.5) * stepSize);
+    float r = length(p);
+    float height = max(0.0, r - uRadius);
+    float sun = dot(p / max(r, 1.0), uSunDir);
+    float density = exp(-height / (0.68 * uScaleHeight))
+                  * (1.0 - smoothstep(0.62, 1.0, height / atmoHeight));
+    float lit = smoothstep(-0.26, 0.19, sun + height / uRadius);
+    float amber = dusk(sun + 0.045);
+    vec3 tint = mix(uAtmoColor * uAtmoColor, uSunsetColor, amber);
+    vec3 glow = mix(uStar, uSunsetColor, amber);
+    float weight = density * stepSize / uScaleHeight;
+    scatter += weight * (lit * (tint * rayleigh * 0.66 + glow * mie * 0.064)
+                       + amber * uSunsetColor * 0.55 + uAtmoColor * 0.003);
+    optical += weight;
+  }
+  float depth = optical * min(1.65, uDensity);
+  float observerSun = dot(normalize(-uPlanetCenter), uSunDir);
+  float twilight = smoothstep(-0.94, -0.28, observerSun);
+  float alpha = (1.0 - exp(-3.9 * depth)) * mix(0.14, 1.0, twilight);
+  vec3 col = scatter / max(0.001, optical);
+  float horizon = 1.0 - exp(-0.52 * depth);
+  col *= 0.34 + 0.78 * horizon;
+  col += horizon * max3(col) * 0.13;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + OUTPUT;
 
-const SKY_VERT = /* glsl */ `
-varying vec3 vDir;
-void main() {
-  vDir = normalize(position);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
-
-const SKY_FRAG = /* glsl */ `
-uniform vec3 uSunDir;
-uniform vec3 uAtmoColor;
-uniform vec3 uSunsetColor;
-uniform float uInside;
-uniform float uDayFactor;
-varying vec3 vDir;
-
-void main() {
-  vec3 dir = normalize(vDir);
-  float mu = dot(dir, uSunDir);
-  float horizon = pow(1.0 - abs(dir.y) * 0.15, 1.0);
-  float zenith = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-  float sunGlow = pow(max(mu, 0.0), 8.0);
-  float sunsetBand = exp(-pow((mu - 0.05) * 3.4, 2.0)) * (1.0 - zenith * 0.35);
-
-  vec3 daySky = mix(uAtmoColor * 0.55, uAtmoColor * 1.15, zenith);
-  daySky += vec3(1.0, 0.92, 0.75) * sunGlow * 0.55;
-  daySky = mix(daySky, uSunsetColor, sunsetBand * 0.72);
-  vec3 nightSky = uAtmoColor * 0.04;
-  vec3 sky = mix(nightSky, daySky, uDayFactor);
-  float alpha = uInside * mix(0.18, 0.92, uDayFactor) * (0.55 + 0.45 * horizon);
-  gl_FragColor = vec4(sky, alpha);
-}
-`;
-
-const CLOUD_VERT = /* glsl */ `
-varying vec3 vLocal;
-varying vec3 vNormalW;
-varying vec3 vWorldPos;
-void main() {
-  vLocal = position;
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}
-`;
-
-const CLOUD_FRAG = /* glsl */ `
-uniform vec3 uSunDir;
-uniform vec3 uPlanetCenter;
+const CLOUD_FRAG = FRAGMENT + /* glsl */ `
 uniform vec3 uCloudColor;
 uniform float uCoverage;
-uniform float uTime;
-uniform float uSeed;
-varying vec3 vLocal;
-varying vec3 vNormalW;
-varying vec3 vWorldPos;
+uniform bool uGas;
 
-float hash(vec3 p) {
-  p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3) + uSeed * 0.00013);
-  p *= 17.0;
-  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+float cloudMass(vec3 p) {
+  return noise3(p) + 0.52 * noise3(p * 2.12) + 0.28 * noise3(p * 4.37);
 }
-
-float noise(vec3 x) {
-  vec3 i = floor(x);
-  vec3 f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x),
-        mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-    mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
-        mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
-    f.z);
-}
-
-float fbm(vec3 p) {
-  float s = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 5; i++) {
-    s += a * noise(p);
-    p = p * 2.07 + vec3(1.7, 9.2, 3.1);
-    a *= 0.5;
-  }
-  return s;
-}
-
 void main() {
-  vec3 p = normalize(vLocal);
-  vec3 drift = vec3(uTime * 0.012, uTime * 0.004, -uTime * 0.009);
-  float n = fbm(p * 3.4 + drift);
-  float n2 = fbm(p * 8.2 - drift * 1.4);
-  float dens = smoothstep(1.0 - uCoverage - 0.18, 1.0 - uCoverage + 0.22, n * 0.72 + n2 * 0.38);
-  if (dens < 0.02) discard;
-
-  vec3 planetN = normalize(vWorldPos - uPlanetCenter);
-  float ndotl = dot(planetN, uSunDir);
-  float light = mix(0.18, 1.0, smoothstep(-0.12, 0.45, ndotl));
-  float rim = pow(1.0 - abs(dot(normalize(vNormalW), normalize(-vWorldPos))), 1.6);
-  vec3 col = uCloudColor * light * (0.82 + rim * 0.25);
-  float alpha = dens * 0.62 * light;
+  vec3 up = normalize(vPlanet);
+  vec3 wind = vec3(0.009, -0.002, -0.005) * uTime;
+  vec3 p = up * 6.8 + wind;
+  if (uGas) p.y *= 4.2;
+  vec3 curl = field(p * 0.58 + wind * 0.16).xyz;
+  p += cross(up, curl) * 1.42;
+  float base = cloudMass(p);
+  float wisps = noise3(p * 11.5 - wind * 4.0) * 0.15
+              + noise3(p * 28.0 + wind) * 0.09;
+  float threshold = (0.53 - uCoverage) * 0.76;
+  float body = smoothstep(threshold - 0.085, threshold + 0.24, base + wisps);
+  float high = smoothstep(0.19, 0.46, cloudMass(up * vec3(13.0, 32.0, 13.0) - wind))
+             * uCoverage * 0.43;
+  float sun = dot(up, uSunDir);
+  vec3 tangent = uSunDir - up * sun;
+  float shade = smoothstep(-0.055, 0.24, cloudMass(p + tangent * 0.19) - base - wisps);
+  float facing = dot(up, normalize(-vEyePos));
+  float rim = pow(1.0 - saturate(abs(facing)), 2.0);
+  float day = smoothstep(-0.16, 0.32, sun);
+  float silver = pow(saturate(dot(normalize(vEyePos), uSunDir)), 12.0);
+  float top = 0.69 + 0.35 * body + 0.15 * rim + 0.32 * wisps - 0.36 * shade;
+  top *= mix(0.71, 1.0, smoothstep(-0.2, 0.2, facing));
+  vec3 col = uCloudColor * (vec3(0.012, 0.019, 0.035) + day * sunlight(sun) * top);
+  col += (0.5 * dusk(sun) * uSunsetColor + 1.2 * silver * day * uStar) * (1.08 - body * 0.6);
+  float alpha = min(0.93, body * 0.83 + high) * (0.43 + 0.57 * day);
+  alpha *= smoothstep(0.0, 0.19, abs(facing)) * smoothstep(1.0, 28.0, length(vEyePos));
+  if (uGas) alpha *= 0.37;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + OUTPUT;
 
-const OCEAN_VERT = /* glsl */ `
-varying vec3 vWorldPos;
-varying vec3 vNormalW;
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}
-`;
-
-const OCEAN_FRAG = /* glsl */ `
-uniform vec3 uSunDir;
-uniform vec3 uPlanetCenter;
-uniform vec3 uOceanColor;
-uniform vec3 uDeepColor;
-varying vec3 vWorldPos;
-varying vec3 vNormalW;
-
-void main() {
-  vec3 n = normalize(vWorldPos - uPlanetCenter);
-  vec3 viewDir = normalize(-vWorldPos);
-  float ndotl = max(dot(n, uSunDir), 0.0);
-  float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
-  vec3 halfV = normalize(uSunDir + viewDir);
-  float spec = pow(max(dot(n, halfV), 0.0), 96.0);
-  vec3 col = mix(uDeepColor, uOceanColor, 0.45 + ndotl * 0.4);
-  col += vec3(0.55, 0.75, 1.0) * fresnel * 0.45;
-  col += vec3(1.0, 0.97, 0.9) * spec * ndotl * 1.4;
-  col *= 0.22 + ndotl * 0.85;
-  gl_FragColor = vec4(col, 0.86);
-}
-`;
-
-const RING_VERT = /* glsl */ `
-varying vec3 vLocal;
-varying vec3 vWorldPos;
-void main() {
-  vLocal = position;
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldPos = wp.xyz;
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}
-`;
-
-const RING_FRAG = /* glsl */ `
-uniform vec3 uSunDir;
-uniform vec3 uPlanetCenter;
+const RING_FRAG = FRAGMENT + /* glsl */ `
 uniform vec3 uRingColor;
-uniform float uInner;
-uniform float uOuter;
-uniform float uPlanetRadius;
-varying vec3 vLocal;
-varying vec3 vWorldPos;
-
-void main() {
-  float r = length(vLocal.xy);
-  float t = clamp((r - uInner) / max(uOuter - uInner, 1.0), 0.0, 1.0);
-  float bands = 0.55 + 0.45 * sin(t * 48.0) * sin(t * 17.0 + 1.7);
-  float gap1 = smoothstep(0.18, 0.2, t) * (1.0 - smoothstep(0.23, 0.25, t));
-  float gap2 = smoothstep(0.51, 0.53, t) * (1.0 - smoothstep(0.56, 0.58, t));
-  float gap3 = smoothstep(0.79, 0.805, t) * (1.0 - smoothstep(0.82, 0.84, t));
-  float dens = bands * (1.0 - gap1) * (1.0 - gap2 * 0.85) * (1.0 - gap3);
-  dens *= smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.96, 1.0, t));
-
-  vec3 p = vWorldPos - uPlanetCenter;
-  float behind = step(dot(p, uSunDir), 0.0);
-  float distAxis = length(cross(normalize(p), uSunDir)) * length(p);
-  float shadow = mix(1.0, 0.18, behind * (1.0 - smoothstep(uPlanetRadius * 0.92, uPlanetRadius * 1.08, distAxis)));
-
-  float ndotl = abs(dot(vec3(0.0, 0.0, 1.0), uSunDir));
-  vec3 col = uRingColor * (0.35 + 0.65 * ndotl) * shadow;
-  float alpha = dens * 0.72 * shadow;
-  if (alpha < 0.02) discard;
-  gl_FragColor = vec4(col, alpha);
+uniform float uInner, uOuter;
+float gap(float t, float center, float halfWidth, float aa) {
+  return smoothstep(halfWidth - aa, halfWidth + aa, abs(t - center));
 }
-`;
+void main() {
+  float t = saturate((length(vPlanet) - uInner) / (uOuter - uInner));
+  float aa = max(fwidth(t), 0.0006);
+  float dust = noise3(vec3(t * 64.0, 5.0, 1.0));
+  float fine = noise3(vec3(t * 650.0, 14.0, 3.0));
+  float bands = 0.6 + 0.15 * sin(t * 32.0) + 0.42 * dust + 0.48 * fine;
+  float density = bands * smoothstep(0.0, 0.13, t) * (1.0 - smoothstep(0.93, 1.0, t));
+  density *= gap(t, 0.641, 0.033, aa) * gap(t, 0.872, 0.007, aa)
+           * gap(t, 0.235, 0.014, aa) * mix(0.32, 1.0, gap(t, 0.48, 0.003, aa));
+  float axis = length(cross(vPlanet, uSunDir)) / uRadius;
+  float lit = max(step(0.0, dot(vPlanet, uSunDir)), smoothstep(0.987, 1.013, axis));
+  vec3 view = normalize(-vEyePos);
+  float scatter = pow(saturate(dot(-view, uSunDir)), 7.0);
+  float direct = abs(uSunDir.y);
+  float back = step(view.y * uSunDir.y, 0.0);
+  vec3 grain = mix(uRingColor, uStar, 0.2 + dust * 0.45);
+  vec3 col = grain * (0.025 + lit * ((0.49 + direct) * (1.0 - back * 0.38)
+           + scatter * (0.72 + 1.2 * back) + fine * 0.28));
+  gl_FragColor = vec4(col, min(0.96, density * (1.08 - 0.37 * abs(view.y))));
+` + OUTPUT;
+
+// Draw the inlaid lights, panel joints and paint on the actual contact plane.
+// Distances are in metres, with derivative filtering for distant approach views.
+const DECK_FRAG = FRAGMENT + /* glsl */ `
+uniform vec3 uPad;
+float stripe(float d, float width) {
+  float aa = max(fwidth(d) * 0.55, 0.001);
+  return 1.0 - smoothstep(width - aa, width + aa, abs(d));
+}
+float segment(vec2 p, vec2 a, vec2 b) {
+  vec2 line = b - a;
+  return length(p - a - line * saturate(dot(p - a, line) / dot(line, line)));
+}
+void main() {
+  vec2 p = vPlanet.xz;
+  float r = length(p);
+  vec2 q = vec2(min(abs(p.x), abs(p.y)), max(abs(p.x), abs(p.y)));
+  float oct = max(q.y, (q.x + q.y) * 0.707107);
+  float fade = 1.0 - smoothstep(0.08, 0.55, fwidth(r));
+  vec2 tile = fract(p / vec2(3.0, 4.5) + 0.5) - 0.5;
+  vec2 seam = (0.5 - abs(tile)) * vec2(3.0, 4.5);
+  float joint = min(seam.x, seam.y);
+  float bolt = length(seam - 0.14);
+  float grit = noise3(vec3(p * 27.0, 7.0));
+  float scuff = noise3(vec3(p * vec2(1.4, 8.0), 2.0));
+  float panel = noise3(vec3(floor(p / vec2(3.0, 4.5) + 0.5), 1.0));
+  vec3 metal = mix(vec3(0.115, 0.156, 0.192), vec3(0.23, 0.29, 0.33), step(15.4, r));
+  metal *= 1.0 + 0.40 * panel + 0.23 * grit + 0.12 * scuff;
+  metal *= 1.0 - 0.72 * fade * max(stripe(joint, 0.028), stripe(bolt, 0.048));
+  metal += 0.09 * fade * stripe(joint - 0.054, 0.012);
+  metal *= 1.0 - 0.74 * max(stripe(r - 14.5, 0.46), stripe(oct - 24.55, 0.81));
+  metal *= 0.62 + 0.38 * smoothstep(1.0, 7.0, r + scuff);
+
+  float tick = stripe(fract(atan(q.x, q.y) * 15.2789 + 0.5) - 0.5, 0.055);
+  float paint = max(stripe(r - 13.35, 0.09), tick * stripe(r - 12.74, 0.35));
+  paint = max(paint, stripe(q.x - 2.78, 0.105) * step(6.0, q.y));
+  paint = max(paint, stripe(oct - 23.08, 0.12));
+  // Alpha stencil.
+  float a = min(segment(vec2(abs(p.x), p.y), vec2(0.0, -2.55), vec2(2.15, 2.55)),
+                segment(p, vec2(-1.32, 0.84), vec2(1.32, 0.84)));
+  paint = max(paint, stripe(a, 0.36));
+  metal = mix(metal, vec3(0.82, 0.87, 0.86), paint * (0.9 + grit * 0.19));
+  float arrow = stripe(fract((q.y - q.x * 0.54) / 1.72) - 0.5, 0.17)
+              * stripe(q.x, 2.26) * stripe(q.y - 18.88, 3.2);
+  float hazard = stripe(fract((q.x + q.y * 0.7) / 1.46) - 0.5, 0.24)
+               * stripe(oct - 24.55, 0.55);
+  metal = mix(metal, vec3(0.99, 0.46, 0.045), max(arrow, hazard) * (0.89 + scuff * 0.21));
+
+  float sun = max(0.0, dot(uPad, uSunDir));
+  vec3 eye = normalize(-vEyePos);
+  float glint = pow(saturate(dot(uPad, normalize(eye + uSunDir))), 48.0);
+  float flood = exp(-0.027 * dot(q - vec2(9.5, 21.5), q - vec2(9.5, 21.5)));
+  vec3 col = metal * (0.23 + 1.08 * sun * uStar + 0.96 * flood * vec3(0.69, 0.87, 1.0));
+  col += uStar * glint * sun * (0.35 + 0.24 * scuff);
+  float lamp = stripe(r - 14.5, 0.14);
+  lamp = max(lamp, stripe(q.x - 3.53, 0.085) * stripe(q.y - 18.82, 3.48));
+  lamp = max(lamp, stripe(r - 5.4, 0.065) * step(1.26, q.x));
+  col += vec3(0.045, 0.82, 1.0) * (lamp * 2.55 + 0.31 * exp(-3.6 * abs(r - 14.5)));
+  gl_FragColor = vec4(col, 1.0);
+` + OUTPUT;
 
 export class PlanetRenderer {
   readonly group: THREE.Group;
 
   private planet: PlanetDef;
   private roots: QuadNode[] = [];
-  private terrainMat: THREE.MeshStandardMaterial;
-  private sunLight: THREE.DirectionalLight;
-  private hemiLight: THREE.HemisphereLight;
-  private ambientLight: THREE.AmbientLight;
-
-  private oceanMesh: THREE.Mesh | null = null;
-  private atmosMesh: THREE.Mesh | null = null;
-  private skyMesh: THREE.Mesh | null = null;
-  private cloudMesh: THREE.Mesh | null = null;
-  private ringMesh: THREE.Mesh | null = null;
+  private readonly noise = makeNoiseVolume();
+  private readonly planetCenter = new THREE.Vector3();
+  private readonly padCenter = new THREE.Vector3();
+  private readonly time = { value: 0 };
+  private terrainMat!: THREE.ShaderMaterial;
+  private oceanMat: THREE.ShaderMaterial | null = null;
+  private sunLight = new THREE.DirectionalLight(0xffffff, 2.15);
+  private hemiLight = new THREE.HemisphereLight(0x88aacc, 0x1a140c, 0.42);
+  private ambientLight = new THREE.AmbientLight(0x223344, 0.18);
+  private decor = new THREE.Group();
   private launchpadGroup: THREE.Group | null = null;
-  private beaconLight: THREE.PointLight | null = null;
   private beaconMat: THREE.MeshStandardMaterial | null = null;
-  private ringMats: THREE.MeshStandardMaterial[] = [];
-
-  private atmosUniforms: Record<string, THREE.IUniform> | null = null;
-  private skyUniforms: Record<string, THREE.IUniform> | null = null;
-  private cloudUniforms: Record<string, THREE.IUniform> | null = null;
-  private oceanUniforms: Record<string, THREE.IUniform> | null = null;
-  private ringUniforms: Record<string, THREE.IUniform> | null = null;
 
   constructor(planet: PlanetDef) {
     this.planet = planet;
     this.group = new THREE.Group();
     this.group.name = 'PlanetRenderer';
-
-    this.terrainMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.88,
-      metalness: 0.04,
-      flatShading: false,
-    });
-
-    this.sunLight = new THREE.DirectionalLight(0xffffff, 2.15);
-    this.hemiLight = new THREE.HemisphereLight(0x88aacc, 0x1a140c, 0.42);
-    this.ambientLight = new THREE.AmbientLight(0x223344, 0.18);
-    this.group.add(this.sunLight);
-    this.group.add(this.sunLight.target);
-    this.group.add(this.hemiLight);
-    this.group.add(this.ambientLight);
-
+    this.group.add(this.sunLight, this.sunLight.target, this.hemiLight, this.ambientLight, this.decor);
     this.rebuildPlanet();
   }
 
@@ -391,64 +534,12 @@ export class PlanetRenderer {
   update(shipPos: Vec3, cameraWorldPos: Vec3, elapsedTime: number, dt: number): void {
     this.updateLod(shipPos);
     this.positionPatches(cameraWorldPos);
-
-    const planetCam = {
-      x: -cameraWorldPos.x,
-      y: -cameraWorldPos.y,
-      z: -cameraWorldPos.z,
-    };
-
-    if (this.oceanMesh) {
-      this.oceanMesh.position.set(planetCam.x, planetCam.y, planetCam.z);
-    }
-    if (this.atmosMesh) {
-      this.atmosMesh.position.set(planetCam.x, planetCam.y, planetCam.z);
-      if (this.atmosUniforms) {
-        this.atmosUniforms.uPlanetCenter.value.set(planetCam.x, planetCam.y, planetCam.z);
-      }
-    }
-    if (this.cloudMesh) {
-      this.cloudMesh.position.set(planetCam.x, planetCam.y, planetCam.z);
-      if (this.cloudUniforms) {
-        this.cloudUniforms.uPlanetCenter.value.set(planetCam.x, planetCam.y, planetCam.z);
-        this.cloudUniforms.uTime.value = elapsedTime;
-      }
-    }
-    if (this.ringMesh) {
-      this.ringMesh.position.set(planetCam.x, planetCam.y, planetCam.z);
-      if (this.ringUniforms) {
-        this.ringUniforms.uPlanetCenter.value.set(planetCam.x, planetCam.y, planetCam.z);
-      }
-    }
-    if (this.oceanUniforms) {
-      this.oceanUniforms.uPlanetCenter.value.set(planetCam.x, planetCam.y, planetCam.z);
-    }
-
+    this.time.value = elapsedTime;
+    const planetCam = this.planetCenter.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
+    this.decor.position.copy(planetCam);
     if (this.launchpadGroup) {
-      const sample = samplePlanetTerrain(this.planet, this.planet.launchpadDir);
-      const r = sample.collisionRadius;
-      const lp = this.planet.launchpadDir;
-      this.launchpadGroup.position.set(
-        lp.x * r - cameraWorldPos.x,
-        lp.y * r - cameraWorldPos.y,
-        lp.z * r - cameraWorldPos.z
-      );
-    }
-
-    const camR = hypot3(cameraWorldPos.x, cameraWorldPos.y, cameraWorldPos.z);
-    const atmoTop = this.planet.radius + this.planet.atmosphereHeight;
-    let inside = 0;
-    if (this.planet.hasAtmosphere && this.planet.atmosphereHeight > 0) {
-      inside = 1 - THREE.MathUtils.smoothstep(camR, this.planet.radius + 8, atmoTop);
-    }
-    const camDir = normalize3(cameraWorldPos.x, cameraWorldPos.y, cameraWorldPos.z);
-    const sunDot = camDir.x * this.planet.sunDir.x + camDir.y * this.planet.sunDir.y + camDir.z * this.planet.sunDir.z;
-    const dayFactor = THREE.MathUtils.clamp(sunDot * 0.5 + 0.55, 0.08, 1);
-
-    if (this.skyMesh && this.skyUniforms) {
-      this.skyMesh.visible = inside > 0.01;
-      this.skyUniforms.uInside.value = inside;
-      this.skyUniforms.uDayFactor.value = dayFactor;
+      this.launchpadGroup.position.addVectors(this.padCenter, planetCam);
+      this.launchpadGroup.visible = this.launchpadGroup.position.lengthSq() < 3500 ** 2;
     }
 
     const sun = this.planet.sunDir;
@@ -457,97 +548,69 @@ export class PlanetRenderer {
       planetCam.y + sun.y * 8000,
       planetCam.z + sun.z * 8000
     );
-    this.sunLight.target.position.set(planetCam.x, planetCam.y, planetCam.z);
+    this.sunLight.target.position.copy(planetCam);
     this.sunLight.target.updateMatrixWorld();
-    this.sunLight.color.copy(makeColor(this.planet.palette.star));
-
-    const skyBoost = this.planet.hasAtmosphere ? 0.22 + inside * 0.55 * dayFactor : 0.08;
-    this.hemiLight.intensity = 0.18 + skyBoost;
-    this.hemiLight.color.copy(makeColor(this.planet.atmosphereColor));
-    this.ambientLight.intensity = 0.08 + inside * 0.22 * dayFactor;
-
-    const pulse = 0.55 + 0.45 * Math.sin(elapsedTime * 3.4);
+    const camR = planetCam.length();
+    const inside = this.planet.hasAtmosphere
+      ? 1 - THREE.MathUtils.smoothstep(camR, this.planet.radius, this.planet.radius + this.planet.atmosphereHeight)
+      : 0;
+    const sunDot = -(planetCam.x * sun.x + planetCam.y * sun.y + planetCam.z * sun.z) / Math.max(camR, 1);
+    const day = THREE.MathUtils.smoothstep(sunDot, -0.2, 0.55);
+    this.hemiLight.intensity = 0.25 + inside * 0.72 * day;
+    this.ambientLight.intensity = 0.08 + inside * 0.22 * day;
     if (this.beaconMat) {
-      this.beaconMat.emissiveIntensity = 1.4 + pulse * 2.2;
+      this.beaconMat.emissiveIntensity = 1.8 + 4.8 * Math.pow(0.5 + 0.5 * Math.sin(elapsedTime * 4.6), 6);
     }
-    if (this.beaconLight) {
-      this.beaconLight.intensity = 4 + pulse * 8;
-    }
-    for (const mat of this.ringMats) {
-      mat.emissiveIntensity = 1.1 + 0.35 * Math.sin(elapsedTime * 2.2);
-    }
-
     void dt;
   }
 
   dispose(): void {
     this.clearLod();
     this.clearDecor();
-    this.terrainMat.dispose();
+    this.noise.dispose();
     this.group.clear();
   }
 
   private rebuildPlanet(): void {
     this.clearLod();
     this.clearDecor();
-    this.buildLodRoots();
+    const p = this.planet;
+    this.sunLight.color.setRGB(...p.palette.star);
+    this.hemiLight.color.setRGB(...p.atmosphereColor);
     this.buildDecor();
-    this.applySunUniforms();
+    this.buildLodRoots();
   }
 
-  private applySunUniforms(): void {
-    const s = this.planet.sunDir;
-    const setSun = (u: Record<string, THREE.IUniform> | null) => {
-      if (u && u.uSunDir) u.uSunDir.value.set(s.x, s.y, s.z);
-    };
-    setSun(this.atmosUniforms);
-    setSun(this.skyUniforms);
-    setSun(this.cloudUniforms);
-    setSun(this.oceanUniforms);
-    setSun(this.ringUniforms);
+  private releaseNode(node: QuadNode): void {
+    if (node.children) {
+      for (const child of node.children) this.releaseNode(child);
+      node.children = null;
+    }
+    if (node.mesh) {
+      this.group.remove(node.mesh);
+      // Water is a child sharing this geometry and its elevation attributes.
+      node.mesh.geometry.dispose();
+      node.mesh = null;
+    }
   }
 
   private clearLod(): void {
-    const walk = (node: QuadNode) => {
-      if (node.children) {
-        for (const c of node.children) walk(c);
-      }
-      if (node.mesh) {
-        this.group.remove(node.mesh);
-        node.mesh.geometry.dispose();
-        node.mesh = null;
-      }
-    };
-    for (const root of this.roots) walk(root);
+    for (const root of this.roots) this.releaseNode(root);
     this.roots = [];
+    this.terrainMat?.dispose();
+    this.oceanMat?.dispose();
+    this.oceanMat = null;
   }
 
   private clearDecor(): void {
-    const drop = (obj: THREE.Object3D | null) => {
-      if (!obj) return;
-      this.group.remove(obj);
-      disposeObject(obj);
-    };
-    drop(this.oceanMesh);
-    drop(this.atmosMesh);
-    drop(this.skyMesh);
-    drop(this.cloudMesh);
-    drop(this.ringMesh);
-    drop(this.launchpadGroup);
-    this.oceanMesh = null;
-    this.atmosMesh = null;
-    this.skyMesh = null;
-    this.cloudMesh = null;
-    this.ringMesh = null;
-    this.launchpadGroup = null;
-    this.beaconLight = null;
+    disposeObject(this.decor);
+    this.decor.clear();
+    if (this.launchpadGroup) {
+      this.group.remove(this.launchpadGroup);
+      disposeObject(this.launchpadGroup);
+      this.launchpadGroup = null;
+    }
     this.beaconMat = null;
-    this.ringMats = [];
-    this.atmosUniforms = null;
-    this.skyUniforms = null;
-    this.cloudUniforms = null;
-    this.oceanUniforms = null;
-    this.ringUniforms = null;
   }
 
   private buildLodRoots(): void {
@@ -615,11 +678,7 @@ export class PlanetRenderer {
 
   private splitNode(node: QuadNode): void {
     if (node.children) return;
-    if (node.mesh) {
-      this.group.remove(node.mesh);
-      node.mesh.geometry.dispose();
-      node.mesh = null;
-    }
+    this.releaseNode(node);
     const sm = (node.s0 + node.s1) * 0.5;
     const tm = (node.t0 + node.t1) * 0.5;
     const d = node.depth + 1;
@@ -634,29 +693,31 @@ export class PlanetRenderer {
 
   private mergeNode(node: QuadNode): void {
     if (!node.children) return;
-    for (const child of node.children) {
-      if (child.children) this.mergeNode(child);
-      if (child.mesh) {
-        this.group.remove(child.mesh);
-        child.mesh.geometry.dispose();
-        child.mesh = null;
-      }
-    }
-    node.children = null;
+    this.releaseNode(node);
     this.ensureMesh(node);
   }
 
   private ensureMesh(node: QuadNode): void {
     if (node.mesh) return;
     const geo = this.buildPatchGeometry(node);
-    const mesh = new THREE.Mesh(geo, this.terrainMat);
+    const seaOnly = geo.userData.submerged ? this.oceanMat : null;
+    const mesh = new THREE.Mesh(geo, seaOnly ?? this.terrainMat);
     mesh.frustumCulled = true;
-    mesh.matrixAutoUpdate = true;
+    if (this.oceanMat && geo.userData.wet && !seaOnly) {
+      const sea = new THREE.Mesh(geo, this.oceanMat);
+      mesh.add(sea);
+    }
     node.mesh = mesh;
     this.group.add(mesh);
   }
 
   private positionPatches(cameraWorldPos: Vec3): void {
+    // No line of sight can exceed the two tangent lengths to the solid
+    // interior. Leave a margin for the coarsest mesh's chord error.
+    const { radius, terrainAmplitude, hasOcean, seaLevel } = this.planet;
+    const core = (hasOcean ? radius + seaLevel : radius - terrainAmplitude * 1.3) * 0.99;
+    const cameraR = hypot3(cameraWorldPos.x, cameraWorldPos.y, cameraWorldPos.z);
+    const horizon = Math.sqrt(Math.max(0, cameraR ** 2 - core ** 2));
     const walk = (node: QuadNode) => {
       if (node.children) {
         for (const c of node.children) walk(c);
@@ -668,6 +729,11 @@ export class PlanetRenderer {
           node.center.y - cameraWorldPos.y,
           node.center.z - cameraWorldPos.z
         );
+        const geo = node.mesh.geometry;
+        const bound = geo.boundingSphere!;
+        const farthest = Math.sqrt(Math.max(0, geo.userData.maxRadius ** 2 - core ** 2));
+        const reach = horizon + farthest + bound.radius + bound.center.length();
+        node.mesh.visible = cameraR <= core || node.mesh.position.lengthSq() <= reach ** 2;
       }
     };
     for (const root of this.roots) walk(root);
@@ -681,7 +747,10 @@ export class PlanetRenderer {
     const positions = new Float32Array(vertCount * 3);
     const colors = new Float32Array(vertCount * 3);
     const normals = new Float32Array(vertCount * 3);
-    const world = new Float32Array(innerCount * 3);
+    const world = new Float32Array(vertCount * 3);
+    const heights = new Float32Array(vertCount);
+    let maxDepth = 0;
+    let maxHeight = -Infinity;
 
     const cx = node.center.x;
     const cy = node.center.y;
@@ -695,6 +764,9 @@ export class PlanetRenderer {
         const sample = samplePlanetTerrain(this.planet, dir);
         const r = sample.surfaceRadius;
         const idx = j * n + i;
+        heights[idx] = r - this.planet.radius;
+        maxHeight = Math.max(maxHeight, heights[idx]);
+        if (sample.isOcean) maxDepth = Math.max(maxDepth, this.planet.seaLevel - heights[idx]);
         const wx = dir.x * r;
         const wy = dir.y * r;
         const wz = dir.z * r;
@@ -711,9 +783,19 @@ export class PlanetRenderer {
     }
 
     const getW = (i: number, j: number, out: Vec3) => {
-      const ii = Math.max(0, Math.min(n - 1, i));
-      const jj = Math.max(0, Math.min(n - 1, j));
-      const k = (jj * n + ii) * 3;
+      // Continue the stencil one sample beyond each edge. Clamping here
+      // lit adjoining patches differently, especially at the terminator.
+      if (i < 0 || j < 0 || i >= n || j >= n) {
+        const s = node.s0 + (node.s1 - node.s0) * i / (n - 1);
+        const t = node.t0 + (node.t1 - node.t0) * j / (n - 1);
+        const dir = cubeFaceDir(node.face, s, t);
+        const r = samplePlanetTerrain(this.planet, dir).surfaceRadius;
+        out.x = dir.x * r;
+        out.y = dir.y * r;
+        out.z = dir.z * r;
+        return;
+      }
+      const k = (j * n + i) * 3;
       out.x = world[k];
       out.y = world[k + 1];
       out.z = world[k + 2];
@@ -763,6 +845,10 @@ export class PlanetRenderer {
       const r = hypot3(wx, wy, wz) || 1;
       const scale = Math.max(0.2, (r - skirtDrop) / r);
       const k = skirtWrite;
+      heights[k] = heights[src];
+      world[k * 3] = wx * scale;
+      world[k * 3 + 1] = wy * scale;
+      world[k * 3 + 2] = wz * scale;
       positions[k * 3] = wx * scale - cx;
       positions[k * 3 + 1] = wy * scale - cy;
       positions[k * 3 + 2] = wz * scale - cz;
@@ -799,7 +885,7 @@ export class PlanetRenderer {
         const a1 = edge[i + 1];
         const b0 = skirts[i];
         const b1 = skirts[i + 1];
-        indices.push(a0, a1, b0, a1, b1, b0);
+        indices.push(a0, b0, a1, a1, b0, b1);
       }
     };
     const edge0: number[] = [];
@@ -819,132 +905,130 @@ export class PlanetRenderer {
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aPlanet', new THREE.BufferAttribute(world, 3));
+    geo.setAttribute('aHeight', new THREE.BufferAttribute(heights, 1));
     geo.setIndex(indices);
     geo.computeBoundingSphere();
+    geo.userData.wet = maxDepth > 0;
+    geo.userData.submerged = maxHeight < this.planet.seaLevel;
+    geo.userData.maxRadius = this.planet.radius + (maxDepth > 0 ? Math.max(this.planet.seaLevel, maxHeight) : maxHeight);
+    if (geo.boundingSphere) geo.boundingSphere.radius += maxDepth;
     return geo;
   }
 
   private buildDecor(): void {
     const p = this.planet;
-    const segs = 96;
-
+    const sun = p.sunDir;
+    const pad = p.launchpadDir;
+    const common = {
+      uTime: this.time,
+      uNoise: { value: this.noise },
+      uSeed: { value: (p.seed % 65536) / 1024 },
+      uSunDir: { value: new THREE.Vector3(sun.x, sun.y, sun.z) },
+      uStar: { value: makeColor(p.palette.star) },
+      uPlanetCenter: { value: this.planetCenter },
+      uRadius: { value: p.radius },
+      uScaleHeight: { value: Math.max(1, p.atmosphereScaleHeight) },
+      uDensity: { value: p.hasAtmosphere ? p.atmosphereDensity : 0 },
+      uAtmoColor: { value: makeColor(p.atmosphereColor) },
+      uSunsetColor: { value: makeColor(p.sunsetColor) },
+      uAmplitude: { value: p.terrainAmplitude },
+      uGas: { value: p.biome === 'gas_giant' },
+      uSea: { value: p.seaLevel },
+    };
+    this.terrainMat = new THREE.ShaderMaterial({
+      name: 'Planet surface',
+      vertexShader: VERT,
+      fragmentShader: TERRAIN_FRAG,
+      vertexColors: true,
+      defines: { SURFACE: 1 },
+      uniforms: {
+        ...common,
+        uCities: { value: ['temperate', 'oceanic', 'jungle'].includes(p.biome) },
+        uVolcanic: { value: p.biome === 'volcanic' },
+        uGlints: { value: p.biome === 'crystal' || p.biome === 'ice' },
+        uPad: { value: new THREE.Vector3(pad.x, pad.y, pad.z) },
+      },
+    });
     if (p.hasOcean) {
-      const oceanR = p.radius + p.seaLevel;
-      const geo = new THREE.SphereGeometry(oceanR, segs, segs / 2);
-      this.oceanUniforms = {
-        uSunDir: { value: new THREE.Vector3() },
-        uPlanetCenter: { value: new THREE.Vector3() },
-        uOceanColor: { value: makeColor(p.palette.ocean) },
-        uDeepColor: { value: makeColor(p.palette.deep) },
-      };
-      const mat = new THREE.ShaderMaterial({
-        uniforms: this.oceanUniforms,
-        vertexShader: OCEAN_VERT,
+      this.oceanMat = new THREE.ShaderMaterial({
+        name: 'Sea surface',
+        vertexShader: VERT,
         fragmentShader: OCEAN_FRAG,
-        transparent: true,
-        depthWrite: false,
+        vertexColors: true,
+        defines: { SURFACE: 1, WATER: 1 },
+        uniforms: {
+          ...common,
+          uOceanColor: { value: makeColor(p.palette.ocean) },
+          uDeepColor: { value: makeColor(p.palette.deep) },
+        },
       });
-      this.oceanMesh = new THREE.Mesh(geo, mat);
-      this.oceanMesh.renderOrder = 1;
-      this.group.add(this.oceanMesh);
     }
 
     if (p.hasAtmosphere && p.atmosphereHeight > 0) {
-      const atmoR = p.radius + p.atmosphereHeight * 1.18;
-      this.atmosUniforms = {
-        uSunDir: { value: new THREE.Vector3() },
-        uPlanetCenter: { value: new THREE.Vector3() },
-        uAtmoColor: { value: makeColor(p.atmosphereColor) },
-        uSunsetColor: { value: makeColor(p.sunsetColor) },
-        uRadius: { value: p.radius },
-        uAtmoRadius: { value: atmoR },
-        uDensity: { value: Math.min(2.2, p.atmosphereDensity) },
-      };
-      const mat = new THREE.ShaderMaterial({
-        uniforms: this.atmosUniforms,
-        vertexShader: ATMOS_VERT,
-        fragmentShader: ATMOS_FRAG,
-        side: THREE.BackSide,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-      this.atmosMesh = new THREE.Mesh(new THREE.SphereGeometry(atmoR, 64, 48), mat);
-      this.atmosMesh.renderOrder = 3;
-      this.group.add(this.atmosMesh);
-
-      this.skyUniforms = {
-        uSunDir: { value: new THREE.Vector3() },
-        uAtmoColor: { value: makeColor(p.atmosphereColor) },
-        uSunsetColor: { value: makeColor(p.sunsetColor) },
-        uInside: { value: 0 },
-        uDayFactor: { value: 1 },
-      };
-      const skyMat = new THREE.ShaderMaterial({
-        uniforms: this.skyUniforms,
-        vertexShader: SKY_VERT,
-        fragmentShader: SKY_FRAG,
-        side: THREE.BackSide,
-        transparent: true,
-        depthWrite: false,
-        depthTest: false,
-      });
-      this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(80, 32, 24), skyMat);
-      this.skyMesh.renderOrder = -2;
-      this.skyMesh.frustumCulled = false;
-      this.group.add(this.skyMesh);
-
-      if (p.cloudCoverage > 0) {
-        const cloudR = p.radius + p.atmosphereHeight * 0.34;
-        this.cloudUniforms = {
-          uSunDir: { value: new THREE.Vector3() },
-          uPlanetCenter: { value: new THREE.Vector3() },
-          uCloudColor: { value: makeColor(p.palette.clouds) },
-          uCoverage: { value: p.cloudCoverage },
-          uTime: { value: 0 },
-          uSeed: { value: p.seed },
-        };
-        const cloudMat = new THREE.ShaderMaterial({
-          uniforms: this.cloudUniforms,
-          vertexShader: CLOUD_VERT,
-          fragmentShader: CLOUD_FRAG,
+      const radius = p.radius + p.atmosphereHeight;
+      const atmosphere = new THREE.Mesh(
+        new THREE.SphereGeometry(radius, 112, 72),
+        new THREE.ShaderMaterial({
+          name: 'Atmospheric scattering',
+          vertexShader: VERT,
+          fragmentShader: ATMOS_FRAG,
+          uniforms: { ...common, uAtmoRadius: { value: radius } },
+          side: THREE.BackSide,
           transparent: true,
           depthWrite: false,
-          side: THREE.DoubleSide,
-        });
-        this.cloudMesh = new THREE.Mesh(new THREE.SphereGeometry(cloudR, 72, 48), cloudMat);
-        this.cloudMesh.renderOrder = 2;
-        this.group.add(this.cloudMesh);
+        })
+      );
+      atmosphere.renderOrder = -2;
+      this.decor.add(atmosphere);
+      if (p.cloudCoverage > 0) {
+        const clouds = new THREE.Mesh(
+          new THREE.SphereGeometry(p.radius + p.atmosphereHeight * 0.34, 112, 72),
+          new THREE.ShaderMaterial({
+            name: 'Cloud deck',
+            vertexShader: VERT,
+            fragmentShader: CLOUD_FRAG,
+            uniforms: {
+              ...common,
+              uCloudColor: { value: makeColor(p.palette.clouds) },
+              uCoverage: { value: p.cloudCoverage },
+            },
+            side: THREE.DoubleSide,
+            transparent: true,
+            depthWrite: false,
+          })
+        );
+        clouds.renderOrder = 2;
+        this.decor.add(clouds);
       }
     }
-
     if (p.hasRings) {
       const inner = p.radius * p.ringInnerRatio;
       const outer = p.radius * p.ringOuterRatio;
-      this.ringUniforms = {
-        uSunDir: { value: new THREE.Vector3() },
-        uPlanetCenter: { value: new THREE.Vector3() },
-        uRingColor: { value: makeColor(p.ringColor) },
-        uInner: { value: inner },
-        uOuter: { value: outer },
-        uPlanetRadius: { value: p.radius },
-      };
-      const ringMat = new THREE.ShaderMaterial({
-        uniforms: this.ringUniforms,
-        vertexShader: RING_VERT,
-        fragmentShader: RING_FRAG,
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      });
-      const ringGeo = new THREE.RingGeometry(inner, outer, 160, 8);
-      this.ringMesh = new THREE.Mesh(ringGeo, ringMat);
-      this.ringMesh.rotation.x = Math.PI / 2;
-      this.ringMesh.renderOrder = 2;
-      this.group.add(this.ringMesh);
+      const rings = new THREE.Mesh(
+        new THREE.RingGeometry(inner, outer, 256, 1),
+        new THREE.ShaderMaterial({
+          name: 'Ring plane',
+          vertexShader: VERT,
+          fragmentShader: RING_FRAG,
+          uniforms: {
+            ...common,
+            uRingColor: { value: makeColor(p.ringColor) },
+            uInner: { value: inner },
+            uOuter: { value: outer },
+          },
+          side: THREE.DoubleSide,
+          transparent: true,
+          depthWrite: false,
+          forceSinglePass: true,
+        })
+      );
+      rings.rotation.x = Math.PI / 2;
+      rings.renderOrder = 3;
+      this.decor.add(rings);
     }
-
     if (p.landable) {
+      this.padCenter.set(pad.x, pad.y, pad.z).multiplyScalar(samplePlanetTerrain(p, pad).collisionRadius);
       this.launchpadGroup = this.buildLaunchpad();
       this.group.add(this.launchpadGroup);
     }
@@ -952,88 +1036,122 @@ export class PlanetRenderer {
 
   private buildLaunchpad(): THREE.Group {
     const g = new THREE.Group();
-    const metal = new THREE.MeshStandardMaterial({
-      color: 0x8a9098,
-      metalness: 0.82,
-      roughness: 0.32,
+    g.name = 'Launchpad Alpha';
+    const up = this.padCenter.clone().normalize();
+    const east = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), up);
+    if (east.lengthSq() < 1e-8) east.set(0, 0, -1);
+    const back = east.normalize().negate();
+    const right = new THREE.Vector3().crossVectors(up, back);
+    g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, back));
+
+    const deck = new THREE.CircleGeometry(28, 8, Math.PI / 8).rotateX(-Math.PI / 2);
+    const deckMat = new THREE.ShaderMaterial({
+      name: 'Alpha deck inlays',
+      vertexShader: VERT,
+      fragmentShader: DECK_FRAG,
+      defines: { DECK: 1 },
+      uniforms: { ...this.terrainMat.uniforms },
     });
-    const dark = new THREE.MeshStandardMaterial({
-      color: 0x2a3038,
-      metalness: 0.7,
-      roughness: 0.4,
-    });
-    const cyan = new THREE.MeshStandardMaterial({
-      color: 0x38e8ff,
-      emissive: 0x38e8ff,
-      emissiveIntensity: 1.4,
-      metalness: 0.2,
-      roughness: 0.35,
-    });
-    this.ringMats.push(cyan);
+    const surface = new THREE.Mesh(deck, deckMat);
+    surface.position.y = 0.008;
+    g.add(surface);
 
-    const pad = new THREE.Mesh(new THREE.CylinderGeometry(19, 19.4, 0.55, 8), metal);
-    pad.position.y = 0.28;
-    g.add(pad);
+    const armor = new THREE.MeshStandardMaterial({ color: 0x8b9eac, metalness: 0.4, roughness: 0.42 });
+    const dark = new THREE.MeshStandardMaterial({ color: 0x273844, metalness: 0.4, roughness: 0.59 });
+    const ceramic = new THREE.MeshStandardMaterial({ color: 0xd8e1df, metalness: 0.22, roughness: 0.31 });
+    const safety = new THREE.MeshStandardMaterial({ color: 0xff8029, metalness: 0.2, roughness: 0.49 });
+    const strip = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.05, 2.4, 3.7) });
+    const flood = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 5.0, 5.8) });
+    this.beaconMat = new THREE.MeshStandardMaterial({ color: 0xff8822, emissive: 0xff4109 });
 
-    const inset = new THREE.Mesh(new THREE.CylinderGeometry(15.2, 15.2, 0.12, 8), dark);
-    inset.position.y = 0.58;
-    g.add(inset);
+    // Bake static hardware by finish. Hundreds of individual fins, lamps and
+    // tank fittings cost just one draw call per material.
+    const batches = new Map<THREE.Material, THREE.BufferGeometry[]>();
+    const part = (mat: THREE.Material, geo: THREE.BufferGeometry, x: number, y: number, z: number,
+                  yaw = 0, tilt = 0) => {
+      geo.rotateX(tilt).rotateY(yaw).translate(x, y, z);
+      if (!batches.has(mat)) batches.set(mat, []);
+      batches.get(mat)!.push(geo);
+    };
+    const box = (mat: THREE.Material, w: number, h: number, d: number,
+                 x: number, y: number, z: number, yaw = 0, tilt = 0) =>
+      part(mat, new THREE.BoxGeometry(w, h, d), x, y, z, yaw, tilt);
+    const tube = (mat: THREE.Material, top: number, bottom: number, h: number,
+                  x: number, y: number, z: number) =>
+      part(mat, new THREE.CylinderGeometry(top, bottom, h, 16), x, y, z);
 
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(18.4, 0.22, 8, 32), cyan);
-    ring.rotation.x = Math.PI / 2;
-    ring.position.y = 0.62;
-    g.add(ring);
-
+    part(dark, new THREE.CylinderGeometry(28, 28.55, 1.8, 8, 1, false, Math.PI / 8), 0, -0.94, 0);
     for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
-      const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.38, 10, 8), cyan);
-      lamp.position.set(Math.cos(a) * 18.4, 0.85, Math.sin(a) * 18.4);
-      g.add(lamp);
+      const angle = i * Math.PI / 4;
+      const x = Math.sin(angle);
+      const z = Math.cos(angle);
+      box(armor, 20.9, 0.46, 0.24, x * 25.94, -0.26, z * 25.94, angle);
+      for (const sign of [-1, 1]) {
+        box(strip, 3.6, 0.12, 0.31, x * 25.99 + z * sign * 7.1, -0.11,
+            z * 25.99 - x * sign * 7.1, angle);
+      }
+      if (i % 2 !== 0) continue;
+      // Recessed exhaust trenches, beyond the flight deck.
+      box(dark, 9.6, 0.8, 4.9, x * 28.46, -0.5, z * 28.46, angle);
+      for (let fin = -12; fin <= 12; fin++) {
+        box(armor, 0.17, 0.11, 4.62, x * 28.46 + z * fin * 0.37, -0.035,
+            z * 28.46 - x * fin * 0.37, angle);
+      }
+      for (const side of [-1, 1]) {
+        box(safety, 0.32, 0.33, 4.96, x * 28.46 + z * side * 4.77, -0.08,
+            z * 28.46 - x * side * 4.77, angle);
+      }
     }
 
-    const chevronMat = new THREE.MeshStandardMaterial({
-      color: 0xd8e4ee,
-      emissive: 0x224455,
-      emissiveIntensity: 0.35,
-      metalness: 0.4,
-      roughness: 0.45,
-    });
-    for (let i = 0; i < 4; i++) {
-      const chev = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.06, 0.55), chevronMat);
-      chev.position.set(0, 0.66, -4.5 + i * 2.4);
-      chev.rotation.y = 0;
-      g.add(chev);
-      const left = chev.clone();
-      left.position.set(-1.5, 0.66, -4.2 + i * 2.4);
-      left.rotation.y = 0.55;
-      g.add(left);
-      const right = chev.clone();
-      right.position.set(1.5, 0.66, -4.2 + i * 2.4);
-      right.rotation.y = -0.55;
-      g.add(right);
+    for (const x of [-12.2, 12.2]) {
+      for (const z of [-26.4, 26.4]) {
+        const yaw = Math.atan2(-x, -z);
+        tube(dark, 1.35, 2.05, 3.1, x, -0.43, z);
+        tube(armor, 0.4, 0.87, 6.65, x, 4.24, z);
+        tube(safety, 0.69, 0.78, 0.67, x, 2.87, z);
+        tube(dark, 0.67, 0.52, 1.15, x, 7.24, z);
+        box(strip, 0.15, 3.2, 0.13, x + Math.sin(yaw) * 0.59, 5.02, z + Math.cos(yaw) * 0.59, yaw, -0.07);
+        box(dark, 3.15, 1.16, 0.76, x, 8.15, z, yaw, 0.32);
+        for (let j = -1; j <= 1; j++) {
+          box(flood, 0.81, 0.74, 0.1, x + Math.sin(yaw) * 0.4 + Math.cos(yaw) * j,
+              8.02, z + Math.cos(yaw) * 0.4 - Math.sin(yaw) * j, yaw, 0.32);
+        }
+        tube(this.beaconMat, 0.22, 0.31, 0.54, x, 9.01, z);
+      }
     }
 
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.28, 9.5, 8), metal);
-    mast.position.set(16.6, 5.1, 0);
-    g.add(mast);
+    // Cryogenic tanks and a service manifold on the port side.
+    for (const z of [-11, -6.8, -2.6]) {
+      tube(dark, 1.97, 2.09, 2.3, -30, -0.3, z);
+      tube(ceramic, 1.64, 1.64, 4.1, -30, 2.78, z);
+      part(ceramic, new THREE.SphereGeometry(1.64, 16, 10).scale(1, 0.52, 1), -30, 4.82, z);
+      for (const y of [1.53, 4.26]) tube(armor, 1.72, 1.72, 0.18, -30, y, z);
+      tube(safety, 1.66, 1.66, 0.62, -30, 3.36, z);
+      tube(dark, 0.44, 0.59, 0.41, -30, 5.71, z);
+      tube(strip, 0.32, 0.32, 0.14, -30, 5.96, z);
+    }
+    box(armor, 0.44, 0.5, 10.8, -28.31, 1.01, -6.8);
 
-    this.beaconMat = new THREE.MeshStandardMaterial({
-      color: 0x7af6ff,
-      emissive: 0x38e8ff,
-      emissiveIntensity: 2.4,
-      roughness: 0.25,
-      metalness: 0.1,
-    });
-    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.55, 12, 10), this.beaconMat);
-    beacon.position.set(16.6, 10.1, 0);
-    g.add(beacon);
+    // Stepped relay tower, antenna dish, feed horn and obstruction lights.
+    const tx = 29, tz = -12;
+    box(dark, 5.4, 4.6, 5.4, tx, 0.54, tz);
+    box(ceramic, 4.8, 2.4, 4.8, tx, 3.62, tz);
+    box(strip, 4.87, 0.23, 4.87, tx, 4.22, tz);
+    tube(armor, 0.45, 1.28, 9.7, tx, 9.4, tz);
+    for (const y of [6.1, 9.4, 12.7]) tube(safety, 1.13, 1.25, 0.73, tx, y, tz);
+    tube(dark, 0.09, 0.24, 4.5, tx, 16.35, tz);
+    tube(this.beaconMat, 0.2, 0.2, 0.52, tx, 18.67, tz);
+    const dish = new THREE.SphereGeometry(3.6, 24, 8, 0, Math.PI * 2, Math.PI * 0.72, Math.PI * 0.28);
+    ceramic.side = THREE.DoubleSide;
+    part(ceramic, dish, tx - 2.5, 12.3, tz + 1.9, -0.92, 0.86);
+    part(dark, new THREE.CylinderGeometry(0.2, 0.1, 3.7, 8), tx - 1.46, 11.17, tz + 1.10, -0.92, 0.86);
+    part(flood, new THREE.SphereGeometry(0.21, 8, 6), tx - 2.5, 12.3, tz + 1.9);
 
-    this.beaconLight = new THREE.PointLight(0x38e8ff, 8, 90, 2);
-    this.beaconLight.position.set(16.6, 10.1, 0);
-    g.add(this.beaconLight);
-
-    const up = new THREE.Vector3(this.planet.launchpadDir.x, this.planet.launchpadDir.y, this.planet.launchpadDir.z);
-    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), up.normalize());
+    for (const [material, pieces] of batches) {
+      const geometry = mergeGeometries(pieces);
+      for (const piece of pieces) piece.dispose();
+      g.add(new THREE.Mesh(geometry, material));
+    }
     return g;
   }
 }
