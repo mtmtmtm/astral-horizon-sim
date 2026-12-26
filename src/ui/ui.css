@@ -1,0 +1,738 @@
+/* ASTRAL HORIZON — flight HUD and Galaxy Atlas.
+   Sizes are in em; HudManager / GalaxyMapUI set the root font size per viewport. */
+
+.ah-hud,
+.ah-atlas {
+  --ice: #4de2ff;
+  --amber: #ffba49;
+  --coral: #ff5a6e;
+  --emerald: #4be89a;
+  --text: #e6f1ff;
+  --muted: #9db4cc;
+  --line: rgba(140, 195, 230, 0.2);
+  --glass: rgba(6, 15, 28, 0.66);
+  --control: rgba(130, 185, 220, 0.1);
+  --mono: ui-monospace, 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.ah-hud [hidden],
+.ah-atlas [hidden],
+.ah-atlas[hidden] {
+  display: none !important;
+}
+
+/* ---------------------------------------------------------- shared parts */
+
+.ah-panel {
+  background: var(--glass);
+  border: 1px solid var(--line);
+  border-radius: 0.7em;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.ah-label {
+  font-size: max(10px, 0.76em);
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.ah-value {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ah-hud [data-tone='good'],
+.ah-atlas [data-tone='good'] {
+  color: var(--emerald);
+}
+.ah-hud [data-tone='warn'],
+.ah-atlas [data-tone='warn'] {
+  color: var(--amber);
+}
+.ah-hud [data-tone='bad'],
+.ah-atlas [data-tone='bad'] {
+  color: var(--coral);
+}
+
+.ah-dot {
+  flex: none;
+  width: 0.65em;
+  height: 0.65em;
+  border-radius: 50%;
+  background: var(--dot, var(--ice));
+}
+
+.ah-badge {
+  --tone: var(--ice);
+  flex: none;
+  padding: 0.25em 0.7em;
+  border-radius: 0.4em;
+  font-size: max(10px, 0.78em);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--tone) !important;
+  background: color-mix(in srgb, var(--tone) 15%, transparent);
+}
+.ah-badge[data-tone='ready'] {
+  --tone: var(--emerald);
+}
+.ah-badge[data-tone='warn'] {
+  --tone: var(--amber);
+}
+.ah-badge[data-tone='bad'] {
+  --tone: var(--coral);
+}
+.ah-badge--biome {
+  --tone: var(--dot);
+}
+
+.ah-btn,
+.ah-pill,
+.ah-cta,
+.ah-world-row {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.ah-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55em;
+  height: 2.5em;
+  padding: 0 0.85em;
+  border-radius: 0.5em;
+  font-size: max(10px, 0.8em);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  background: var(--control);
+  transition: background 120ms, color 120ms;
+}
+.ah-btn--square {
+  width: 2.5em;
+  padding: 0;
+  font-size: max(11px, 0.9em);
+}
+.ah-btn--primary {
+  color: var(--ice);
+  background: rgba(77, 226, 255, 0.16);
+}
+.ah-btn:hover:not(:disabled),
+.ah-pill:hover {
+  background: rgba(130, 200, 235, 0.24);
+}
+.ah-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ah-btn kbd {
+  padding: 0.05em 0.4em;
+  border-radius: 0.3em;
+  font-family: var(--mono);
+  font-size: 0.9em;
+  color: var(--muted);
+  background: rgba(2, 8, 18, 0.55);
+}
+
+.ah-hud button:focus-visible,
+.ah-atlas button:focus-visible,
+.ah-search:focus-visible {
+  outline: 2px solid var(--ice);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------- HUD */
+
+.ah-hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.ah-hud[data-covered='true'] {
+  visibility: hidden;
+}
+
+.ah-topbar {
+  position: absolute;
+  top: 0.9em;
+  left: 0.9em;
+  right: 0.9em;
+  display: flex;
+  align-items: center;
+  gap: 1.1em;
+  padding: 0.5em 0.6em 0.5em 1em;
+}
+.ah-world {
+  display: flex;
+  align-items: center;
+  gap: 0.7em;
+  min-width: 0;
+}
+.ah-world-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ah-world-names strong {
+  font-size: 1.1em;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.ah-world-names > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-world-meta {
+  font-size: max(10px, 0.8em);
+  color: var(--muted);
+}
+.ah-warp {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  margin-left: auto;
+}
+.ah-warp .ah-value {
+  min-width: 3.2em;
+  text-align: center;
+}
+.ah-actions {
+  display: flex;
+  gap: 0.4em;
+}
+.ah-actions [aria-pressed='false'] {
+  color: var(--muted);
+}
+
+.ah-banner {
+  --tone: var(--ice);
+  position: absolute;
+  top: 5.1em;
+  left: 50%;
+  width: max-content;
+  max-width: min(50em, 100% - 40em);
+  transform: translateX(-50%);
+  padding: 0.55em 1.1em;
+  overflow: hidden;
+  text-align: center;
+}
+.ah-banner[data-tone] {
+  color: var(--text);
+}
+.ah-banner[data-tone='ready'] {
+  --tone: var(--emerald);
+}
+.ah-banner[data-tone='warn'] {
+  --tone: var(--amber);
+}
+.ah-banner[data-tone='bad'] {
+  --tone: var(--coral);
+}
+.ah-banner[data-tone='status'],
+.ah-banner[data-tone='jump'],
+.ah-banner[data-tone='bad'] {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--tone) 17%, rgba(6, 15, 28, 0.78));
+}
+.ah-banner-line {
+  display: flex;
+  justify-content: center;
+  gap: 1em;
+  text-wrap: balance;
+}
+.ah-banner-bar {
+  min-width: 22em;
+  height: 0.35em;
+  margin: 0.5em 0 0.15em;
+  border-radius: 1em;
+  overflow: hidden;
+  background: rgba(130, 185, 220, 0.2);
+}
+.ah-banner-bar i {
+  display: block;
+  height: 100%;
+  background: var(--tone);
+  transform-origin: left;
+}
+
+.ah-telemetry {
+  position: absolute;
+  top: 5.1em;
+  left: 0.9em;
+  width: 16.5em;
+  padding: 0.8em 1em 0.9em;
+}
+.ah-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 0.3em;
+  font-size: 0.95em;
+  font-weight: 650;
+}
+.ah-gauge + .ah-heading {
+  margin-top: 0.85em;
+  padding-top: 0.75em;
+  border-top: 1px solid var(--line);
+}
+.ah-orbit-status {
+  font-size: max(10px, 0.82em);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.ah-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.8em;
+  padding: 0.11em 0;
+}
+.ah-row--large .ah-value {
+  font-size: 1.4em;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.ah-gauge {
+  --bar: var(--ice);
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+}
+.ah-gauge-track {
+  position: relative;
+  flex: 1;
+  height: 0.45em;
+  border-radius: 1em;
+  overflow: hidden;
+  background: rgba(130, 185, 220, 0.16);
+}
+.ah-gauge-track i {
+  position: absolute;
+  inset: 0;
+  background: var(--bar);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+.ah-gauge-track i[data-tone='warn'] {
+  background: var(--amber);
+}
+.ah-gauge-track i[data-tone='bad'] {
+  background: var(--coral);
+}
+.ah-gauge--heat {
+  --bar: var(--amber);
+  margin-top: 0.15em;
+}
+.ah-gauge--heat .ah-value {
+  min-width: 2.6em;
+  text-align: right;
+}
+.ah-gauge--fuel {
+  --bar: var(--emerald);
+}
+.ah-gauge--vertical {
+  flex-direction: column;
+  gap: 0.35em;
+  width: 3.1em;
+}
+.ah-gauge--vertical .ah-gauge-track {
+  width: 1.15em;
+  border-radius: 0.3em;
+  /* Quarter marks */
+  background: repeating-linear-gradient(
+    to top,
+    rgba(130, 185, 220, 0.16) 0 calc(25% - 1px),
+    rgba(190, 225, 245, 0.45) calc(25% - 1px) 25%
+  );
+}
+.ah-gauge--vertical .ah-gauge-track i {
+  transform: scaleY(0);
+  transform-origin: bottom;
+}
+.ah-gauge--vertical .ah-value {
+  font-size: max(10px, 0.82em);
+}
+
+.ah-deck {
+  position: absolute;
+  bottom: 0.9em;
+  left: 50%;
+  display: flex;
+  align-items: stretch;
+  gap: 1em;
+  padding: 0.7em 1em;
+  transform: translateX(-50%);
+}
+.ah-gauges {
+  display: flex;
+  gap: 0.2em;
+}
+.ah-navball {
+  display: block;
+  flex: none;
+}
+.ah-deck-controls {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.45em;
+  width: 15.2em;
+}
+.ah-sas {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.35em;
+}
+.ah-toggles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35em;
+  margin-top: 0.5em;
+}
+.ah-deck .ah-btn {
+  padding: 0;
+}
+.ah-sas .ah-btn[aria-pressed='true'] {
+  color: #03131b;
+  background: var(--ice);
+}
+.ah-toggles .ah-btn[aria-pressed='true'] {
+  color: var(--emerald);
+  background: rgba(75, 232, 154, 0.17);
+}
+.ah-toggles .ah-btn[data-busy='true'] {
+  color: var(--amber);
+}
+
+.ah-legend {
+  position: absolute;
+  right: 0.9em;
+  bottom: 0.9em;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5em;
+}
+.ah-legend-panel {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 0.25em 1.1em;
+  padding: 0.8em 1em;
+  font-size: max(11px, 0.88em);
+}
+.ah-legend-panel dt {
+  font-family: var(--mono);
+  color: var(--ice);
+}
+.ah-legend-toggle {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.ah-reticle {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  color: rgba(120, 232, 255, 0.72);
+}
+.ah-reticle-cross {
+  position: absolute;
+  width: 2em;
+  height: 2em;
+  margin: -1em;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  background: radial-gradient(circle, currentColor 1.5px, transparent 2px);
+}
+.ah-reticle-horizon::before,
+.ah-reticle-horizon::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  width: 7em;
+  height: 0.6em;
+  border-top: 1px solid currentColor;
+}
+.ah-reticle-horizon::before {
+  right: 4em;
+  border-left: 1px solid currentColor;
+}
+.ah-reticle-horizon::after {
+  left: 4em;
+  border-right: 1px solid currentColor;
+}
+.ah-reticle-pitch {
+  position: absolute;
+  top: 1.7em;
+  transform: translateX(-50%);
+  font-size: 0.85em;
+}
+
+/* ----------------------------------------------------------------- Atlas */
+
+.ah-atlas {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+  background: #03070f;
+  outline: none;
+}
+.ah-atlas-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75em 1.2em;
+  border-bottom: 1px solid var(--line);
+}
+.ah-eyebrow {
+  color: var(--ice);
+}
+.ah-atlas-header h1 {
+  font-size: 1.5em;
+  font-weight: 650;
+  line-height: 1.15;
+}
+.ah-atlas-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.ah-atlas-side {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 21em;
+  padding: 1em 0 0;
+  border-right: 1px solid var(--line);
+  background: #060d18;
+}
+.ah-search {
+  height: 2.6em;
+  margin: 0 1em;
+  padding: 0 0.85em;
+  border: 1px solid var(--line);
+  border-radius: 0.5em;
+  font: inherit;
+  color: inherit;
+  background: #0b1626;
+  user-select: text;
+}
+.ah-search::placeholder {
+  color: #8aa3bd;
+}
+.ah-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35em;
+  padding: 0.8em 1em;
+}
+.ah-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  padding: 0.35em 0.75em;
+  border-radius: 1em;
+  font-size: max(11px, 0.84em);
+  background: var(--control);
+}
+.ah-pill[aria-pressed='true'] {
+  color: #03131b;
+  font-weight: 600;
+  background: var(--ice);
+}
+.ah-pill[aria-pressed='true'] .ah-dot {
+  box-shadow: 0 0 0 1.5px #03131b;
+}
+.ah-result-count {
+  padding: 0 1.3em 0.5em;
+}
+.ah-world-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
+  scrollbar-color: #2b4560 transparent;
+}
+.ah-world-list-spacer {
+  position: relative;
+}
+.ah-world-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.8em;
+  width: 100%;
+  padding: 0 1em;
+  text-align: left;
+  background: transparent;
+}
+.ah-world-row:hover {
+  background: var(--control);
+}
+.ah-world-row[aria-pressed='true'] {
+  background: rgba(77, 226, 255, 0.16);
+}
+.ah-atlas .ah-world-row:focus-visible {
+  outline-offset: -2px;
+}
+.ah-world-row-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+.ah-world-row-text strong {
+  font-weight: 600;
+}
+.ah-world-row-text span {
+  font-size: max(10px, 0.8em);
+  color: var(--muted);
+}
+.ah-you {
+  font-size: max(10px, 0.76em);
+  font-weight: 700;
+  color: var(--emerald);
+}
+.ah-landing svg {
+  display: block;
+  width: 1.2em;
+  height: 1.2em;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ah-atlas-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.ah-galaxy-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+.ah-zoom {
+  position: absolute;
+  top: 1em;
+  right: 1em;
+  display: flex;
+  gap: 0.35em;
+}
+.ah-zoom .ah-btn {
+  font-size: max(11px, 0.9em);
+  background: rgba(14, 30, 48, 0.9);
+}
+
+.ah-dossier {
+  position: absolute;
+  left: 1em;
+  right: 1em;
+  bottom: 1em;
+  display: flex;
+  align-items: center;
+  gap: 1.3em;
+  max-width: 66em;
+  margin: 0 auto;
+  padding: 0.9em 1.2em;
+  background: rgba(6, 15, 28, 0.84);
+}
+.ah-preview {
+  flex: none;
+  width: 8.286em; /* 116px at the 14px base size */
+  height: 8.286em;
+}
+.ah-dossier-info {
+  flex: 1;
+  min-width: 0;
+}
+.ah-dossier-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6em;
+}
+.ah-dossier-title h2 {
+  font-size: 1.4em;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.ah-dossier-meta {
+  font-size: 0.9em;
+  color: var(--muted);
+}
+.ah-dossier-info p {
+  max-width: 62ch;
+  margin: 0.3em 0 0.6em;
+  font-size: 0.95em;
+}
+.ah-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4em 1.9em;
+}
+.ah-dossier-actions {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0.5em;
+  width: 14em;
+}
+.ah-cta {
+  height: 2.7em;
+  border-radius: 0.5em;
+  font-size: 1.1em;
+  font-weight: 700;
+  color: #03131b;
+  background: var(--ice);
+  transition: background 120ms;
+}
+.ah-cta:hover:not(:disabled) {
+  background: #9aefff;
+}
+.ah-cta:disabled {
+  color: var(--muted);
+  background: var(--control);
+  cursor: not-allowed;
+}
+.ah-btn--auto {
+  color: var(--amber);
+  background: rgba(255, 186, 73, 0.15);
+}
+.ah-rule {
+  font-size: max(11px, 0.88em);
+  color: var(--muted);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ah-hud *,
+  .ah-atlas * {
+    transition: none !important;
+  }
+}

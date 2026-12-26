@@ -1,0 +1,240 @@
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+export type BiomeType =
+  | 'temperate'
+  | 'desert'
+  | 'ice'
+  | 'volcanic'
+  | 'oceanic'
+  | 'barren'
+  | 'jungle'
+  | 'toxic'
+  | 'crystal'
+  | 'gas_giant';
+
+export type GalaxySector =
+  | 'Core Nexus'
+  | 'Cygnus Arm'
+  | 'Vela Expanse'
+  | 'Perseus Rim'
+  | 'Outer Halo';
+
+export interface PlanetDef {
+  id: string;
+  index: number;
+  name: string;
+  designation: string;
+  sector: GalaxySector;
+  biome: BiomeType;
+  seed: number;
+  featured: boolean;
+  landable: boolean;
+  description: string;
+
+  /** Position on the 2D/3D galaxy atlas, normalized roughly in [-1, 1] */
+  galaxyPos: { x: number; y: number; z: number };
+
+  /** Physical parameters in meters & seconds (playable orbital scale) */
+  radius: number; // Mean surface radius (m), e.g., 2400 m
+  terrainAmplitude: number; // Max terrain height offset (m), e.g., 140 m
+  seaLevel: number; // Relative to radius (m); if hasOcean is true, water is at radius + seaLevel
+  hasOcean: boolean;
+  surfaceGravity: number; // g0 at mean radius (m/s^2)
+  mu: number; // Standard gravitational parameter GM = g0 * R^2 (m^3/s^2)
+  rotationPeriod: number; // Sidereal rotation period (s)
+
+  /** Atmosphere parameters */
+  hasAtmosphere: boolean;
+  atmosphereHeight: number; // Top of atmosphere above radius (m)
+  atmosphereScaleHeight: number; // Exponential density falloff height (m)
+  atmosphereDensity: number; // Sea-level density relative to Earth (kg/m^3)
+  atmosphereColor: [number, number, number]; // RGB in [0, 1]
+  sunsetColor: [number, number, number]; // RGB in [0, 1]
+
+  /** Visual palette */
+  palette: {
+    deep: [number, number, number];
+    low: [number, number, number];
+    mid: [number, number, number];
+    high: [number, number, number];
+    peak: [number, number, number];
+    ocean: [number, number, number];
+    clouds: [number, number, number];
+    star: [number, number, number];
+  };
+  cloudCoverage: number; // 0..1
+  hasRings: boolean;
+  ringInnerRatio: number;
+  ringOuterRatio: number;
+  ringColor: [number, number, number];
+
+  /** Sun direction in planet-frame (unit vector) */
+  sunDir: Vec3;
+
+  /** Preferred safe landing / launchpad normal unit vector */
+  launchpadDir: Vec3;
+}
+
+export type SASMode =
+  | 'OFF'
+  | 'STAB'
+  | 'PROGRADE'
+  | 'RETROGRADE'
+  | 'RADIAL_OUT'
+  | 'SURFACE_LEVEL';
+
+export type CameraMode = 'CHASE' | 'COCKPIT' | 'ORBITAL';
+
+export type FlightPhase =
+  | 'LANDED'
+  | 'ATMOSPHERIC'
+  | 'SUBORBITAL'
+  | 'ORBIT'
+  | 'ESCAPE'
+  | 'JUMPING';
+
+export type JumpPhase = 'IDLE' | 'CHARGING' | 'JUMPING' | 'ARRIVING';
+
+export interface JumpState {
+  phase: JumpPhase;
+  targetPlanetId: string | null;
+  /** 0..1 progress within current phase */
+  phaseProgress: number;
+  /** 0..1 overall visual intensity of hyperspace tunnel */
+  tunnelIntensity: number;
+  /** Reason jump cannot be initiated, or null if ready */
+  blockedReason: string | null;
+}
+
+/**
+ * Ship local coordinate convention (Three.js right-handed):
+ * - Forward (Nose): (0, 0, -1)  -> Main engine accelerates along local -Z
+ * - Up (Dorsal):    (0, 1,  0)  -> VTOL hover thruster accelerates along local +Y
+ * - Right (Stbd):   (1, 0,  0)
+ */
+export interface ShipState {
+  /** Position relative to active planet center (meters, Float64) */
+  position: Vec3;
+  /** Velocity relative to active planet center (m/s, Float64) */
+  velocity: Vec3;
+  /** Orientation quaternion (local -> world) */
+  orientation: Quat;
+  /** Angular velocity in ship local frame (rad/s: pitch x, yaw y, roll z) */
+  angularVelocity: Vec3;
+
+  /** Control & propulsion state */
+  throttle: number; // 0..1 main engine throttle
+  vtolThrottle: number; // 0..1 vertical/VTOL thruster output
+  rcsThrust: Vec3; // -1..1 pitch/yaw/roll visual feedback
+  fuel: number; // 0..1 normalized propellant (auto-refuels when landed)
+  gearDeployed: boolean;
+  gearProgress: number; // 0..1 animation
+  hoverAssist: boolean;
+  sasMode: SASMode;
+
+  /** Derived surface & environment telemetry */
+  landed: boolean;
+  altitudeASL: number; // Distance from planet center minus planet.radius (m)
+  altitudeAGL: number; // Height of ship belly/gear above local terrain/ocean (m)
+  verticalSpeed: number; // Radial speed relative to planet (m/s)
+  horizontalSpeed: number; // Tangential speed relative to planet (m/s)
+  speed: number; // |velocity| (m/s)
+  atmosphericDensity: number; // kg/m^3 at current altitude
+  reentryHeat: number; // 0..1 thermal glow intensity
+  gForce: number; // Felt proper acceleration in Earth g's
+  lastTouchdownSpeed: number; // m/s on most recent landing
+  flightPhase: FlightPhase;
+}
+
+export interface OrbitElements {
+  valid: boolean;
+  /** Specific orbital energy (J/kg). < 0 bound ellipse, >= 0 escape hyperbola */
+  specificEnergy: number;
+  /** Specific angular momentum vector h = r x v */
+  angularMomentum: Vec3;
+  /** Eccentricity vector */
+  eccentricityVec: Vec3;
+  eccentricity: number;
+  semiMajorAxis: number; // meters (negative for hyperbola)
+  semiLatusRectum: number; // p = h^2 / mu (meters)
+  periapsisRadius: number; // meters from planet center
+  apoapsisRadius: number; // meters from planet center (Infinity if escape)
+  periapsisAltitude: number; // meters above planet.radius
+  apoapsisAltitude: number; // meters above planet.radius (Infinity if escape)
+  inclination: number; // radians [0, pi]
+  trueAnomaly: number; // radians
+  period: number; // orbital period in seconds (Infinity if escape)
+  timeToApoapsis: number; // seconds (NaN if escape)
+  timeToPeriapsis: number; // seconds
+  circularSpeed: number; // sqrt(mu / r) at current radius
+  escapeSpeed: number; // sqrt(2 * mu / r) at current radius
+  isBound: boolean;
+  isStableOrbit: boolean; // bound AND periapsis clears terrain + atmosphere
+  apoapsisPoint: Vec3 | null;
+  periapsisPoint: Vec3 | null;
+}
+
+export interface OrbitPathSample {
+  points: Vec3[];
+  isEscape: boolean;
+  impactsSurface: boolean;
+  apoapsisPoint: Vec3 | null;
+  periapsisPoint: Vec3 | null;
+}
+
+export interface FlightInput {
+  pitch: number; // -1..1 (S pitches nose up / W pitches nose down)
+  yaw: number; // -1..1 (A yaws left / D yaws right)
+  roll: number; // -1..1 (Q rolls left / E rolls right)
+  throttleDelta: number; // -1..1 continuous throttle change (Shift / Ctrl)
+  setThrottle: number | null; // Instant throttle set (Z -> 1, X -> 0)
+  vtolBoost: boolean; // Spacebar: vertical liftoff / hover thrust
+  vtolDescend: boolean; // C/Alt optional gentle descent thrust
+  toggleGear: boolean;
+  toggleHoverAssist: boolean;
+  cycleSAS: boolean;
+  setSAS: SASMode | null;
+  timeWarpDelta: number; // +1 or -1 step
+  cycleCamera: boolean;
+  toggleGalaxyMap: boolean;
+  quickOrbitAssist: boolean; // Optional button/key to insert into safe orbit for instant exploration
+}
+
+export interface TerrainSample {
+  /** Radius from planet center to solid ground (m) */
+  surfaceRadius: number;
+  /** Effective landing radius (max of solid ground and ocean if oceanic) */
+  collisionRadius: number;
+  /** Normalized elevation roughly in [-1, 1] */
+  elevation: number;
+  /** Surface color RGB in [0, 1] */
+  color: [number, number, number];
+  /** Whether point is submerged under ocean */
+  isOcean: boolean;
+  /** Whether point is on the flattened launchpad zone */
+  isLaunchpad: boolean;
+}
+
+export interface GameSnapshot {
+  planet: PlanetDef;
+  ship: ShipState;
+  orbit: OrbitElements;
+  jump: JumpState;
+  cameraMode: CameraMode;
+  timeWarp: number;
+  galaxyMapOpen: boolean;
+  audioMuted: boolean;
+  statusMessage: string | null;
+  elapsedTime: number;
+}

@@ -1,0 +1,443 @@
+import './ui.css';
+import { PHYSICS_CONSTANTS } from '../core/constants.ts';
+import type { BiomeType, GameSnapshot, PlanetDef } from '../core/types.ts';
+import { BIOME_INFO } from './biomes.ts';
+import {
+  button,
+  el,
+  formatDistance,
+  formatNumber,
+  formatSpeed,
+  setHidden,
+  setPressed,
+  setText,
+  uiScale,
+} from './dom.ts';
+import { GalaxyCanvas } from './GalaxyCanvas.ts';
+import { drawPlanetPreview } from './planetPreview.ts';
+
+export interface GalaxyMapCallbacks {
+  onClose: () => void;
+  onJumpToPlanet: (planetId: string) => void;
+  onQuickOrbitAndJump: (planetId: string) => void;
+}
+
+type Filter = 'all' | 'featured' | BiomeType;
+
+const FILTERS: ReadonlyArray<{ id: Filter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'featured', label: 'Featured' },
+  ...(
+    ['temperate', 'oceanic', 'volcanic', 'ice', 'desert', 'jungle', 'crystal', 'toxic', 'barren', 'gas_giant'] as const
+  ).map((id) => ({ id, label: BIOME_INFO[id].label })),
+];
+
+const BASE_FONT_PX = 14;
+const ROW_PX = 46;
+const PREVIEW_PX = 116;
+const OVERSCAN = 4;
+
+/** Down arrow onto a surface / a body with an orbit around it */
+const LANDABLE_ICON = 'M8 2v7M5 6.5 8 9.5l3-3M3 13h10';
+const ORBITAL_ICON = 'M5.5 8a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M1.5 8a6.5 2.6 0 1 0 13 0 6.5 2.6 0 1 0-13 0';
+
+function createIcon(parent: Element): { svg: SVGSVGElement; path: SVGPathElement } {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('role', 'img');
+  const path = document.createElementNS(ns, 'path');
+  svg.appendChild(path);
+  parent.appendChild(svg);
+  return { svg, path };
+}
+
+interface Row {
+  root: HTMLButtonElement;
+  dot: HTMLElement;
+  name: HTMLElement;
+  meta: HTMLElement;
+  tag: HTMLElement;
+  landing: HTMLElement;
+  icon: ReturnType<typeof createIcon>;
+}
+
+export class GalaxyMapUI {
+  private readonly root: HTMLElement;
+  private readonly listeners = new AbortController();
+  private readonly searchIndex: ReadonlyMap<PlanetDef, string>;
+  private open = false;
+  private scale = 1;
+
+  private filter: Filter = 'all';
+  private results: readonly PlanetDef[];
+  private selected: PlanetDef | null = null;
+  private current: PlanetDef | null = null;
+  private snapshot: GameSnapshot | null = null;
+
+  // Assigned by the build* methods called from the constructor
+  private search!: HTMLInputElement;
+  private readonly filterButtons = new Map<Filter, HTMLButtonElement>();
+  private resultCount!: HTMLElement;
+  private list!: HTMLElement;
+  private listSpacer!: HTMLElement;
+  private readonly rows: Row[] = [];
+  private map!: GalaxyCanvas;
+  private dossier!: HTMLElement;
+  private preview!: HTMLCanvasElement;
+  private name!: HTMLElement;
+  private meta!: HTMLElement;
+  private biomeBadge!: HTMLElement;
+  private landingBadge!: HTMLElement;
+  private description!: HTMLElement;
+  private radius!: HTMLElement;
+  private gravity!: HTMLElement;
+  private atmosphere!: HTMLElement;
+  private orbitSpeed!: HTMLElement;
+  private rule!: HTMLElement;
+  private jumpButton!: HTMLButtonElement;
+  private autoButton!: HTMLButtonElement;
+  private readonly dossierObserver: ResizeObserver;
+
+  constructor(
+    container: HTMLElement,
+    private readonly worlds: readonly PlanetDef[],
+    private readonly callbacks: GalaxyMapCallbacks
+  ) {
+    this.results = worlds;
+    this.searchIndex = new Map(
+      worlds.map((w) => [w, `${w.name}\n${w.designation}\n${w.sector}`.toLowerCase()])
+    );
+
+    this.root = el('div', 'ah-atlas', container);
+    this.root.hidden = true;
+    this.root.tabIndex = -1;
+    this.root.setAttribute('role', 'dialog');
+    this.root.setAttribute('aria-modal', 'true');
+    this.root.setAttribute('aria-label', 'Galaxy Map');
+
+    this.buildHeader();
+    const body = el('div', 'ah-atlas-body', this.root);
+    this.buildSidebar(body);
+    this.buildMap(body);
+
+    this.dossierObserver = new ResizeObserver(() => this.updateInset());
+    this.dossierObserver.observe(this.dossier);
+    window.addEventListener('resize', this.layout, { signal: this.listeners.signal });
+  }
+
+  setOpen(open: boolean, snapshot?: GameSnapshot): void {
+    if (snapshot) this.applySnapshot(snapshot);
+    if (open === this.open) return;
+    this.open = open;
+    this.root.hidden = !open;
+
+    if (!open) {
+      this.map.stop();
+      // Keyboard focus left in the search box would swallow the flight keys
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && this.root.contains(active)) active.blur();
+      return;
+    }
+
+    this.layout();
+    this.select(this.selected ?? this.current ?? this.worlds[0]);
+    this.map.start();
+    this.root.focus({ preventScroll: true });
+  }
+
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  update(snapshot: GameSnapshot): void {
+    if (this.open) this.applySnapshot(snapshot);
+  }
+
+  dispose(): void {
+    this.listeners.abort();
+    this.dossierObserver.disconnect();
+    this.map.dispose();
+    this.root.remove();
+  }
+
+  // ---------------------------------------------------------------- build
+
+  private buildHeader(): void {
+    const header = el('header', 'ah-atlas-header', this.root);
+    const titles = el('div', '', header);
+    el('span', 'ah-label ah-eyebrow', titles, `ASTRAL HORIZON · ${formatNumber(this.worlds.length)} WORLDS`);
+    el('h1', '', titles, 'Galaxy Map');
+    const close = button('ah-btn', header, 'CLOSE', 'Close the galaxy map [Esc]', () =>
+      this.callbacks.onClose()
+    );
+    el('kbd', '', close, 'ESC');
+  }
+
+  private buildSidebar(parent: Element): void {
+    const side = el('aside', 'ah-atlas-side', parent);
+
+    this.search = el('input', 'ah-search', side);
+    this.search.type = 'text';
+    this.search.placeholder = 'Search name, designation or sector';
+    this.search.setAttribute('aria-label', 'Search worlds');
+    this.search.autocomplete = 'off';
+    this.search.spellcheck = false;
+    this.search.addEventListener('input', () => this.applyFilter());
+    this.search.addEventListener('keydown', this.onSearchKey);
+
+    const filters = el('div', 'ah-filters', side);
+    for (const { id, label } of FILTERS) {
+      const pill = button('ah-pill', filters, '', '', () => {
+        this.filter = id;
+        this.applyFilter();
+      });
+      if (id !== 'all' && id !== 'featured') {
+        el('i', 'ah-dot', pill).style.setProperty('--dot', BIOME_INFO[id].color);
+      }
+      pill.append(label);
+      setPressed(pill, id === this.filter);
+      this.filterButtons.set(id, pill);
+    }
+
+    this.resultCount = el('div', 'ah-label ah-result-count', side);
+    this.resultCount.setAttribute('role', 'status');
+    this.list = el('div', 'ah-world-list', side);
+    this.listSpacer = el('div', 'ah-world-list-spacer', this.list);
+    this.list.addEventListener('scroll', () => this.renderRows(), { passive: true });
+    this.updateResultCount();
+  }
+
+  private buildMap(parent: Element): void {
+    const stage = el('main', 'ah-atlas-stage', parent);
+    this.map = new GalaxyCanvas(stage, this.worlds, {
+      onSelect: (planet) => {
+        this.select(planet);
+        this.scrollToSelected();
+      },
+    });
+
+    const zoom = el('div', 'ah-zoom', stage);
+    button('ah-btn ah-btn--square', zoom, '+', 'Zoom in', () => this.map.zoomBy(1.8));
+    button('ah-btn ah-btn--square', zoom, '−', 'Zoom out', () => this.map.zoomBy(1 / 1.8));
+    button('ah-btn', zoom, 'Fit', 'Show the whole galaxy', () => this.map.fit());
+
+    this.buildDossier(stage);
+  }
+
+  private buildDossier(parent: Element): void {
+    this.dossier = el('section', 'ah-panel ah-dossier', parent);
+    this.dossier.setAttribute('aria-label', 'Selected world');
+    this.preview = el('canvas', 'ah-preview', this.dossier);
+
+    const info = el('div', 'ah-dossier-info', this.dossier);
+    const title = el('div', 'ah-dossier-title', info);
+    this.name = el('h2', '', title);
+    this.biomeBadge = el('span', 'ah-badge ah-badge--biome', title);
+    this.landingBadge = el('span', 'ah-badge', title);
+    this.meta = el('div', 'ah-dossier-meta', info);
+    this.description = el('p', '', info);
+
+    const stats = el('dl', 'ah-stats', info);
+    const stat = (label: string, title: string): HTMLElement => {
+      const item = el('div', '', stats);
+      item.title = title;
+      el('dt', 'ah-label', item, label);
+      return el('dd', 'ah-value', item);
+    };
+    this.radius = stat('Radius', 'Mean surface radius');
+    this.gravity = stat('Gravity', 'Surface gravity relative to Earth');
+    this.atmosphere = stat('Atmosphere', 'Height of the top of the atmosphere');
+    this.orbitSpeed = stat('Low orbit Vc', 'Circular orbit speed just above the atmosphere');
+
+    const actions = el('div', 'ah-dossier-actions', this.dossier);
+    this.jumpButton = button('ah-cta', actions, 'JUMP →', 'Space jump to this world', () => {
+      if (this.selected) this.callbacks.onJumpToPlanet(this.selected.id);
+    });
+    this.autoButton = button(
+      'ah-btn ah-btn--auto',
+      actions,
+      'Auto-Orbit & Jump',
+      'Place the ship in a safe orbit, then jump',
+      () => {
+        if (this.selected) this.callbacks.onQuickOrbitAndJump(this.selected.id);
+      }
+    );
+    this.rule = el('p', 'ah-rule', actions);
+    this.rule.setAttribute('role', 'status');
+  }
+
+  // ------------------------------------------------------- filter and list
+
+  private applyFilter(): void {
+    const query = this.search.value.trim().toLowerCase();
+    const { filter } = this;
+    const unfiltered = query === '' && filter === 'all';
+    this.results = unfiltered
+      ? this.worlds
+      : this.worlds.filter(
+          (w) =>
+            (filter === 'all' || (filter === 'featured' ? w.featured : w.biome === filter)) &&
+            this.searchIndex.get(w)!.includes(query)
+        );
+    for (const [id, pill] of this.filterButtons) setPressed(pill, id === filter);
+    this.map.setMatches(unfiltered ? null : new Set(this.results));
+    this.updateResultCount();
+    this.list.scrollTop = 0;
+    this.renderRows();
+  }
+
+  private updateResultCount(): void {
+    const n = this.results.length;
+    setText(
+      this.resultCount,
+      n === 0 ? 'No worlds match' : `${formatNumber(n)} ${n === 1 ? 'world' : 'worlds'}`
+    );
+  }
+
+  /** Enter picks the top hit; arrows step through results without leaving the box. */
+  private readonly onSearchKey = (e: KeyboardEvent): void => {
+    if (!['Enter', 'ArrowDown', 'ArrowUp'].includes(e.key) || this.results.length === 0) return;
+    e.preventDefault();
+    const at = this.selected ? this.results.indexOf(this.selected) : -1;
+    const next =
+      e.key === 'ArrowDown' ? at + 1 : e.key === 'ArrowUp' ? at - 1 : Math.max(0, at);
+    const planet = this.results[Math.max(0, Math.min(this.results.length - 1, next))];
+    this.select(planet);
+    this.scrollToSelected();
+    this.map.focus(planet);
+  };
+
+  private get rowHeight(): number {
+    return Math.round(ROW_PX * this.scale);
+  }
+
+  private createRow(): Row {
+    const root = button('ah-world-row', this.listSpacer, '', '', () => {
+      const planet = this.results[Number(root.dataset.index)];
+      if (!planet) return;
+      this.select(planet);
+      this.map.focus(planet);
+    });
+    const dot = el('i', 'ah-dot', root);
+    const text = el('span', 'ah-world-row-text', root);
+    const name = el('strong', '', text);
+    const meta = el('span', '', text);
+    const tag = el('span', 'ah-you', root, 'YOU');
+    const landing = el('span', 'ah-landing', root);
+    const icon = createIcon(landing);
+    return { root, dot, name, meta, tag, landing, icon };
+  }
+
+  /** Virtualized: only the visible rows exist, recycled while scrolling. */
+  private renderRows(): void {
+    if (!this.open) return;
+    const h = this.rowHeight;
+    this.listSpacer.style.height = `${this.results.length * h}px`;
+    const first = Math.max(0, Math.floor(this.list.scrollTop / h) - OVERSCAN);
+    const needed = Math.ceil(this.list.clientHeight / h) + OVERSCAN * 2;
+    while (this.rows.length < needed) this.rows.push(this.createRow());
+
+    this.rows.forEach((row, i) => {
+      const index = first + i;
+      const planet = i < needed ? this.results[index] : undefined;
+      setHidden(row.root, !planet);
+      if (!planet) return;
+      row.root.dataset.index = String(index);
+      row.root.style.height = `${h}px`;
+      row.root.style.transform = `translateY(${index * h}px)`;
+      setPressed(row.root, planet === this.selected);
+      row.dot.style.setProperty('--dot', BIOME_INFO[planet.biome].color);
+      setText(row.name, planet.name);
+      setText(row.meta, `${planet.designation} · ${planet.sector}`);
+      setHidden(row.tag, planet !== this.current);
+      const landing = planet.landable ? 'Landable' : 'Orbital only';
+      if (row.landing.title !== landing) {
+        row.landing.title = landing;
+        row.icon.svg.setAttribute('aria-label', landing);
+        row.icon.path.setAttribute('d', planet.landable ? LANDABLE_ICON : ORBITAL_ICON);
+      }
+    });
+  }
+
+  private scrollToSelected(): void {
+    const index = this.selected ? this.results.indexOf(this.selected) : -1;
+    if (index < 0) return;
+    const h = this.rowHeight;
+    const top = index * h;
+    const { scrollTop, clientHeight } = this.list;
+    if (top < scrollTop || top + h > scrollTop + clientHeight) {
+      this.list.scrollTop = top - (clientHeight - h) / 2;
+    }
+    this.renderRows();
+  }
+
+  // --------------------------------------------------- selection and state
+
+  private select(planet: PlanetDef): void {
+    this.selected = planet;
+    this.map.setSelected(planet);
+
+    const biome = BIOME_INFO[planet.biome];
+    setText(this.name, planet.name);
+    setText(this.meta, `${planet.designation} · ${planet.sector}`);
+    setText(this.biomeBadge, biome.label);
+    this.biomeBadge.style.setProperty('--dot', biome.color);
+    setText(this.landingBadge, planet.landable ? 'LANDABLE' : 'ORBITAL ONLY');
+    this.landingBadge.dataset.tone = planet.landable ? 'ready' : 'warn';
+    setText(this.description, planet.description);
+    setText(this.radius, formatDistance(planet.radius));
+    setText(this.gravity, `${formatNumber(planet.surfaceGravity / 9.80665, 2)} g`);
+    setText(this.atmosphere, planet.hasAtmosphere ? formatDistance(planet.atmosphereHeight) : 'None');
+    const lowOrbit = planet.radius + planet.atmosphereHeight + PHYSICS_CONSTANTS.JUMP_MIN_CLEARANCE;
+    setText(this.orbitSpeed, formatSpeed(Math.sqrt(planet.mu / lowOrbit)));
+    drawPlanetPreview(this.preview, planet, PREVIEW_PX * this.scale);
+
+    this.renderRows();
+    this.updateActions();
+  }
+
+  private applySnapshot(snapshot: GameSnapshot): void {
+    this.snapshot = snapshot;
+    if (snapshot.planet.id !== this.current?.id) {
+      // The highlight and list compare by reference, so use our own instance
+      this.current = this.worlds.find((w) => w.id === snapshot.planet.id) ?? snapshot.planet;
+      this.map.setCurrent(this.current);
+      this.renderRows();
+    }
+    this.updateActions();
+  }
+
+  private updateActions(): void {
+    const { selected, snapshot } = this;
+    if (!selected || !snapshot) return;
+    const here = selected === this.current;
+    const jumping = snapshot.jump.phase !== 'IDLE';
+    const blocked = snapshot.jump.blockedReason;
+
+    this.jumpButton.disabled = here || jumping || blocked !== null;
+    setHidden(this.autoButton, here || jumping || blocked === null);
+    const rule = here
+      ? 'You are here. Select another world to jump.'
+      : jumping
+        ? 'Jump in progress'
+        : (blocked ?? 'Jump Drive ready');
+    setText(this.rule, rule);
+    this.rule.dataset.tone = here || jumping ? '' : blocked ? 'warn' : 'good';
+  }
+
+  private readonly layout = (): void => {
+    this.scale = uiScale();
+    this.root.style.fontSize = `${BASE_FONT_PX * this.scale}px`;
+    if (!this.open) return;
+    this.map.setUiScale(this.scale);
+    if (this.selected) drawPlanetPreview(this.preview, this.selected, PREVIEW_PX * this.scale);
+    this.updateInset();
+    this.renderRows();
+  };
+
+  private updateInset(): void {
+    const stage = this.dossier.parentElement;
+    if (this.open && stage) this.map.setBottomInset(stage.clientHeight - this.dossier.offsetTop);
+  }
+}
