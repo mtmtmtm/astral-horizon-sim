@@ -5,6 +5,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { SoundEngine } from '../audio/SoundEngine.ts';
 import { GALAXY_CONSTANTS } from '../core/constants.ts';
+import { getQualityProfile, type QualityProfile } from '../core/device.ts';
 import type {
   CameraMode,
   FlightInput,
@@ -20,6 +21,7 @@ import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
 import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
 import { HudManager } from '../ui/HudManager.ts';
 import { InputManager } from '../ui/InputManager.ts';
+import { TouchControls } from '../ui/TouchControls.ts';
 
 const CAMERA_MODES: readonly CameraMode[] = ['CHASE', 'COCKPIT', 'ORBITAL'];
 
@@ -28,10 +30,11 @@ const BASE_BLOOM_STRENGTH = 0.55;
 
 export class GameEngine {
   private readonly canvas: HTMLCanvasElement;
+  private readonly quality: QualityProfile;
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly composer: EffectComposer;
-  private readonly bloomPass: UnrealBloomPass;
-  private readonly renderTarget: THREE.WebGLRenderTarget;
+  private readonly composer: EffectComposer | null;
+  private readonly bloomPass: UnrealBloomPass | null;
+  private readonly renderTarget: THREE.WebGLRenderTarget | null;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
 
@@ -41,11 +44,14 @@ export class GameEngine {
   private readonly vfxRenderer: SpaceVfxRenderer;
   private readonly sound: SoundEngine;
   private readonly input: InputManager;
+  private readonly touchControls: TouchControls;
   private readonly hud: HudManager;
   private readonly galaxyMap: GalaxyMapUI;
 
   private cameraMode: CameraMode = 'CHASE';
   private galaxyMapOpen = false;
+  private touchControlsEnabled: boolean;
+  private contextLost = false;
   private elapsedTime = 0;
   private lastFrameMs = 0;
   private rafId = 0;
@@ -96,15 +102,17 @@ export class GameEngine {
     galaxyMapRoot: HTMLElement
   ) {
     this.canvas = canvas;
+    this.quality = getQualityProfile();
+    this.touchControlsEnabled = this.quality.isPrimaryTouch;
 
     const width = window.innerWidth;
     const height = Math.max(1, window.innerHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.quality.maxDpr;
 
     // 1. WebGL2 Renderer with logarithmic depth & ACES Filmic tone mapping
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
+      antialias: !this.quality.isMobile,
       powerPreference: 'high-performance',
       logarithmicDepthBuffer: true,
     });
@@ -126,30 +134,48 @@ export class GameEngine {
     );
     this.scene.add(this.camera);
 
-    // 3. HDR Half-Float Post-Processing Pipeline (selective cinematic UnrealBloom)
-    this.renderTarget = new THREE.WebGLRenderTarget(
-      Math.floor(width * dpr),
-      Math.floor(height * dpr),
-      {
-        type: THREE.HalfFloatType,
-        samples: 4,
-      }
-    );
-    this.composer = new EffectComposer(this.renderer, this.renderTarget);
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(width, height);
+    // 3. HDR Half-Float Post-Processing Pipeline (iOS-safe sample count & scaled bloom)
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    let renderTarget: THREE.WebGLRenderTarget | null = null;
+    if (this.quality.bloomEnabled) {
+      try {
+        renderTarget = new THREE.WebGLRenderTarget(
+          Math.max(1, Math.floor(width * dpr)),
+          Math.max(1, Math.floor(height * dpr)),
+          {
+            type: THREE.HalfFloatType,
+            samples: this.quality.bloomSamples,
+          }
+        );
+        composer = new EffectComposer(this.renderer, renderTarget);
+        composer.setPixelRatio(dpr);
+        composer.setSize(width, height);
 
-    const renderPass = new RenderPass(this.scene, this.camera);
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
-      BASE_BLOOM_STRENGTH,
-      0.48,
-      0.95
-    );
-    const outputPass = new OutputPass();
-    this.composer.addPass(renderPass);
-    this.composer.addPass(this.bloomPass);
-    this.composer.addPass(outputPass);
+        const renderPass = new RenderPass(this.scene, this.camera);
+        const bloomW = Math.max(1, Math.floor(width * this.quality.bloomResolutionScale));
+        const bloomH = Math.max(1, Math.floor(height * this.quality.bloomResolutionScale));
+        bloomPass = new UnrealBloomPass(
+          new THREE.Vector2(bloomW, bloomH),
+          BASE_BLOOM_STRENGTH,
+          0.48,
+          0.95
+        );
+        const outputPass = new OutputPass();
+        composer.addPass(renderPass);
+        composer.addPass(bloomPass);
+        composer.addPass(outputPass);
+      } catch {
+        composer?.dispose();
+        renderTarget?.dispose();
+        composer = null;
+        bloomPass = null;
+        renderTarget = null;
+      }
+    }
+    this.composer = composer;
+    this.bloomPass = bloomPass;
+    this.renderTarget = renderTarget;
 
     // 4. Simulation & Render Subsystems (PlanetRenderer owns dynamic sun/sky lighting)
     const homeworld = getPlanetById(GALAXY_CONSTANTS.HOMEWORLD_ID);
@@ -167,11 +193,16 @@ export class GameEngine {
     this.vfxRenderer.setPlanet(homeworld);
     this.scene.add(this.vfxRenderer.group);
 
-    // 5. Audio & Input
+    // 5. Audio, Input & Virtual Touch Flight Deck
     this.sound = new SoundEngine();
     this.input = new InputManager(canvas, {
       onUserGesture: () => this.sound.unlock(),
     });
+
+    this.touchControls = new TouchControls({
+      onUserGesture: () => this.sound.unlock(),
+    });
+    this.touchControls.setVisible(this.touchControlsEnabled);
 
     // 6. HUD & Galaxy Atlas UI
     this.hud = new HudManager(hudRoot, {
@@ -202,7 +233,12 @@ export class GameEngine {
         const muted = this.sound.toggleMute();
         this.showStatus(muted ? 'Audio muted' : 'Audio enabled');
       },
+      onToggleTouchControls: () => {
+        this.setTouchControlsEnabled(!this.touchControlsEnabled);
+      },
     });
+    this.hud.setTouchMode(this.touchControlsEnabled);
+    hudRoot.appendChild(this.touchControls.element);
 
     this.galaxyMap = new GalaxyMapUI(galaxyMapRoot, GALAXY_WORLDS, {
       onClose: () => this.setGalaxyMapOpen(false),
@@ -211,7 +247,15 @@ export class GameEngine {
     });
 
     window.addEventListener('resize', this.onResize);
-    this.showStatus('Aurelia Prime · Launchpad Alpha — Hold SPACE to lift off');
+    window.addEventListener('orientationchange', this.onResize);
+    canvas.addEventListener('webglcontextlost', this.onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
+
+    this.showStatus(
+      this.touchControlsEnabled
+        ? 'Aurelia Prime · Launchpad Alpha — Hold VTOL LIFT to take off'
+        : 'Aurelia Prime · Launchpad Alpha — Hold SPACE to lift off'
+    );
   }
 
   public start(): void {
@@ -223,29 +267,50 @@ export class GameEngine {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('orientationchange', this.onResize);
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.input.dispose();
+    this.touchControls.dispose();
     this.hud.dispose();
     this.galaxyMap.dispose();
     this.planetRenderer.dispose();
     this.shipRenderer.dispose();
     this.vfxRenderer.dispose();
     this.sound.dispose();
-    this.composer.dispose();
-    this.renderTarget.dispose();
+    this.composer?.dispose();
+    this.renderTarget?.dispose();
     this.renderer.dispose();
   }
+
+  private onContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+  };
+
+  private onContextRestored = (): void => {
+    this.contextLost = false;
+    this.onResize();
+  };
 
   private onResize = (): void => {
     const w = window.innerWidth;
     const h = Math.max(1, window.innerHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.quality.maxDpr);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h);
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(w, h);
-    this.bloomPass.setSize(w, h);
+    if (this.composer) {
+      this.composer.setPixelRatio(dpr);
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(
+        Math.max(1, Math.floor(w * this.quality.bloomResolutionScale)),
+        Math.max(1, Math.floor(h * this.quality.bloomResolutionScale))
+      );
+    }
   };
 
   private showStatus(msg: string, durationSec = 4.2): void {
@@ -259,9 +324,17 @@ export class GameEngine {
     this.showStatus(`Camera: ${this.cameraMode}`, 2.2);
   }
 
+  private setTouchControlsEnabled(enabled: boolean): void {
+    this.touchControlsEnabled = enabled;
+    this.hud.setTouchMode(enabled);
+    this.touchControls.setVisible(enabled && !this.galaxyMapOpen);
+    this.showStatus(enabled ? 'Touch flight controls enabled' : 'Touch flight controls hidden', 2.4);
+  }
+
   private setGalaxyMapOpen(open: boolean): void {
     if (this.galaxyMapOpen === open) return;
     this.galaxyMapOpen = open;
+    this.touchControls.setVisible(this.touchControlsEnabled && !open);
     this.galaxyMap.setOpen(open, this.buildSnapshot());
   }
 
@@ -304,9 +377,18 @@ export class GameEngine {
     };
   }
 
-  private mergePendingHudInput(base: FlightInput): FlightInput {
+  private mergeInputs(base: FlightInput): FlightInput {
+    const touch = this.touchControls.consumeState();
+    const clampAxis = (v: number) => Math.max(-1, Math.min(1, v));
+
     const merged: FlightInput = {
       ...base,
+      pitch: clampAxis(base.pitch + touch.pitch),
+      yaw: clampAxis(base.yaw + touch.yaw),
+      roll: clampAxis(base.roll + touch.roll),
+      setThrottle: base.setThrottle ?? touch.setThrottle,
+      vtolBoost: base.vtolBoost || touch.vtolBoost,
+      vtolDescend: base.vtolDescend || touch.vtolDescend,
       setSAS: this.pendingSAS ?? base.setSAS,
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
@@ -504,19 +586,22 @@ export class GameEngine {
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();
     }
-    this.bloomPass.strength =
-      BASE_BLOOM_STRENGTH + jump.tunnelIntensity * 0.35 + ship.reentryHeat * 0.18;
+    if (this.bloomPass) {
+      this.bloomPass.strength =
+        BASE_BLOOM_STRENGTH + jump.tunnelIntensity * 0.35 + ship.reentryHeat * 0.18;
+    }
   }
 
   private loop = (nowMs: number): void => {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.loop);
+    if (this.contextLost) return;
 
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
     this.lastFrameMs = nowMs;
     this.elapsedTime += dt;
 
-    // 1. Gather keyboard + HUD button inputs
+    // 1. Gather keyboard + touch + HUD button inputs
     const rawInput = this.input.consumeFrameInput(this.galaxyMapOpen);
     if (rawInput.toggleGalaxyMap) {
       this.setGalaxyMapOpen(!this.galaxyMapOpen);
@@ -525,7 +610,7 @@ export class GameEngine {
       this.cycleCamera();
     }
 
-    const input = this.mergePendingHudInput(rawInput);
+    const input = this.mergeInputs(rawInput);
 
     // Track gear toggle for audio cue
     const prevGear = this.flight.getShipState().gearDeployed;
@@ -535,6 +620,9 @@ export class GameEngine {
     const ship = this.flight.getShipState();
     const planet = this.flight.getPlanet();
     const jump = this.flight.getJumpState();
+
+    // Sync touch throttle slider indicator with physics state (e.g. auto-cut on landing)
+    this.touchControls.syncThrottle(ship.throttle);
 
     if (ship.gearDeployed !== prevGear) {
       this.sound.playGearToggle(ship.gearDeployed);
@@ -584,8 +672,12 @@ export class GameEngine {
       this.elapsedTime
     );
 
-    // 6. Render HDR WebGL frame through selective Bloom + ACES OutputPass
-    this.composer.render();
+    // 6. Render HDR WebGL frame (with graceful non-bloom fallback)
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
 
     // 7. Update WebAudio & HUD / Galaxy Map UI
     this.sound.update(ship, jump);

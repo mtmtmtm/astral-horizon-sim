@@ -27,6 +27,12 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `O` | Quick circular orbit insertion |
 | Mouse Drag / Wheel | Orbit & zoom camera |
 
+### Mobile / iPhone Touch Controls
+- Automatically enabled on phones & tablets (toggleable via the **TOUCH** HUD button):
+  - **Left Thumb:** Attitude virtual joystick (pitch/yaw) + **ROLL** buttons
+  - **Right Thumb:** Vertical main throttle slider (`0%` / `MAX`) + holdable **VTOL LIFT** & **DESC** buttons
+  - **Viewport / Galaxy Map:** 1-finger drag to orbit/pan, **2-finger pinch to zoom**, and **TELEM** toggle for full orbital telemetry.
+
 ## Local Development
 ```bash
 npm install

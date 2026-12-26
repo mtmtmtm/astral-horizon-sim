@@ -6,6 +6,11 @@ import { seededRandom } from './planetPreview.ts';
 const MIN_ZOOM = 0.7;
 const MAX_ZOOM = 40;
 const HIT_RADIUS_PX = 12;
+const TOUCH_HIT_RADIUS_PX = 24;
+/** Movement allowed within a click or tap before it becomes a pan */
+const CLICK_SLOP_PX = 4;
+const TOUCH_SLOP_PX = 9;
+const MIN_PINCH_PX = 30;
 const NEBULA_PX = 1024;
 /** Half-width of the area covered by the nebula image, in galaxy units */
 const NEBULA_EXTENT = 1.25;
@@ -129,7 +134,10 @@ export class GalaxyCanvas {
   private selected: PlanetDef | null = null;
   private current: PlanetDef | null = null;
   private hovered: PlanetDef | null = null;
-  private drag: { id: number; x: number; y: number; moved: boolean } | null = null;
+  /** Last position of every pressed pointer, relative to the canvas */
+  private readonly pointers = new Map<number, { x: number; y: number }>();
+  /** From the first press to the last release; `moved` rules out a tap */
+  private gesture: { startX: number; startY: number; moved: boolean } | null = null;
 
   constructor(
     parent: Element,
@@ -156,7 +164,8 @@ export class GalaxyCanvas {
     this.element.addEventListener('pointerdown', this.onPointerDown, { signal });
     this.element.addEventListener('pointermove', this.onPointerMove, { signal });
     this.element.addEventListener('pointerup', this.onPointerUp, { signal });
-    this.element.addEventListener('pointercancel', () => (this.drag = null), { signal });
+    this.element.addEventListener('pointercancel', this.onPointerLost, { signal });
+    this.element.addEventListener('lostpointercapture', this.onPointerLost, { signal });
     this.element.addEventListener('pointerleave', () => this.setHovered(null), { signal });
     this.element.addEventListener('wheel', this.onWheel, { signal, passive: false });
     this.resizeObserver = new ResizeObserver(this.resize);
@@ -171,7 +180,8 @@ export class GalaxyCanvas {
   stop(): void {
     cancelAnimationFrame(this.frame);
     this.frame = 0;
-    this.drag = null;
+    this.pointers.clear();
+    this.gesture = null;
     this.hovered = null;
   }
 
@@ -507,9 +517,11 @@ export class GalaxyCanvas {
 
   // ----------------------------------------------------------- interaction
 
-  private pick(px: number, py: number): PlanetDef | null {
+  private pick(e: PointerEvent): PlanetDef | null {
+    const { x: px, y: py } = this.localPoint(e);
     let best: PlanetDef | null = null;
-    let bestScore = HIT_RADIUS_PX * this.uiScale;
+    let bestScore =
+      e.pointerType === 'touch' ? TOUCH_HIT_RADIUS_PX : HIT_RADIUS_PX * this.uiScale;
     for (const planet of this.worlds) {
       if (this.isDimmed(planet)) continue;
       const d = Math.hypot(this.screenX(planet.galaxyPos.x) - px, this.screenY(planet.galaxyPos.y) - py);
@@ -525,57 +537,102 @@ export class GalaxyCanvas {
 
   private setHovered(planet: PlanetDef | null): void {
     this.hovered = planet;
-    this.element.style.cursor = this.drag?.moved ? 'grabbing' : planet ? 'pointer' : 'grab';
+    this.element.style.cursor = this.gesture?.moved ? 'grabbing' : planet ? 'pointer' : 'grab';
   }
 
-  private readonly onPointerDown = (e: PointerEvent): void => {
-    if (e.button !== 0 || this.drag) return;
-    this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
-    this.element.setPointerCapture(e.pointerId);
-  };
+  private localPoint(e: PointerEvent): { x: number; y: number } {
+    const rect = this.element.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
 
-  private readonly onPointerMove = (e: PointerEvent): void => {
-    const drag = this.drag;
-    if (!drag) {
-      this.setHovered(this.pick(e.offsetX, e.offsetY));
-      return;
-    }
-    if (e.pointerId !== drag.id) return;
-    const dx = e.clientX - drag.x;
-    const dy = e.clientY - drag.y;
-    // Small jitter during a click should not turn it into a pan
-    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-    drag.moved = true;
-    drag.x = e.clientX;
-    drag.y = e.clientY;
+  private panBy(dx: number, dy: number): void {
     this.flight = null;
     this.centerX = clamp(this.centerX - dx / this.pixelsPerUnit, -1.1, 1.1);
     this.centerY = clamp(this.centerY + dy / this.pixelsPerUnit, -1.1, 1.1);
     this.dirty = true;
+  }
+
+  /** Zooms while keeping the galaxy point under (px, py) fixed. */
+  private zoomAt(px: number, py: number, factor: number): void {
+    const before = this.pixelsPerUnit;
+    this.flight = null;
+    this.zoom = clamp(this.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+    const after = this.pixelsPerUnit;
+    const mx = px - this.width / 2;
+    const my = this.viewHeight / 2 - py;
+    this.centerX = clamp(this.centerX + mx / before - mx / after, -1.1, 1.1);
+    this.centerY = clamp(this.centerY + my / before - my / after, -1.1, 1.1);
+    this.dirty = true;
+  }
+
+  private pinch(): { x: number; y: number; distance: number } | null {
+    const [a, b] = this.pointers.values();
+    if (!a || !b) return null;
+    return {
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+      distance: Math.max(MIN_PINCH_PX, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+
+  private readonly onPointerDown = (e: PointerEvent): void => {
+    if (e.button !== 0) return;
+    const point = this.localPoint(e);
+    this.pointers.set(e.pointerId, point);
+    this.element.setPointerCapture(e.pointerId);
+    if (this.gesture) this.gesture.moved = true;
+    else this.gesture = { startX: point.x, startY: point.y, moved: false };
+  };
+
+  private readonly onPointerMove = (e: PointerEvent): void => {
+    const pointer = this.pointers.get(e.pointerId);
+    const { gesture } = this;
+    if (!pointer || !gesture) {
+      if (e.pointerType !== 'touch') this.setHovered(this.pick(e));
+      return;
+    }
+    const { x, y } = pointer;
+    const before = this.pinch();
+    Object.assign(pointer, this.localPoint(e));
+
+    if (this.pointers.size === 1) {
+      // Small jitter during a click should not turn it into a pan
+      const slop = e.pointerType === 'touch' ? TOUCH_SLOP_PX : CLICK_SLOP_PX;
+      if (!gesture.moved && Math.hypot(pointer.x - gesture.startX, pointer.y - gesture.startY) < slop) {
+        return;
+      }
+      gesture.moved = true;
+      this.panBy(pointer.x - x, pointer.y - y);
+    } else if (this.pointers.size === 2 && before) {
+      const after = this.pinch()!;
+      this.panBy(after.x - before.x, after.y - before.y);
+      this.zoomAt(after.x, after.y, after.distance / before.distance);
+    }
     this.setHovered(null);
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
-    if (e.pointerId !== this.drag?.id) return;
-    const { moved } = this.drag;
-    this.drag = null;
-    const planet = this.pick(e.offsetX, e.offsetY);
-    if (!moved && planet) this.callbacks.onSelect(planet);
-    this.setHovered(planet);
+    const tapped = this.gesture?.moved === false;
+    if (!this.releasePointer(e)) return;
+    const planet = this.pick(e);
+    if (tapped && planet) this.callbacks.onSelect(planet);
+    if (e.pointerType !== 'touch') this.setHovered(planet);
   };
+
+  private readonly onPointerLost = (e: PointerEvent): void => {
+    this.releasePointer(e);
+  };
+
+  /** True when this ended the gesture, i.e. it was the last pressed pointer. */
+  private releasePointer(e: PointerEvent): boolean {
+    if (!this.pointers.delete(e.pointerId) || this.pointers.size > 0) return false;
+    this.gesture = null;
+    return true;
+  }
 
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
     const pixels = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? e.deltaY : e.deltaY * 33;
-    const before = this.pixelsPerUnit;
-    this.flight = null;
-    this.zoom = clamp(this.zoom * Math.exp(-pixels * 0.0016), MIN_ZOOM, MAX_ZOOM);
-    // Keep the point under the cursor fixed
-    const after = this.pixelsPerUnit;
-    const mx = e.offsetX - this.width / 2;
-    const my = this.viewHeight / 2 - e.offsetY;
-    this.centerX = clamp(this.centerX + mx / before - mx / after, -1.1, 1.1);
-    this.centerY = clamp(this.centerY + my / before - my / after, -1.1, 1.1);
-    this.dirty = true;
+    this.zoomAt(e.offsetX, e.offsetY, Math.exp(-pixels * 0.0016));
   };
 }

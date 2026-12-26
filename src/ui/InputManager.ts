@@ -2,8 +2,9 @@ import type { FlightInput, SASMode } from '../core/types.ts';
 
 export interface InputCallbacks {
   /**
-   * Fired on every discrete key press / pointer press, so the handler should be
-   * idempotent (browsers do not count every key as an audio-unlocking gesture).
+   * Fired on every key press and on pointer / touch start and end, so the handler
+   * should be idempotent. Not every one of these can unlock audio: touch browsers
+   * only accept the finger lifting.
    */
   onUserGesture?: () => void;
 }
@@ -33,6 +34,10 @@ const EDGE_KEYS = new Set([
 ]);
 
 const PIXELS_PER_NOTCH = 100;
+/** Pinch ratio worth one wheel notch; matches the camera's zoom step per notch. */
+const PINCH_RATIO_PER_NOTCH = 1.15;
+/** Below this finger distance, tiny movements would be huge zoom ratios. */
+const MIN_PINCH_PX = 30;
 
 function isTextEntry(target: EventTarget | null): boolean {
   return (
@@ -52,9 +57,8 @@ export class InputManager {
   private edges: string[] = [];
   private modalOpen = false;
 
-  private dragPointer: number | null = null;
-  private lastX = 0;
-  private lastY = 0;
+  /** Last position of every finger / button press on the canvas */
+  private readonly pointers = new Map<number, { x: number; y: number }>();
   private orbitDx = 0;
   private orbitDy = 0;
   private zoomDelta = 0;
@@ -69,10 +73,15 @@ export class InputManager {
     window.addEventListener('keydown', this.onKeyDown, { signal });
     window.addEventListener('keyup', this.onKeyUp, { signal });
     window.addEventListener('blur', this.releaseAll, { signal });
-    window.addEventListener('pointerdown', () => this.callbacks.onUserGesture?.(), {
-      signal,
-      capture: true,
-    });
+    for (const type of ['pointerdown', 'pointerup', 'touchstart', 'touchend']) {
+      window.addEventListener(type, () => this.callbacks.onUserGesture?.(), {
+        signal,
+        capture: true,
+        passive: true,
+      });
+    }
+    // iOS Safari zooms the whole page on pinch even when the viewport forbids it
+    window.addEventListener('gesturestart', (e) => e.preventDefault(), { signal, passive: false });
     document.addEventListener(
       'visibilitychange',
       () => {
@@ -138,7 +147,8 @@ export class InputManager {
 
   /**
    * Accumulated camera motion since the last call. `dx`/`dy` are CSS pixels of
-   * drag; `zoomDelta` is in mouse-wheel notches (~1 per click), positive = zoom out.
+   * one-finger drag; `zoomDelta` is in mouse-wheel notches (~1 per click) from the
+   * wheel or a two-finger pinch, positive = zoom out.
    */
   consumeCameraOrbitDelta(): { dx: number; dy: number; zoomDelta: number } {
     const delta = { dx: this.orbitDx, dy: this.orbitDy, zoomDelta: this.zoomDelta };
@@ -227,7 +237,7 @@ export class InputManager {
     this.held.clear();
     this.tapped.clear();
     this.edges = [];
-    this.dragPointer = null;
+    this.pointers.clear();
     this.setCloseGuard(false);
   };
 
@@ -243,24 +253,36 @@ export class InputManager {
   };
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    if (this.dragPointer !== null) return;
-    this.dragPointer = e.pointerId;
-    this.lastX = e.clientX;
-    this.lastY = e.clientY;
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.canvas.setPointerCapture(e.pointerId);
   };
 
+  /** One finger orbits, two pinch; more fingers are ignored. */
   private readonly onPointerMove = (e: PointerEvent): void => {
-    if (e.pointerId !== this.dragPointer) return;
-    this.orbitDx += e.clientX - this.lastX;
-    this.orbitDy += e.clientY - this.lastY;
-    this.lastX = e.clientX;
-    this.lastY = e.clientY;
+    const pointer = this.pointers.get(e.pointerId);
+    if (!pointer) return;
+    const { x, y } = pointer;
+    const before = this.pinchDistance();
+    // Always tracked, so adding or lifting a finger never makes the camera jump
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+
+    if (this.pointers.size === 1) {
+      this.orbitDx += e.clientX - x;
+      this.orbitDy += e.clientY - y;
+    } else if (this.pointers.size === 2) {
+      this.zoomDelta += Math.log(before / this.pinchDistance()) / Math.log(PINCH_RATIO_PER_NOTCH);
+    }
   };
 
   private readonly onPointerEnd = (e: PointerEvent): void => {
-    if (e.pointerId === this.dragPointer) this.dragPointer = null;
+    this.pointers.delete(e.pointerId);
   };
+
+  private pinchDistance(): number {
+    const [a, b] = this.pointers.values();
+    return a && b ? Math.max(MIN_PINCH_PX, Math.hypot(a.x - b.x, a.y - b.y)) : MIN_PINCH_PX;
+  }
 
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();

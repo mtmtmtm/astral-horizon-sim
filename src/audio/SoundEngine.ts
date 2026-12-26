@@ -47,7 +47,7 @@ export class SoundEngine {
 
   public unlock(): void {
     if (this.initialized) {
-      if (this.ctx && this.ctx.state === 'suspended') {
+      if (this.ctx && this.ctx.state !== 'running') {
         void this.ctx.resume();
       }
       return;
@@ -58,6 +58,20 @@ export class SoundEngine {
 
     const ctx = new AudioCtx();
     this.ctx = ctx;
+
+    // iOS Safari requires starting a tiny silent buffer synchronously inside a user gesture
+    try {
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const silentSrc = ctx.createBufferSource();
+      silentSrc.buffer = silent;
+      silentSrc.connect(ctx.destination);
+      silentSrc.start(0);
+      if (ctx.state !== 'running') {
+        void ctx.resume();
+      }
+    } catch {
+      // Ignore if audio playback is blocked by browser policy
+    }
 
     const master = ctx.createGain();
     master.gain.value = this.muted ? 0 : 0.42;

@@ -1,8 +1,13 @@
-/* ASTRAL HORIZON — flight HUD and Galaxy Atlas.
+/* ASTRAL HORIZON — flight HUD, touch controls and Galaxy Atlas.
    Sizes are in em; HudManager / GalaxyMapUI set the root font size per viewport. */
 
 .ah-hud,
+.ah-touch,
 .ah-atlas {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
   --ice: #4de2ff;
   --amber: #ffba49;
   --coral: #ff5a6e;
@@ -18,6 +23,7 @@
 }
 
 .ah-hud [hidden],
+.ah-touch[hidden],
 .ah-atlas [hidden],
 .ah-atlas[hidden] {
   display: none !important;
@@ -192,9 +198,9 @@
 
 .ah-topbar {
   position: absolute;
-  top: 0.9em;
-  left: 0.9em;
-  right: 0.9em;
+  top: calc(0.9em + var(--safe-top));
+  left: calc(0.9em + var(--safe-left));
+  right: calc(0.9em + var(--safe-right));
   display: flex;
   align-items: center;
   gap: 1.1em;
@@ -246,7 +252,7 @@
 .ah-banner {
   --tone: var(--ice);
   position: absolute;
-  top: 5.1em;
+  top: calc(5.1em + var(--safe-top));
   left: 50%;
   width: max-content;
   max-width: min(50em, 100% - 40em);
@@ -296,8 +302,8 @@
 
 .ah-telemetry {
   position: absolute;
-  top: 5.1em;
-  left: 0.9em;
+  top: calc(5.1em + var(--safe-top));
+  left: calc(0.9em + var(--safe-left));
   width: 16.5em;
   padding: 0.8em 1em 0.9em;
 }
@@ -309,9 +315,9 @@
   font-size: 0.95em;
   font-weight: 650;
 }
-.ah-gauge + .ah-heading {
-  margin-top: 0.85em;
-  padding-top: 0.75em;
+.ah-telemetry-group + .ah-telemetry-group {
+  margin-top: 0.8em;
+  padding-top: 0.7em;
   border-top: 1px solid var(--line);
 }
 .ah-orbit-status {
@@ -360,7 +366,7 @@
   position: absolute;
   inset: 0;
   background: var(--bar);
-  transform: scaleX(0);
+  transform: scaleX(var(--level, 0));
   transform-origin: left;
 }
 .ah-gauge-track i[data-tone='warn'] {
@@ -396,7 +402,7 @@
   );
 }
 .ah-gauge--vertical .ah-gauge-track i {
-  transform: scaleY(0);
+  transform: scaleY(var(--level, 0));
   transform-origin: bottom;
 }
 .ah-gauge--vertical .ah-value {
@@ -405,7 +411,7 @@
 
 .ah-deck {
   position: absolute;
-  bottom: 0.9em;
+  bottom: calc(0.9em + var(--safe-bottom));
   left: 50%;
   display: flex;
   align-items: stretch;
@@ -460,8 +466,8 @@
 
 .ah-legend {
   position: absolute;
-  right: 0.9em;
-  bottom: 0.9em;
+  right: calc(0.9em + var(--safe-right));
+  bottom: calc(0.9em + var(--safe-bottom));
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -479,6 +485,7 @@
   color: var(--ice);
 }
 .ah-legend-toggle {
+  gap: 0.3em;
   background: var(--glass);
   box-shadow: inset 0 1px 0 rgba(150, 230, 255, 0.32);
   -webkit-backdrop-filter: blur(12px);
@@ -525,6 +532,449 @@
   font-size: 0.85em;
 }
 
+/* Only the compact layouts show these */
+.ah-summary,
+.ah-telemetry-toggle,
+.ah-hud[data-touch='false'] .ah-touch-help,
+.ah-hud[data-touch='true'] .ah-keys-help,
+.ah-hud[data-touch='true'] .ah-legend-word,
+.ah-hud[data-touch='true'] kbd {
+  display: none;
+}
+
+/* ------------------------------------------------- HUD on large touchscreens */
+
+.ah-hud[data-touch='true'] .ah-btn {
+  height: 40px;
+}
+.ah-hud[data-touch='true'] .ah-btn--square,
+.ah-hud[data-touch='true'] .ah-legend-toggle {
+  width: 40px;
+  padding: 0;
+}
+.ah-hud[data-touch='true'] :is(.ah-banner, .ah-telemetry, .ah-legend) {
+  top: calc(1.9em + 52px + var(--safe-top));
+}
+/* The throttle takes the bottom right corner */
+.ah-hud[data-touch='true'] .ah-legend {
+  bottom: auto;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+
+/* -------------------------------------------------------- compact HUD (phones)
+   Panels at the top flow in a grid so that they can never cover each other;
+   the deck sits at the bottom between the touch controls. */
+
+.ah-hud:not([data-layout='wide']) {
+  --gap: 6px;
+  display: grid;
+  align-content: start;
+  align-items: start;
+  gap: var(--gap);
+  padding: max(var(--gap), var(--safe-top)) max(var(--gap), var(--safe-right)) 0
+    max(var(--gap), var(--safe-left));
+}
+.ah-hud[data-layout='portrait'] {
+  grid-template: 'top top' auto 'data data' auto 'banner help' auto / minmax(0, 1fr) auto;
+}
+.ah-hud[data-layout='landscape'] {
+  grid-template: 'top top top' auto 'data banner help' auto / auto minmax(0, 1fr) auto;
+}
+.ah-hud:not([data-layout='wide']) :is(.ah-topbar, .ah-banner, .ah-summary, .ah-telemetry, .ah-legend) {
+  position: relative;
+  inset: auto;
+}
+/* Blurring the live 3D view behind every panel is too slow on phones */
+.ah-hud[data-touch='true']:not([data-layout='wide']) .ah-panel,
+.ah-hud[data-touch='true']:not([data-layout='wide']) .ah-legend-toggle {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ah-hud:not([data-layout='wide']) .ah-btn {
+  gap: 0;
+  height: 36px;
+  padding: 0 0.7em;
+  font-size: 10.5px;
+}
+.ah-hud:not([data-layout='wide']) :is(.ah-btn--square, .ah-legend-toggle) {
+  width: 36px;
+  padding: 0;
+  font-size: 14px;
+}
+.ah-hud:not([data-layout='wide']) :is(.ah-btn kbd, .ah-warp .ah-label, .ah-legend-word) {
+  display: none;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry-toggle {
+  display: inline-flex;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry-toggle[aria-pressed='true'] {
+  color: var(--ice);
+}
+
+.ah-hud:not([data-layout='wide']) .ah-topbar {
+  grid-area: top;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+}
+.ah-hud:not([data-layout='wide']) .ah-world {
+  flex: 1 1 0;
+}
+.ah-hud:not([data-layout='wide']) .ah-warp {
+  gap: 2px;
+  margin-left: 0;
+}
+.ah-hud:not([data-layout='wide']) .ah-actions {
+  gap: 4px;
+}
+.ah-hud[data-layout='landscape'] .ah-world-meta {
+  display: none;
+}
+.ah-hud[data-layout='portrait'] .ah-topbar {
+  flex-wrap: wrap;
+  padding-left: 4px;
+}
+.ah-hud[data-layout='portrait'] .ah-world {
+  padding-left: 6px;
+}
+.ah-hud[data-layout='portrait'] .ah-actions {
+  flex: 1 0 100%;
+}
+.ah-hud[data-layout='portrait'] .ah-actions .ah-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+}
+
+.ah-hud:not([data-layout='wide']) .ah-banner {
+  grid-area: banner;
+  left: auto;
+  justify-self: center;
+  width: auto;
+  max-width: 40em;
+  padding: 0.45em 0.9em;
+  transform: none;
+}
+.ah-hud:not([data-layout='wide']) .ah-banner-bar {
+  min-width: 12em;
+}
+
+.ah-hud[data-telemetry='folded']:not([data-layout='wide']) .ah-telemetry {
+  display: none;
+}
+.ah-hud[data-telemetry='folded']:not([data-layout='wide']) .ah-summary {
+  display: grid;
+  grid-area: data;
+}
+.ah-hud[data-layout='portrait'] .ah-summary {
+  grid-template-columns: repeat(4, 1fr);
+  padding: 4px 0;
+}
+.ah-hud[data-layout='portrait'] .ah-summary .ah-row {
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  padding: 0;
+}
+.ah-hud[data-layout='portrait'] .ah-summary .ah-row + .ah-row {
+  border-left: 1px solid var(--line);
+}
+.ah-hud[data-layout='landscape'] .ah-summary {
+  min-width: 126px;
+  padding: 5px 9px;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry {
+  display: grid;
+  grid-area: data;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 20px;
+  width: auto;
+  padding: 3px 10px;
+  font-size: 11px;
+}
+.ah-hud[data-layout='landscape'] .ah-telemetry {
+  width: 312px;
+}
+/* Stays clear of the roll buttons, which reach high up on a short screen */
+.ah-hud[data-layout='landscape'][data-touch='true'] .ah-telemetry {
+  margin-left: 128px;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry .ah-row {
+  padding: 0;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry .ah-row--large .ah-value {
+  font-size: 1.1em;
+}
+.ah-hud:not([data-layout='wide']) .ah-telemetry-group + .ah-telemetry-group {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ah-hud:not([data-layout='wide']) .ah-heading {
+  margin-bottom: 0;
+}
+
+.ah-hud:not([data-layout='wide']) .ah-legend {
+  z-index: 4;
+  grid-area: help;
+}
+.ah-hud:not([data-layout='wide']) .ah-legend-panel {
+  position: absolute;
+  top: 0;
+  right: calc(100% + var(--gap));
+  width: max-content;
+  padding: 0.6em 0.9em;
+  background: rgba(5, 12, 22, 0.94);
+}
+
+.ah-hud:not([data-layout='wide']) .ah-deck {
+  bottom: max(8px, var(--safe-bottom));
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+}
+.ah-hud:not([data-layout='wide']) .ah-deck .ah-btn {
+  min-width: 0;
+  padding: 0;
+}
+.ah-hud:not([data-layout='wide']) .ah-deck-controls {
+  gap: 4px;
+  width: auto;
+}
+.ah-hud:not([data-layout='wide']) .ah-deck-controls > .ah-label {
+  display: none;
+}
+.ah-hud:not([data-layout='wide']) :is(.ah-sas, .ah-toggles) {
+  gap: 4px;
+  margin: 0;
+}
+.ah-hud[data-layout='landscape'] .ah-gauges {
+  align-self: stretch;
+}
+.ah-hud[data-layout='landscape'] .ah-deck-controls {
+  width: 164px;
+}
+/* The throttle slider and the VTOL button already show these */
+.ah-hud[data-touch='true']:not([data-layout='wide']) :is(.ah-gauge--main, .ah-gauge--vtol) {
+  display: none;
+}
+
+.ah-hud[data-layout='portrait'] .ah-deck {
+  flex-direction: column-reverse;
+  gap: 5px;
+  padding: 5px;
+}
+.ah-hud[data-layout='portrait'] .ah-deck-controls {
+  width: 100%;
+}
+.ah-hud[data-layout='portrait'] .ah-sas {
+  grid-template-columns: 1fr 1fr;
+}
+.ah-hud[data-layout='portrait'] .ah-gauges {
+  flex-direction: column;
+  align-self: stretch;
+}
+.ah-hud[data-layout='portrait'] .ah-gauge--vertical {
+  flex-direction: row;
+  gap: 5px;
+  width: auto;
+}
+.ah-hud[data-layout='portrait'] .ah-gauge--vertical .ah-gauge-track {
+  width: auto;
+  height: 6px;
+  background: rgba(130, 185, 220, 0.16);
+}
+.ah-hud[data-layout='portrait'] .ah-gauge--vertical .ah-gauge-track i {
+  transform: scaleX(var(--level, 0));
+  transform-origin: left;
+}
+
+/* -------------------------------------------------------- touch flight deck */
+
+.ah-touch {
+  --stick: clamp(96px, min(30.5vw, 34vh), 122px);
+  --throttle-h: clamp(150px, 48vh, 208px);
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  font-size: 11px;
+  pointer-events: none;
+}
+.ah-touch-cluster {
+  position: absolute;
+  bottom: max(8px, var(--safe-bottom));
+  display: flex;
+  gap: 8px;
+}
+.ah-touch-cluster--left {
+  left: max(8px, var(--safe-left));
+  flex-direction: column;
+  width: var(--stick);
+}
+.ah-touch-cluster--right {
+  right: max(8px, var(--safe-right));
+  height: var(--throttle-h);
+}
+
+.ah-touch-btn,
+.ah-stick,
+.ah-throttle {
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.ah-touch-btn,
+.ah-stick,
+.ah-throttle-track {
+  border: 1px solid rgba(140, 205, 240, 0.34);
+  background: rgba(6, 15, 27, 0.66);
+  box-shadow:
+    inset 0 1px 0 rgba(150, 230, 255, 0.3),
+    0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.ah-touch-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 12px;
+  font: inherit;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
+  color: var(--text);
+  white-space: nowrap;
+}
+.ah-touch-btn[data-held='true'] {
+  color: #03131b;
+  background: var(--ice);
+  box-shadow:
+    0 0 0 1px rgba(180, 245, 255, 0.6),
+    0 0 22px rgba(77, 226, 255, 0.6);
+}
+
+.ah-touch-rolls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.ah-touch-roll {
+  height: 40px;
+  font-size: 10px;
+}
+
+.ah-stick {
+  position: relative;
+  width: var(--stick);
+  height: var(--stick);
+  border-radius: 50%;
+  /* Rings, then crosshair */
+  background:
+    radial-gradient(
+      circle,
+      transparent 30%,
+      rgba(120, 215, 250, 0.3) 30.5% 31.5%,
+      transparent 32% 52%,
+      rgba(120, 215, 250, 0.2) 52.5% 53.5%,
+      transparent 54%
+    ),
+    linear-gradient(rgba(120, 215, 250, 0.2), rgba(120, 215, 250, 0.2)) center / 1px 82% no-repeat,
+    linear-gradient(rgba(120, 215, 250, 0.2), rgba(120, 215, 250, 0.2)) center / 82% 1px no-repeat,
+    rgba(6, 15, 27, 0.62);
+}
+.ah-stick[data-held='true'] {
+  border-color: rgba(77, 226, 255, 0.75);
+}
+.ah-stick-puck {
+  position: absolute;
+  inset: 31%;
+  border-radius: 50%;
+  background: radial-gradient(circle at 36% 30%, #d8f9ff, var(--ice) 42%, #1583a8);
+  box-shadow: 0 0 16px rgba(77, 226, 255, 0.55);
+  transition: transform 110ms ease-out;
+}
+.ah-stick[data-held='true'] .ah-stick-puck {
+  box-shadow: 0 0 26px rgba(77, 226, 255, 0.85);
+  transition: none;
+}
+
+.ah-touch-vtol {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  width: clamp(50px, 17vw - 4px, 72px);
+}
+.ah-touch-lift {
+  height: 84px;
+  border-color: rgba(77, 226, 255, 0.6);
+  border-radius: 16px;
+  color: var(--ice);
+}
+.ah-touch-lift > :first-child {
+  font-size: 18px;
+}
+.ah-touch-desc {
+  height: 44px;
+}
+
+.ah-touch-throttle {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 46px;
+}
+.ah-touch-quick {
+  flex: none;
+  height: 34px;
+  border-radius: 9px;
+}
+.ah-throttle {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  /* Keeps the thumb inside the slider at 0% and 100% */
+  padding: 11px 0;
+  cursor: ns-resize;
+}
+.ah-throttle-track {
+  position: relative;
+  width: 20px;
+  border-radius: 7px;
+}
+.ah-throttle-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  background: linear-gradient(to top, #1583a8, var(--ice));
+  box-shadow: 0 0 14px rgba(77, 226, 255, 0.55);
+  opacity: 0.9;
+  clip-path: inset(calc((1 - var(--level, 0)) * 100%) -20px -20px);
+}
+.ah-throttle-thumb {
+  position: absolute;
+  bottom: calc(var(--level, 0) * 100%);
+  left: 50%;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 22px;
+  border-radius: 7px;
+  font-weight: 700;
+  color: #03131b;
+  background: linear-gradient(#e4fbff, #8fe6fa);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, 50%);
+}
+.ah-throttle[data-held='true'] .ah-throttle-thumb {
+  box-shadow: 0 0 20px rgba(77, 226, 255, 0.85);
+}
+
 /* ----------------------------------------------------------------- Atlas */
 
 .ah-atlas {
@@ -540,7 +990,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.75em 1.2em;
+  padding: calc(0.75em + var(--safe-top)) calc(1.2em + var(--safe-right)) 0.75em
+    calc(1.2em + var(--safe-left));
   border-bottom: 1px solid var(--line);
 }
 .ah-eyebrow {
@@ -551,7 +1002,16 @@
   font-weight: 650;
   line-height: 1.15;
 }
+.ah-tabs {
+  display: none;
+  gap: 4px;
+}
+.ah-tabs .ah-btn[aria-pressed='true'] {
+  color: #03131b;
+  background: var(--ice);
+}
 .ah-atlas-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -561,8 +1021,8 @@
   display: flex;
   flex-direction: column;
   flex: none;
-  width: 21em;
-  padding: 1em 0 0;
+  width: calc(21em + var(--safe-left));
+  padding: 1em 0 0 var(--safe-left);
   border-right: 1px solid var(--line);
   background: #060d18;
 }
@@ -684,7 +1144,7 @@
 .ah-zoom {
   position: absolute;
   top: 1em;
-  right: 1em;
+  right: calc(1em + var(--safe-right));
   display: flex;
   gap: 0.35em;
 }
@@ -696,8 +1156,8 @@
 .ah-dossier {
   position: absolute;
   left: 1em;
-  right: 1em;
-  bottom: 1em;
+  right: calc(1em + var(--safe-right));
+  bottom: calc(1em + var(--safe-bottom));
   display: flex;
   align-items: center;
   gap: 1.3em;
@@ -777,8 +1237,250 @@
   text-align: center;
 }
 
+/* iOS zooms the page when a smaller field gets focus */
+@media (pointer: coarse) {
+  .ah-search {
+    font-size: 16px;
+  }
+  .ah-atlas .ah-btn,
+  .ah-search {
+    min-height: 40px;
+  }
+  .ah-atlas .ah-btn,
+  .ah-pill {
+    min-width: 40px;
+  }
+  .ah-pill {
+    justify-content: center;
+    min-height: 36px;
+    border-radius: 18px;
+  }
+  .ah-atlas kbd {
+    display: none;
+  }
+}
+
+/* Phones and small tablets in portrait: map or list above the dossier */
+@media (max-width: 768px) and (min-height: 501px) {
+  .ah-atlas-header {
+    gap: 8px;
+    padding: calc(6px + var(--safe-top)) 10px 6px;
+  }
+  .ah-atlas-header h1 {
+    font-size: 1.2em;
+  }
+  .ah-atlas-header .ah-eyebrow,
+  .ah-atlas-close kbd {
+    display: none;
+  }
+  .ah-tabs {
+    display: flex;
+    flex: 1;
+    max-width: 240px;
+  }
+  .ah-tabs .ah-btn {
+    flex: 1;
+  }
+  .ah-atlas .ah-btn {
+    height: 40px;
+    font-size: 12px;
+  }
+  .ah-atlas .ah-btn--square {
+    width: 40px;
+    font-size: 16px;
+  }
+
+  .ah-atlas-side {
+    position: absolute;
+    inset: 0 0 var(--dossier-inset, 0px);
+    z-index: 1;
+    width: auto;
+    padding: 10px 0 0;
+    border-right: 0;
+  }
+  .ah-atlas:not([data-tab='worlds']) .ah-atlas-side,
+  .ah-atlas[data-tab='worlds'] .ah-zoom {
+    display: none;
+  }
+  .ah-search {
+    flex: none;
+    height: 42px;
+    margin: 0 10px;
+  }
+  .ah-filters {
+    flex: none;
+    flex-wrap: nowrap;
+    padding: 8px 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ah-pill {
+    flex: none;
+    height: 40px;
+    border-radius: 20px;
+  }
+
+  .ah-zoom {
+    top: 10px;
+    right: 10px;
+  }
+  .ah-dossier {
+    right: 8px;
+    bottom: max(8px, var(--safe-bottom));
+    left: 8px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 10px;
+    padding: 10px;
+  }
+  .ah-preview {
+    grid-row: 1 / span 2;
+    width: 52px;
+    height: 52px;
+  }
+  .ah-dossier-info {
+    display: contents;
+  }
+  .ah-dossier-title {
+    align-self: end;
+    gap: 6px;
+  }
+  .ah-dossier-title h2 {
+    font-size: 1.2em;
+  }
+  .ah-dossier-meta {
+    margin-top: -6px;
+  }
+  .ah-dossier-info p {
+    display: -webkit-box;
+    grid-column: 1 / -1;
+    max-width: none;
+    margin: 0;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
+  .ah-stats {
+    display: grid;
+    grid-template-columns: repeat(4, auto);
+    grid-column: 1 / -1;
+    justify-content: space-between;
+    gap: 4px 8px;
+  }
+  .ah-stats .ah-label {
+    letter-spacing: 0.02em;
+  }
+  .ah-dossier-actions {
+    flex-flow: row wrap;
+    grid-column: 1 / -1;
+    gap: 6px 8px;
+    width: auto;
+  }
+  .ah-atlas .ah-dossier-actions > button {
+    flex: 1 1 0;
+    height: 44px;
+  }
+  .ah-rule {
+    flex: 1 0 100%;
+  }
+}
+
+/* Phones in landscape: list and map stay side by side, everything tighter */
+@media (max-height: 500px) {
+  .ah-atlas-header {
+    padding: calc(3px + var(--safe-top)) max(8px, var(--safe-right)) 3px max(12px, var(--safe-left));
+  }
+  .ah-atlas-header h1 {
+    font-size: 1.2em;
+  }
+  .ah-atlas-header .ah-eyebrow,
+  .ah-atlas-close kbd {
+    display: none;
+  }
+  .ah-atlas .ah-btn {
+    height: 40px;
+    font-size: 11px;
+  }
+  .ah-atlas .ah-btn--square {
+    width: 40px;
+    font-size: 16px;
+  }
+
+  .ah-atlas-side {
+    width: calc(clamp(190px, 29vw, 250px) + max(0px, var(--safe-left)));
+    padding-top: 6px;
+  }
+  .ah-search {
+    flex: none;
+    height: 40px;
+    margin: 0 8px;
+  }
+  .ah-filters {
+    flex: none;
+    flex-wrap: nowrap;
+    padding: 6px 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ah-pill {
+    flex: none;
+    height: 36px;
+    border-radius: 18px;
+  }
+  .ah-result-count {
+    padding: 0 10px 3px;
+  }
+
+  .ah-zoom {
+    top: 6px;
+    right: max(6px, var(--safe-right));
+  }
+  .ah-dossier {
+    right: max(6px, var(--safe-right));
+    bottom: max(6px, var(--safe-bottom));
+    left: 6px;
+    gap: 10px;
+    padding: 6px 8px;
+  }
+  .ah-preview {
+    display: none;
+  }
+  .ah-dossier-title {
+    gap: 2px 6px;
+  }
+  .ah-dossier-title h2 {
+    font-size: 1.15em;
+  }
+  .ah-dossier-info p {
+    margin: 1px 0 3px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ah-stats {
+    gap: 2px 12px;
+  }
+  .ah-stats .ah-label {
+    letter-spacing: 0.02em;
+  }
+  .ah-dossier-actions {
+    gap: 4px;
+    width: 138px;
+  }
+  .ah-dossier-actions > button {
+    height: 40px;
+    padding: 0;
+  }
+  .ah-rule {
+    font-size: 10px;
+    line-height: 1.2;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ah-hud *,
+  .ah-touch *,
   .ah-atlas * {
     transition: none !important;
   }

@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { getQualityProfile } from '../core/device.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, Vec3 } from '../core/types.ts';
 
-const GRID = 13;
-const MAX_DEPTH = 6;
-const SPLITS_PER_FRAME = 8;
+const QUALITY = getQualityProfile();
+const GRID = QUALITY.isMobile ? 11 : 13;
+const MAX_DEPTH = QUALITY.terrainMaxDepth;
+const SPLITS_PER_FRAME = QUALITY.terrainSplitsPerFrame;
 const MERGES_PER_FRAME = 10;
 const SPLIT_K = 2.35;
 const MERGE_K = 3.15;

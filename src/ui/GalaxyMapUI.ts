@@ -22,6 +22,9 @@ export interface GalaxyMapCallbacks {
   onQuickOrbitAndJump: (planetId: string) => void;
 }
 
+/** On narrow screens the star map and the world list share the space above the dossier. */
+type Tab = 'map' | 'worlds';
+
 type Filter = 'all' | 'featured' | BiomeType;
 
 const FILTERS: ReadonlyArray<{ id: Filter; label: string }> = [
@@ -34,7 +37,8 @@ const FILTERS: ReadonlyArray<{ id: Filter; label: string }> = [
 
 const BASE_FONT_PX = 14;
 const ROW_PX = 46;
-const PREVIEW_PX = 116;
+/** Smallest comfortable row for a fingertip */
+const TOUCH_ROW_PX = 44;
 const OVERSCAN = 4;
 
 /** Down arrow onto a surface / a body with an orbit around it */
@@ -68,6 +72,8 @@ export class GalaxyMapUI {
   private readonly searchIndex: ReadonlyMap<PlanetDef, string>;
   private open = false;
   private scale = 1;
+  private readonly touch = window.matchMedia('(pointer: coarse)').matches;
+  private readonly tabButtons = new Map<Tab, HTMLButtonElement>();
 
   private filter: Filter = 'all';
   private results: readonly PlanetDef[];
@@ -120,6 +126,7 @@ export class GalaxyMapUI {
     const body = el('div', 'ah-atlas-body', this.root);
     this.buildSidebar(body);
     this.buildMap(body);
+    this.setTab('map');
 
     this.dossierObserver = new ResizeObserver(() => this.updateInset());
     this.dossierObserver.observe(this.dossier);
@@ -168,10 +175,23 @@ export class GalaxyMapUI {
     const titles = el('div', '', header);
     el('span', 'ah-label ah-eyebrow', titles, `ASTRAL HORIZON · ${formatNumber(this.worlds.length)} WORLDS`);
     el('h1', '', titles, 'Galaxy Map');
-    const close = button('ah-btn', header, 'CLOSE', 'Close the galaxy map [Esc]', () =>
+    const tabs = el('div', 'ah-tabs', header);
+    for (const [tab, label] of [['map', 'Map'], ['worlds', 'Worlds']] as const) {
+      this.tabButtons.set(tab, button('ah-btn', tabs, label, '', () => this.setTab(tab)));
+    }
+    const close = button('ah-btn ah-atlas-close', header, 'CLOSE', 'Close the galaxy map [Esc]', () =>
       this.callbacks.onClose()
     );
     el('kbd', '', close, 'ESC');
+  }
+
+  /** Only affects narrow screens; elsewhere the map and the list are both visible. */
+  private setTab(tab: Tab): void {
+    this.root.dataset.tab = tab;
+    for (const [id, node] of this.tabButtons) setPressed(node, id === tab);
+    // The list has no size or scroll position while it is hidden
+    this.scrollToSelected();
+    this.renderRows();
   }
 
   private buildSidebar(parent: Element): void {
@@ -309,7 +329,8 @@ export class GalaxyMapUI {
   };
 
   private get rowHeight(): number {
-    return Math.round(ROW_PX * this.scale);
+    const row = Math.round(ROW_PX * this.scale);
+    return this.touch ? Math.max(TOUCH_ROW_PX, row) : row;
   }
 
   private createRow(): Row {
@@ -391,7 +412,7 @@ export class GalaxyMapUI {
     setText(this.atmosphere, planet.hasAtmosphere ? formatDistance(planet.atmosphereHeight) : 'None');
     const lowOrbit = planet.radius + planet.atmosphereHeight + PHYSICS_CONSTANTS.JUMP_MIN_CLEARANCE;
     setText(this.orbitSpeed, formatSpeed(Math.sqrt(planet.mu / lowOrbit)));
-    drawPlanetPreview(this.preview, planet, PREVIEW_PX * this.scale);
+    this.paintPreview();
 
     this.renderRows();
     this.updateActions();
@@ -427,17 +448,30 @@ export class GalaxyMapUI {
   }
 
   private readonly layout = (): void => {
-    this.scale = uiScale();
+    // The desktop scale would be too small to read on a phone
+    const phone = window.innerWidth <= 768 || window.innerHeight <= 500;
+    this.scale = phone ? (window.innerHeight <= 500 ? 0.86 : 1) : uiScale();
     this.root.style.fontSize = `${BASE_FONT_PX * this.scale}px`;
     if (!this.open) return;
     this.map.setUiScale(this.scale);
-    if (this.selected) drawPlanetPreview(this.preview, this.selected, PREVIEW_PX * this.scale);
+    this.paintPreview();
     this.updateInset();
     this.renderRows();
   };
 
+  /** The stylesheet decides the preview's size, which differs per layout. */
+  private paintPreview(): void {
+    const size = this.preview.clientWidth;
+    if (this.selected && size > 0) drawPlanetPreview(this.preview, this.selected, size);
+  }
+
   private updateInset(): void {
     const stage = this.dossier.parentElement;
-    if (this.open && stage) this.map.setBottomInset(stage.clientHeight - this.dossier.offsetTop);
+    if (!this.open || !stage) return;
+    const inset = stage.clientHeight - this.dossier.offsetTop;
+    this.map.setBottomInset(inset);
+    // Narrow screens end the world list where the dossier begins
+    this.root.style.setProperty('--dossier-inset', `${inset}px`);
+    this.renderRows();
   }
 }

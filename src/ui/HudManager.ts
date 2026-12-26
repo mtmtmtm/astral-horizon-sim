@@ -12,6 +12,7 @@ import { computeAttitude } from './attitude.ts';
 import { BIOME_INFO } from './biomes.ts';
 import {
   button,
+  clamp,
   clamp01,
   el,
   formatDistance,
@@ -36,6 +37,8 @@ export interface HudActions {
   onQuickOrbit: () => void;
   onResetSurface: () => void;
   onToggleMute: () => void;
+  /** Adds a TOUCH button that shows or hides the on-screen flight controls. */
+  onToggleTouchControls?: () => void;
 }
 
 type Tone = '' | 'good' | 'warn' | 'bad';
@@ -65,6 +68,17 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['Drag / wheel', 'Orbit / zoom camera'],
 ];
 
+const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
+  ['Stick ↑ / ↓', 'Nose down / up'],
+  ['Stick ← / →', 'Yaw left / right'],
+  ['ROLL', 'Hold to roll'],
+  ['THROTTLE', 'Drag, or tap MAX / 0%'],
+  ['VTOL LIFT', 'Hold for vertical thrust'],
+  ['DESC', 'Hold for vertical descent'],
+  ['Drag view', 'Orbit camera'],
+  ['Pinch view', 'Zoom camera'],
+];
+
 const JUMP_TIMELINE: ReadonlyArray<{ phase: JumpPhase; duration: number; label: string }> = [
   { phase: 'CHARGING', duration: PHYSICS_CONSTANTS.JUMP_CHARGE_DURATION, label: 'Charging jump drive' },
   { phase: 'JUMPING', duration: PHYSICS_CONSTANTS.JUMP_TUNNEL_DURATION, label: 'In transit' },
@@ -75,7 +89,25 @@ const JUMP_TOTAL = JUMP_TIMELINE.reduce((sum, step) => sum + step.duration, 0);
 /** Text refreshes at 15 Hz: digits changing every frame are unreadable. */
 const TEXT_INTERVAL_MS = 66;
 const BASE_FONT_PX = 14;
+const COMPACT_FONT_PX = 12;
 const NAVBALL_PX = 152;
+
+/**
+ * 'wide' is the desktop layout. The compact ones keep the bottom corners free
+ * for the touch controls and fold the telemetry into a summary strip.
+ */
+type Layout = 'wide' | 'landscape' | 'portrait';
+
+function currentLayout(): Layout {
+  const { innerWidth: w, innerHeight: h } = window;
+  if (w > 920 && h > 540) return 'wide';
+  return w > h && w >= 560 ? 'landscape' : 'portrait';
+}
+
+function compactNavballSize(layout: Layout): number {
+  const { innerWidth: w, innerHeight: h } = window;
+  return Math.round(layout === 'portrait' ? clamp(w * 0.25, 80, 108) : clamp(h * 0.26, 92, 108));
+}
 
 const PHASE_TONES: Record<FlightPhase, string> = {
   LANDED: 'ready',
@@ -107,7 +139,7 @@ class Gauge {
   private readonly value: HTMLElement | null;
   private last = -1;
 
-  constructor(parent: Element, label: string, kind: string, private readonly vertical: boolean) {
+  constructor(parent: Element, label: string, kind: string, vertical: boolean) {
     const root = el('div', `ah-gauge ah-gauge--${kind}${vertical ? ' ah-gauge--vertical' : ''}`, parent);
     el('span', 'ah-label', root, label);
     this.fill = el('i', '', el('div', 'ah-gauge-track', root));
@@ -118,7 +150,7 @@ class Gauge {
     const v = Math.round(clamp01(level) * 1000) / 1000;
     if (v === this.last) return;
     this.last = v;
-    this.fill.style.transform = this.vertical ? `scaleY(${v})` : `scaleX(${v})`;
+    this.fill.style.setProperty('--level', String(v));
   }
 
   setLabel(text: string, tone: Tone = ''): void {
@@ -133,6 +165,9 @@ export class HudManager {
   private readonly navball = new NavballCanvas(NAVBALL_PX);
   private lastTextUpdate = -Infinity;
   private lastPlanetId = '';
+  private layout: Layout = 'wide';
+  private touch = false;
+  private telemetryOpen = false;
 
   // Assigned by the build* methods called from the constructor
   private planetName!: HTMLElement;
@@ -142,16 +177,24 @@ export class HudManager {
   private warpDown!: HTMLButtonElement;
   private warpUp!: HTMLButtonElement;
   private warpValue!: HTMLElement;
-  private cameraButton!: HTMLElement;
+  private mapButton!: HTMLButtonElement;
+  private cameraButton!: HTMLButtonElement;
   private orbitButton!: HTMLButtonElement;
   private resetButton!: HTMLButtonElement;
   private muteButton!: HTMLElement;
+  private telemetryButton!: HTMLButtonElement;
+  private touchButton: HTMLButtonElement | null = null;
 
   private banner!: HTMLElement;
   private bannerText!: HTMLElement;
   private bannerCount!: HTMLElement;
   private bannerBar!: HTMLElement;
   private bannerFill!: HTMLElement;
+
+  private summaryAlt!: Readout;
+  private summarySpeed!: Readout;
+  private summaryAp!: Readout;
+  private summaryPe!: Readout;
 
   private agl!: Readout;
   private asl!: Readout;
@@ -183,11 +226,25 @@ export class HudManager {
     this.buildReticle();
     this.buildTopBar();
     this.buildBanner();
+    this.buildSummary();
     this.buildTelemetry();
     this.buildDeck();
     this.buildLegend();
-    this.applyScale();
-    window.addEventListener('resize', this.applyScale, { signal: this.listeners.signal });
+    this.setTelemetryOpen(false);
+    this.setTouchMode(window.matchMedia('(pointer: coarse)').matches);
+    this.applyLayout();
+    window.addEventListener('resize', this.applyLayout, { signal: this.listeners.signal });
+  }
+
+  /**
+   * Call with the visibility of the on-screen flight controls: it makes room for
+   * them and words the guidance for them. Defaults to on for touch-first devices.
+   */
+  setTouchMode(touch: boolean): void {
+    this.touch = touch;
+    setData(this.root, 'touch', String(touch));
+    if (this.touchButton) setPressed(this.touchButton, touch);
+    this.lastTextUpdate = -Infinity;
   }
 
   update(snapshot: GameSnapshot): void {
@@ -242,8 +299,8 @@ export class HudManager {
     this.warpUp.setAttribute('aria-label', 'Increase time warp');
 
     const nav = el('nav', 'ah-actions', bar);
-    this.keyButton(nav, 'GALAXY MAP', 'M', 'Open the galaxy map', () => this.actions.onToggleGalaxyMap())
-      .classList.add('ah-btn--primary');
+    this.mapButton = this.keyButton(nav, 'GALAXY MAP', 'M', 'Open the galaxy map', () => this.actions.onToggleGalaxyMap());
+    this.mapButton.classList.add('ah-btn--primary');
     this.cameraButton = this.keyButton(nav, 'CAM: CHASE', 'C', 'Switch camera', () => this.actions.onCycleCamera());
     this.orbitButton = this.keyButton(nav, 'QUICK ORBIT', 'O', 'Place the ship in a safe orbit', () => this.actions.onQuickOrbit());
     this.resetButton = button('ah-btn', nav, 'LANDPAD RESET', 'Return the ship to the landing pad', () =>
@@ -252,6 +309,15 @@ export class HudManager {
     this.muteButton = button('ah-btn', nav, 'AUDIO', 'Mute or unmute audio', () =>
       this.actions.onToggleMute()
     );
+    this.telemetryButton = button('ah-btn ah-telemetry-toggle', nav, 'TELEM', 'Show or hide full telemetry', () =>
+      this.setTelemetryOpen(!this.telemetryOpen)
+    );
+    const { onToggleTouchControls } = this.actions;
+    if (onToggleTouchControls) {
+      this.touchButton = button('ah-btn', nav, 'TOUCH', 'Show or hide the touch controls', () =>
+        onToggleTouchControls()
+      );
+    }
   }
 
   /** Button with its keyboard shortcut; the label is in the first child span. */
@@ -279,10 +345,21 @@ export class HudManager {
     this.bannerBar.hidden = true;
   }
 
-  private buildTelemetry(): void {
-    const panel = el('section', 'ah-panel ah-telemetry', this.root);
-    panel.setAttribute('aria-label', 'Flight telemetry');
+  /** Stands in for the telemetry panel on small screens while it is folded. */
+  private buildSummary(): void {
+    const strip = el('section', 'ah-panel ah-summary', this.root);
+    strip.setAttribute('aria-label', 'Flight summary');
+    this.summaryAlt = new Readout(strip, 'ALT', 'Height above the terrain below');
+    this.summarySpeed = new Readout(strip, 'SPD', 'Total speed');
+    this.summaryAp = new Readout(strip, 'AP', 'Apoapsis: highest point of the orbit');
+    this.summaryPe = new Readout(strip, 'PE', 'Periapsis: lowest point of the orbit');
+  }
 
+  private buildTelemetry(): void {
+    const root = el('section', 'ah-panel ah-telemetry', this.root);
+    root.setAttribute('aria-label', 'Flight telemetry');
+
+    let panel = el('div', 'ah-telemetry-group', root);
     el('h2', 'ah-heading', panel, 'Flight');
     this.agl = new Readout(panel, 'ALT AGL', 'Height above the terrain below', true);
     this.speed = new Readout(panel, 'SPEED', 'Total speed', true);
@@ -292,6 +369,7 @@ export class HudManager {
     this.density = new Readout(panel, 'ATMO', 'Atmospheric density');
     this.heat = new Gauge(panel, 'HEAT', 'heat', false);
 
+    panel = el('div', 'ah-telemetry-group', root);
     const heading = el('h2', 'ah-heading', panel, 'Orbit');
     this.orbitStatus = el('span', 'ah-orbit-status', heading);
     this.apoapsis = new Readout(panel, 'AP', 'Apoapsis: highest point of the orbit');
@@ -331,14 +409,21 @@ export class HudManager {
     const panel = el('dl', 'ah-panel ah-legend-panel', legend);
     panel.id = 'ah-controls-legend';
     panel.hidden = true;
-    for (const [keys, action] of CONTROLS) {
-      el('dt', '', panel, keys);
-      el('dd', '', panel, action);
+    for (const [rows, kind] of [
+      [CONTROLS, 'ah-keys-help'],
+      [TOUCH_CONTROLS, 'ah-touch-help'],
+    ] as const) {
+      for (const [control, action] of rows) {
+        el('dt', kind, panel, control);
+        el('dd', kind, panel, action);
+      }
     }
-    const toggle = button('ah-btn ah-legend-toggle', legend, '? CONTROLS', 'Show or hide flight controls', () => {
+    const toggle = button('ah-btn ah-legend-toggle', legend, '?', 'Show or hide flight controls', () => {
       panel.hidden = !panel.hidden;
       toggle.setAttribute('aria-expanded', String(!panel.hidden));
     });
+    el('span', 'ah-legend-word', toggle, 'CONTROLS');
+    toggle.setAttribute('aria-label', 'Flight controls help');
     toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-controls', panel.id);
   }
@@ -352,10 +437,32 @@ export class HudManager {
     el('div', 'ah-reticle-cross', this.reticle);
   }
 
-  private readonly applyScale = (): void => {
-    const scale = uiScale();
-    this.root.style.fontSize = `${BASE_FONT_PX * scale}px`;
-    this.navball.setDisplaySize(Math.round(NAVBALL_PX * scale));
+  private setTelemetryOpen(open: boolean): void {
+    this.telemetryOpen = open;
+    setData(this.root, 'telemetry', open ? 'open' : 'folded');
+    this.telemetryButton.setAttribute('aria-expanded', String(open));
+    setPressed(this.telemetryButton, open);
+  }
+
+  private readonly applyLayout = (): void => {
+    this.layout = currentLayout();
+    setData(this.root, 'layout', this.layout);
+    const compact = this.layout !== 'wide';
+
+    if (compact) {
+      const roomy = Math.min(window.innerWidth, window.innerHeight) >= 700;
+      this.root.style.fontSize = `${roomy ? BASE_FONT_PX : COMPACT_FONT_PX}px`;
+      this.navball.setDisplaySize(compactNavballSize(this.layout));
+    } else {
+      const scale = uiScale();
+      this.root.style.fontSize = `${BASE_FONT_PX * scale}px`;
+      this.navball.setDisplaySize(Math.round(NAVBALL_PX * scale));
+    }
+
+    setText(this.mapButton.firstElementChild as HTMLElement, compact ? 'MAP' : 'GALAXY MAP');
+    setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'QUICK ORBIT');
+    setText(this.resetButton, compact ? 'RESET' : 'LANDPAD RESET');
+    this.lastTextUpdate = -Infinity;
   };
 
   // --------------------------------------------------------------- update
@@ -378,11 +485,12 @@ export class HudManager {
     this.warpUp.disabled = timeWarp >= levels[levels.length - 1];
 
     const camera: CameraMode = cameraMode;
-    setText(this.cameraButton.firstElementChild as HTMLElement, `CAM: ${camera}`);
+    const compact = this.layout !== 'wide';
+    setText(this.cameraButton.firstElementChild as HTMLElement, compact ? 'CAM' : `CAM: ${camera}`);
     const jumping = jump.phase !== 'IDLE';
     this.orbitButton.disabled = jumping;
     this.resetButton.disabled = jumping || !planet.landable;
-    setText(this.muteButton, audioMuted ? 'AUDIO OFF' : 'AUDIO ON');
+    setText(this.muteButton, compact ? (audioMuted ? 'MUTED' : 'AUDIO') : audioMuted ? 'AUDIO OFF' : 'AUDIO ON');
     setPressed(this.muteButton, !audioMuted);
   }
 
@@ -392,9 +500,13 @@ export class HudManager {
       ship.altitudeAGL < 300 &&
       ship.verticalSpeed < -SHIP_CONSTANTS.SAFE_LANDING_SPEED;
 
-    this.agl.set(formatDistance(ship.altitudeAGL), fastDescent ? 'bad' : '');
+    const altitude = formatDistance(ship.altitudeAGL);
+    const speed = formatSpeed(ship.speed);
+    this.agl.set(altitude, fastDescent ? 'bad' : '');
+    this.summaryAlt.set(altitude, fastDescent ? 'bad' : '');
+    this.summarySpeed.set(speed, fastDescent ? 'bad' : '');
     this.asl.set(formatDistance(ship.altitudeASL));
-    this.speed.set(formatSpeed(ship.speed));
+    this.speed.set(speed);
     this.verticalSpeed.set(formatSpeed(ship.verticalSpeed), fastDescent ? 'bad' : '');
     this.horizontalSpeed.set(formatSpeed(ship.horizontalSpeed));
     this.density.set(
@@ -410,11 +522,13 @@ export class HudManager {
     // On the ground the "orbit" is just the planet's radius; show nothing.
     const known = orbit.valid && !ship.landed;
     const clearance = planet.hasAtmosphere ? planet.atmosphereHeight : planet.terrainAmplitude;
-    this.apoapsis.set(known ? formatDistance(orbit.apoapsisAltitude) : '—');
-    this.periapsis.set(
-      known ? formatDistance(orbit.periapsisAltitude) : '—',
-      known ? (orbit.periapsisAltitude > clearance ? 'good' : 'warn') : ''
-    );
+    const ap = known ? formatDistance(orbit.apoapsisAltitude) : '—';
+    const pe = known ? formatDistance(orbit.periapsisAltitude) : '—';
+    const peTone = known ? (orbit.periapsisAltitude > clearance ? 'good' : 'warn') : '';
+    this.apoapsis.set(ap);
+    this.periapsis.set(pe, peTone);
+    this.summaryAp.set(ap);
+    this.summaryPe.set(pe, peTone);
     this.eccentricity.set(known ? formatNumber(orbit.eccentricity, 3) : '—');
     this.period.set(known ? formatDuration(orbit.period) : '—');
     this.circularSpeed.set(formatSpeed(orbit.circularSpeed));
@@ -456,7 +570,7 @@ export class HudManager {
       text = statusMessage;
       tone = 'status';
     } else {
-      [text, tone] = flightPrompt(snapshot);
+      [text, tone] = flightPrompt(snapshot, this.touch);
     }
     setText(this.bannerText, text);
     setData(this.banner, 'tone', tone);
@@ -486,15 +600,44 @@ export class HudManager {
   }
 }
 
+interface ControlWords {
+  /** Name of the vertical thrust control */
+  lift: string;
+  throttle: string;
+  map: string;
+  gear: string;
+  outOfFuel: string;
+}
+
+const KEY_WORDS: ControlWords = {
+  lift: 'SPACE',
+  throttle: 'throttle SHIFT/Z',
+  map: 'Press M',
+  gear: 'Lower gear with G',
+  outOfFuel: 'Press O for a quick orbit or use LANDPAD RESET',
+};
+
+const TOUCH_WORDS: ControlWords = {
+  lift: 'VTOL LIFT',
+  throttle: 'drag THROTTLE',
+  map: 'Tap MAP',
+  gear: 'Tap GEAR',
+  outOfFuel: 'Tap ORBIT for a quick orbit or RESET to return to the pad',
+};
+
 /** Contextual guidance for the current flight state, most urgent first. */
-function flightPrompt({ ship, orbit, planet, jump }: GameSnapshot): [text: string, tone: string] {
+function flightPrompt(
+  { ship, orbit, planet, jump }: GameSnapshot,
+  touch: boolean
+): [text: string, tone: string] {
+  const { lift, throttle, map, gear, outOfFuel } = touch ? TOUCH_WORDS : KEY_WORDS;
   if (ship.landed) {
     return [
-      'Hold SPACE for vertical liftoff, then pitch horizontal & throttle SHIFT/Z to build orbit',
+      `Hold ${lift} for vertical liftoff, then pitch horizontal & ${throttle} to build orbit`,
       'info',
     ];
   }
-  if (ship.fuel <= 0) return ['Propellant exhausted. Press O for a quick orbit or use LANDPAD RESET', 'bad'];
+  if (ship.fuel <= 0) return [`Propellant exhausted. ${outOfFuel}`, 'bad'];
   if (ship.reentryHeat > 0.65) return ['High reentry heat. Reduce speed or raise your periapsis', 'bad'];
 
   const clears = planet.hasAtmosphere ? 'atmosphere' : 'terrain';
@@ -504,28 +647,28 @@ function flightPrompt({ ship, orbit, planet, jump }: GameSnapshot): [text: strin
       if (jump.blockedReason) return [`Stable orbit achieved! Jump Drive: ${jump.blockedReason}`, 'ready'];
       return [
         planet.landable
-          ? 'Stable orbit achieved! Press M to open Galaxy Map & Space Jump, or burn RETROGRADE to de-orbit & land'
-          : 'Stable orbit achieved! Press M to open Galaxy Map & Space Jump. This world has no surface to land on',
+          ? `Stable orbit achieved! ${map} to open Galaxy Map & Space Jump, or burn RETROGRADE to de-orbit & land`
+          : `Stable orbit achieved! ${map} to open Galaxy Map & Space Jump. This world has no surface to land on`,
         'ready',
       ];
     case 'SUBORBITAL':
       return [`Pitch toward horizon & burn PROGRADE until PE > ${clears}`, 'warn'];
     case 'ESCAPE':
-      return ['Escape trajectory. Burn RETROGRADE to be captured, or press M to jump', 'warn'];
+      return [`Escape trajectory. Burn RETROGRADE to be captured, or ${touch ? 'tap MAP' : 'press M'} to jump`, 'warn'];
     case 'ATMOSPHERIC': {
       if (!planet.landable && ship.verticalSpeed < -5) {
         return ['No surface below. Pitch up & throttle to climb back to orbit', 'bad'];
       }
       const descending = ship.verticalSpeed < -2 && ship.altitudeAGL < 400;
       if (descending) {
-        const gear = ship.gearDeployed ? '' : 'Lower gear with G, then ';
+        const lowerGear = ship.gearDeployed ? '' : `${gear}, then `;
         const hold = ship.gearDeployed ? 'Hold' : 'hold';
         return [
-          `${gear}${hold} SPACE to slow your descent. Touch down below ${SHIP_CONSTANTS.SAFE_LANDING_SPEED} m/s`,
+          `${lowerGear}${hold} ${lift} to slow your descent. Touch down below ${SHIP_CONSTANTS.SAFE_LANDING_SPEED} m/s`,
           -ship.verticalSpeed > SHIP_CONSTANTS.SAFE_LANDING_SPEED ? 'warn' : 'info',
         ];
       }
-      return ['Climb, then pitch toward the horizon & throttle SHIFT/Z to build orbital speed', 'info'];
+      return [`Climb, then pitch toward the horizon & ${throttle} to build orbital speed`, 'info'];
     }
     default:
       return ['', ''];
