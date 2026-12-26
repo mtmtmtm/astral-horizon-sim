@@ -91,7 +91,10 @@ export type SASMode =
   | 'STAB'
   | 'PROGRADE'
   | 'RETROGRADE'
+  | 'NORMAL'
+  | 'ANTI_NORMAL'
   | 'RADIAL_OUT'
+  | 'RADIAL_IN'
   | 'SURFACE_LEVEL';
 
 export type CameraMode = 'CHASE' | 'COCKPIT' | 'ORBITAL';
@@ -141,6 +144,7 @@ export interface ShipState {
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
   hoverAssist: boolean;
+  autoLandAssist: boolean; // Precision powered-descent & landing computer
   sasMode: SASMode;
 
   /** Derived surface & environment telemetry */
@@ -151,9 +155,17 @@ export interface ShipState {
   horizontalSpeed: number; // Tangential speed relative to planet (m/s)
   speed: number; // |velocity| (m/s)
   atmosphericDensity: number; // kg/m^3 at current altitude
+  dynamicPressure: number; // 0.5 * rho * v^2 (Pa)
   reentryHeat: number; // 0..1 thermal glow intensity
   gForce: number; // Felt proper acceleration in Earth g's
+  twr: number; // Local Thrust-to-Weight Ratio (max main accel / local g)
+  orbitalDeltaV: number; // Estimated remaining propellant delta-v (m/s)
+  surfaceNormal: Vec3; // Local terrain normal directly beneath ship
+  terrainSlopeDeg: number; // Local ground slope angle in degrees (0 = flat)
+  distanceToPad: number; // Surface arc / 3D distance to Launchpad Alpha (m)
+  suicideBurnAltitude: number; // Estimated VTOL stopping height for current sink rate (m)
   lastTouchdownSpeed: number; // m/s on most recent landing
+  landingScore: string | null; // Quality badge from most recent landing
   flightPhase: FlightPhase;
 }
 
@@ -191,6 +203,10 @@ export interface OrbitPathSample {
   impactsSurface: boolean;
   apoapsisPoint: Vec3 | null;
   periapsisPoint: Vec3 | null;
+  /** Predicted terrain contact coordinate when trajectory intersects planet surface */
+  impactPoint: Vec3 | null;
+  /** Predicted atmospheric entry coordinate when descending from vacuum into atmosphere */
+  atmoEntryPoint: Vec3 | null;
 }
 
 export interface FlightInput {
@@ -200,15 +216,16 @@ export interface FlightInput {
   throttleDelta: number; // -1..1 continuous throttle change (Shift / Ctrl)
   setThrottle: number | null; // Instant throttle set (Z -> 1, X -> 0)
   vtolBoost: boolean; // Spacebar: vertical liftoff / hover thrust
-  vtolDescend: boolean; // C/Alt optional gentle descent thrust
+  vtolDescend: boolean; // V/Alt optional gentle descent thrust
   toggleGear: boolean;
   toggleHoverAssist: boolean;
+  toggleAutoLand: boolean; // L: toggle powered precision landing computer
   cycleSAS: boolean;
   setSAS: SASMode | null;
   timeWarpDelta: number; // +1 or -1 step
   cycleCamera: boolean;
   toggleGalaxyMap: boolean;
-  quickOrbitAssist: boolean; // Optional button/key to insert into safe orbit for instant exploration
+  quickOrbitAssist: boolean; // O: circularize into safe orbit
 }
 
 export interface TerrainSample {

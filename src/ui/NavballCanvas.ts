@@ -1,19 +1,37 @@
+import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, ShipState, Vec3 } from '../core/types.ts';
-import { computeAttitude, toViewFrame, type Attitude } from './attitude.ts';
+import { computeAttitude, cross, normalize, toViewFrame, type Attitude } from './attitude.ts';
 
-type MarkerKind = 'prograde' | 'retrograde' | 'radialOut' | 'radialIn';
+type MarkerKind =
+  | 'prograde'
+  | 'retrograde'
+  | 'normal'
+  | 'antiNormal'
+  | 'radialOut'
+  | 'radialIn'
+  | 'pad';
 
 const MARKER_COLORS: Record<MarkerKind, string> = {
   prograde: '#4be89a',
   retrograde: '#ffba49',
+  normal: '#e879f9',
+  antiNormal: '#e879f9',
   radialOut: '#4de2ff',
-  radialIn: '#ff5a6e',
+  radialIn: '#4de2ff',
+  pad: '#d6fbff',
 };
 
 const DEG = Math.PI / 180;
 const CARDINALS = ['N', 'E', 'S', 'W'] as const;
 /** Below this speed the velocity direction is noise, so its markers are hidden. */
 const MIN_MARKER_SPEED = 0.5;
+/** The pad target shows inside this range; closer in, the ship is over the pad. */
+const PAD_TARGET_MIN_M = 15;
+const PAD_TARGET_MAX_M = 3500;
+
+function negate(v: Vec3): Vec3 {
+  return { x: -v.x, y: -v.y, z: -v.z };
+}
 
 /**
  * Attitude ball drawn with an orthographic projection: the viewer looks along
@@ -27,6 +45,8 @@ export class NavballCanvas {
   private pixelSize = 0;
   private readonly center: number;
   private readonly radius: number;
+  /** Launchpad position of the last planet drawn; terrain is slow to sample */
+  private pad: { planetId: string; position: Vec3 } | null = null;
 
   constructor(private readonly size = 152) {
     this.element = document.createElement('canvas');
@@ -74,7 +94,7 @@ export class NavballCanvas {
     this.drawHemispheres(attitude);
     this.drawGrid(attitude);
     this.drawShading();
-    this.drawMarkers(ship, attitude);
+    this.drawMarkers(ship, planet, attitude);
     ctx.restore();
 
     this.drawBezel(attitude);
@@ -212,20 +232,49 @@ export class NavballCanvas {
     ctx.fillRect(0, 0, this.size, this.size);
   }
 
-  private drawMarkers(ship: ShipState, a: Attitude): void {
-    const negate = (v: Vec3): Vec3 => ({ x: -v.x, y: -v.y, z: -v.z });
-    this.drawMarker('radialOut', a.up);
+  /** Later markers cover earlier ones, so the velocity vector is drawn last. */
+  private drawMarkers(ship: ShipState, planet: PlanetDef, a: Attitude): void {
     this.drawMarker('radialIn', negate(a.up));
+    this.drawMarker('radialOut', a.up);
 
-    const v = ship.velocity;
-    const speed = Math.hypot(v.x, v.y, v.z);
-    if (speed < MIN_MARKER_SPEED) return;
-    const prograde = toViewFrame(
-      { x: v.x / speed, y: v.y / speed, z: v.z / speed },
-      ship.orientation
-    );
+    // Horizontal speed: without any, the orbit has no plane to be normal to
+    const { position, velocity } = ship;
+    const momentum = cross(normalize(position) ?? position, velocity);
+    const normal = normalize(momentum);
+    if (normal && Math.hypot(momentum.x, momentum.y, momentum.z) >= MIN_MARKER_SPEED) {
+      const dir = toViewFrame(normal, ship.orientation);
+      this.drawMarker('antiNormal', negate(dir));
+      this.drawMarker('normal', dir);
+    }
+
+    if (
+      planet.landable &&
+      ship.distanceToPad < PAD_TARGET_MAX_M &&
+      ship.distanceToPad > PAD_TARGET_MIN_M
+    ) {
+      const pad = this.padPosition(planet);
+      const toPad = normalize({
+        x: pad.x - position.x,
+        y: pad.y - position.y,
+        z: pad.z - position.z,
+      });
+      if (toPad) this.drawMarker('pad', toViewFrame(toPad, ship.orientation));
+    }
+
+    const heading = normalize(velocity);
+    if (!heading || Math.hypot(velocity.x, velocity.y, velocity.z) < MIN_MARKER_SPEED) return;
+    const prograde = toViewFrame(heading, ship.orientation);
     this.drawMarker('retrograde', negate(prograde));
     this.drawMarker('prograde', prograde);
+  }
+
+  private padPosition(planet: PlanetDef): Vec3 {
+    if (this.pad?.planetId !== planet.id) {
+      const d = planet.launchpadDir;
+      const r = samplePlanetTerrain(planet, d).collisionRadius;
+      this.pad = { planetId: planet.id, position: { x: d.x * r, y: d.y * r, z: d.z * r } };
+    }
+    return this.pad.position;
   }
 
   private drawMarker(kind: MarkerKind, dir: Vec3): void {
@@ -242,31 +291,57 @@ export class NavballCanvas {
       ctx.moveTo(Math.cos(angle) * from, Math.sin(angle) * from);
       ctx.lineTo(Math.cos(angle) * to, Math.sin(angle) * to);
     };
-    ctx.arc(0, 0, size, 0, Math.PI * 2);
+    const circle = (): void => ctx.arc(0, 0, size, 0, Math.PI * 2);
+    /** Closed shape with a corner at each angle */
+    const polygon = (radius: number, corners: readonly number[]): void => {
+      for (const deg of corners) ctx.lineTo(Math.cos(deg * DEG) * radius, Math.sin(deg * DEG) * radius);
+      ctx.closePath();
+    };
     switch (kind) {
       case 'prograde':
+        circle();
         for (const deg of [0, 180, 270]) ray(deg * DEG, size, size + 4.5);
         break;
       case 'retrograde':
+        circle();
         for (const deg of [45, 135]) ray(deg * DEG, -size, size);
         for (const deg of [30, 150, 270]) ray(deg * DEG, size, size + 3.5);
         break;
+      case 'normal':
+        polygon(7, [270, 30, 150]);
+        break;
+      case 'antiNormal':
+        polygon(7.4, [90, 210, 330]);
+        for (const deg of [45, 135]) ray(deg * DEG, -2.1, 2.1);
+        break;
       case 'radialOut':
+        circle();
         for (const deg of [45, 135, 225, 315]) ray(deg * DEG, size, size + 3.5);
         break;
       case 'radialIn':
+        circle();
         for (const deg of [45, 135, 225, 315]) ray(deg * DEG, size, size - 3.2);
+        break;
+      case 'pad':
+        // Large enough to frame the prograde marker when flying at the pad
+        polygon(9, [270, 0, 90, 180]);
         break;
     }
     // Dark halo keeps markers readable on both hemispheres
     ctx.strokeStyle = 'rgba(2, 8, 18, 0.7)';
     ctx.lineWidth = 3.6;
     ctx.stroke();
+    if (kind === 'pad') {
+      ctx.fillStyle = 'rgba(77, 226, 255, 0.28)';
+      ctx.fill();
+      ctx.shadowColor = '#4de2ff';
+      ctx.shadowBlur = 6;
+    }
     ctx.strokeStyle = MARKER_COLORS[kind];
     ctx.lineWidth = 1.7;
     ctx.stroke();
 
-    if (kind === 'prograde' || kind === 'radialOut') {
+    if (kind === 'prograde' || kind === 'radialOut' || kind === 'normal' || kind === 'pad') {
       ctx.beginPath();
       ctx.arc(0, 0, 1.3, 0, Math.PI * 2);
       ctx.fillStyle = MARKER_COLORS[kind];

@@ -7,12 +7,20 @@ export const SHIP_CONSTANTS = {
   MAIN_ENGINE_ACCEL: 28.0,
   /** Vertical VTOL thruster max acceleration (m/s^2) */
   VTOL_ACCEL: 24.0,
+  /** Auxiliary horizontal braking thrust during Hover / Auto-Land (m/s^2) */
+  LATERAL_BRAKE_ACCEL: 14.0,
   /** Rotational RCS angular acceleration (rad/s^2) */
-  RCS_ANGULAR_ACCEL: 2.8,
+  RCS_ANGULAR_ACCEL: 3.2,
   /** Max manual angular rate (rad/s) */
-  MAX_ANGULAR_RATE: 1.65,
+  MAX_ANGULAR_RATE: 1.7,
   /** Safe touchdown vertical speed threshold (m/s) */
   SAFE_LANDING_SPEED: 14.0,
+  /** Precision touchdown vertical speed threshold (m/s) */
+  PRECISION_LANDING_SPEED: 4.5,
+  /** Safe landing terrain slope threshold (degrees) */
+  SAFE_LANDING_SLOPE_DEG: 22.0,
+  /** Launchpad Alpha precision landing radius (m) */
+  STARPORT_PAD_RADIUS: 26.0,
   /** Drag reference coefficient */
   DRAG_COEFF: 0.00055,
   /** Fuel burn rate per second at full main throttle (normalized) */

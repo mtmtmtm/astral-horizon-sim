@@ -14,8 +14,11 @@ const SAS_KEYS: Record<string, SASMode> = {
   Digit2: 'STAB',
   Digit3: 'PROGRADE',
   Digit4: 'RETROGRADE',
-  Digit5: 'RADIAL_OUT',
-  Digit6: 'SURFACE_LEVEL',
+  Digit5: 'NORMAL',
+  Digit6: 'ANTI_NORMAL',
+  Digit7: 'RADIAL_OUT',
+  Digit8: 'RADIAL_IN',
+  Digit9: 'SURFACE_LEVEL',
 };
 
 /** Continuous controls, sampled every frame while held. */
@@ -28,7 +31,7 @@ const HELD_KEYS = new Set([
 
 /** One-shot controls, reported on exactly one frame per press. */
 const EDGE_KEYS = new Set([
-  'KeyZ', 'KeyX', 'KeyG', 'KeyH', 'KeyT', 'KeyC', 'KeyM', 'KeyO',
+  'KeyZ', 'KeyX', 'KeyG', 'KeyH', 'KeyL', 'KeyT', 'KeyC', 'KeyM', 'KeyO',
   'Period', 'Comma', 'Escape',
   ...Object.keys(SAS_KEYS),
 ]);
@@ -126,6 +129,7 @@ export class InputManager {
       vtolDescend: down('AltLeft', 'KeyV'),
       toggleGear: false,
       toggleHoverAssist: false,
+      toggleAutoLand: false,
       cycleSAS: false,
       setSAS: null,
       timeWarpDelta: 0,
@@ -176,6 +180,9 @@ export class InputManager {
         break;
       case 'KeyH':
         input.toggleHoverAssist = true;
+        break;
+      case 'KeyL':
+        input.toggleAutoLand = true;
         break;
       case 'KeyT':
         input.cycleSAS = true;

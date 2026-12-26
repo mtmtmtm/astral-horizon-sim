@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { Line2 } from 'three/examples/jsm/lines/Line2.js';
 import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import { SHIP_CONSTANTS } from '../core/constants.ts';
+import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { CameraMode, JumpState, OrbitPathSample, PlanetDef, ShipState, Vec3 } from '../core/types.ts';
 
 const STAR_COUNT = 5000;
@@ -11,9 +13,18 @@ const STREAK_COUNT = 650;
 const DUST_COUNT = 260;
 const DUST_BOX = 90;
 const DUST_HALF = DUST_BOX * 0.5;
-const PLUME_COUNT = 32;
+const PLUME_COUNT = 56;
 const WARP_RING_COUNT = 5;
 const SUN_DISTANCE = 45000;
+const LANDING_AID_AGL = 280;
+const PAD_STEAM_DIST = 65;
+const PAD_STEAM_AGL = 65;
+const DUST_PLUME_AGL = 55;
+
+const RETICLE_CYAN = 0x38e8ff;
+const RETICLE_EMERALD = 0x4be89a;
+const RETICLE_AMBER = 0xffba49;
+const RETICLE_CORAL = 0xff5a6e;
 
 const NEBULA_VERT = /* glsl */ `
 varying vec3 vDir;
@@ -293,6 +304,59 @@ function makeBadgeTexture(label: string, fill: string): THREE.CanvasTexture {
   return tex;
 }
 
+function makeAtmoEntryTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 512, 256);
+    ctx.save();
+    ctx.translate(256, 128);
+    ctx.rotate(Math.PI / 4);
+    ctx.strokeStyle = '#ffc45a';
+    ctx.lineWidth = 10;
+    ctx.shadowColor = '#7af0ff';
+    ctx.shadowBlur = 18;
+    ctx.strokeRect(-46, -46, 92, 92);
+    ctx.restore();
+    ctx.beginPath();
+    ctx.arc(256, 128, 78, 0, Math.PI * 2);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(122, 240, 255, 0.85)';
+    ctx.stroke();
+    ctx.fillStyle = '#ffe7b0';
+    ctx.font = 'bold 42px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = '#ffc45a';
+    ctx.shadowBlur = 14;
+    ctx.fillText('ATMO ENTRY', 256, 214);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeGlowMaterial(color: number, opacity: number): THREE.MeshBasicMaterial {
+  return new THREE.MeshBasicMaterial({
+    color,
+    transparent: true,
+    opacity,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+function landingReticleColor(ship: ShipState): number {
+  const sink = -ship.verticalSpeed;
+  if (sink > 14 || ship.terrainSlopeDeg > 24) return RETICLE_CORAL;
+  if (ship.distanceToPad < 32) return RETICLE_CYAN;
+  if (sink <= 12 && ship.terrainSlopeDeg <= 22 && ship.horizontalSpeed <= 12) return RETICLE_EMERALD;
+  return RETICLE_AMBER;
+}
+
 function stellarColor(t: number): THREE.Color {
   if (t < 0.08) return new THREE.Color(0.55, 0.72, 1.15);
   if (t < 0.22) return new THREE.Color(0.68, 0.82, 1.08);
@@ -371,6 +435,33 @@ export class SpaceVfxRenderer {
   private tmpNormal = new THREE.Vector3();
   private tmpTangent = new THREE.Vector3();
   private tmpBitangent = new THREE.Vector3();
+  private tmpZAxis = new THREE.Vector3(0, 0, 1);
+  private landingReticle: THREE.Group;
+  private landingRingMat: THREE.MeshBasicMaterial;
+  private landingInnerMat: THREE.MeshBasicMaterial;
+  private landingCross: THREE.LineSegments;
+  private landingCrossMat: THREE.LineBasicMaterial;
+  private radarBeam: THREE.Line;
+  private radarBeamGeom: THREE.BufferGeometry;
+  private radarBeamPos: Float32Array;
+  private radarBeamMat: THREE.LineBasicMaterial;
+  private driftLine: THREE.Line;
+  private driftGeom: THREE.BufferGeometry;
+  private driftPos: Float32Array;
+  private driftMat: THREE.LineBasicMaterial;
+  private impactRing: THREE.Group;
+  private impactRingMat: THREE.MeshBasicMaterial;
+  private impactInnerMat: THREE.MeshBasicMaterial;
+  private atmoMarker: THREE.Group;
+  private atmoRingMat: THREE.MeshBasicMaterial;
+  private atmoDiamond: THREE.LineLoop;
+  private atmoDiamondMat: THREE.LineBasicMaterial;
+  private atmoSprite: THREE.Sprite;
+  private equatorGroup: THREE.Group;
+  private equatorRingMat: THREE.MeshBasicMaterial;
+  private equatorTickMat: THREE.LineBasicMaterial;
+  private groundWash: THREE.Mesh;
+  private groundWashMat: THREE.MeshBasicMaterial;
 
   constructor() {
     this.group = new THREE.Group();
@@ -604,6 +695,145 @@ export class SpaceVfxRenderer {
     this.plume.frustumCulled = false;
     this.plume.visible = false;
     this.group.add(this.plume);
+
+    this.landingRingMat = makeGlowMaterial(RETICLE_CYAN, 0.92);
+    this.landingInnerMat = makeGlowMaterial(RETICLE_CYAN, 0.78);
+    this.landingCrossMat = new THREE.LineBasicMaterial({
+      color: RETICLE_CYAN,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.landingReticle = new THREE.Group();
+    this.landingReticle.frustumCulled = false;
+    this.landingReticle.visible = false;
+    const outerRing = new THREE.Mesh(new THREE.RingGeometry(5.4, 6.15, 64), this.landingRingMat);
+    const innerRing = new THREE.Mesh(new THREE.RingGeometry(2.15, 2.55, 48), this.landingInnerMat);
+    const crossGeom = new THREE.BufferGeometry();
+    crossGeom.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([
+          -3.4, 0, 0, 3.4, 0, 0,
+          0, -3.4, 0, 0, 3.4, 0,
+          -0.55, 0, 0, 0.55, 0, 0,
+          0, -0.55, 0, 0, 0.55, 0,
+        ]),
+        3
+      )
+    );
+    this.landingCross = new THREE.LineSegments(crossGeom, this.landingCrossMat);
+    this.landingReticle.add(outerRing, innerRing, this.landingCross);
+    this.group.add(this.landingReticle);
+
+    this.radarBeamPos = new Float32Array(6);
+    this.radarBeamGeom = new THREE.BufferGeometry();
+    this.radarBeamGeom.setAttribute('position', new THREE.BufferAttribute(this.radarBeamPos, 3));
+    this.radarBeamMat = new THREE.LineBasicMaterial({
+      color: RETICLE_CYAN,
+      transparent: true,
+      opacity: 0.45,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.radarBeam = new THREE.Line(this.radarBeamGeom, this.radarBeamMat);
+    this.radarBeam.frustumCulled = false;
+    this.radarBeam.visible = false;
+    this.group.add(this.radarBeam);
+
+    this.driftPos = new Float32Array(6);
+    this.driftGeom = new THREE.BufferGeometry();
+    this.driftGeom.setAttribute('position', new THREE.BufferAttribute(this.driftPos, 3));
+    this.driftMat = new THREE.LineBasicMaterial({
+      color: RETICLE_CYAN,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.driftLine = new THREE.Line(this.driftGeom, this.driftMat);
+    this.driftLine.frustumCulled = false;
+    this.driftLine.visible = false;
+    this.group.add(this.driftLine);
+
+    this.impactRingMat = makeGlowMaterial(0xff8a4a, 0.9);
+    this.impactInnerMat = makeGlowMaterial(0xff5a6e, 0.72);
+    this.impactRing = new THREE.Group();
+    this.impactRing.frustumCulled = false;
+    this.impactRing.visible = false;
+    this.impactRing.add(
+      new THREE.Mesh(new THREE.RingGeometry(0.78, 1.0, 64), this.impactRingMat),
+      new THREE.Mesh(new THREE.RingGeometry(0.28, 0.4, 40), this.impactInnerMat)
+    );
+    this.group.add(this.impactRing);
+
+    this.atmoRingMat = makeGlowMaterial(0xffc45a, 0.82);
+    this.atmoDiamondMat = new THREE.LineBasicMaterial({
+      color: 0x7af0ff,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const diamondGeom = new THREE.BufferGeometry();
+    diamondGeom.setAttribute(
+      'position',
+      new THREE.BufferAttribute(new Float32Array([0, 1, 0, 1, 0, 0, 0, -1, 0, -1, 0, 0]), 3)
+    );
+    this.atmoDiamond = new THREE.LineLoop(diamondGeom, this.atmoDiamondMat);
+    this.atmoSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: makeAtmoEntryTexture(),
+        transparent: true,
+        depthTest: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.atmoMarker = new THREE.Group();
+    this.atmoMarker.frustumCulled = false;
+    this.atmoMarker.visible = false;
+    this.atmoMarker.add(
+      new THREE.Mesh(new THREE.RingGeometry(0.62, 0.82, 40), this.atmoRingMat),
+      this.atmoDiamond,
+      this.atmoSprite
+    );
+    this.group.add(this.atmoMarker);
+
+    this.equatorRingMat = makeGlowMaterial(0x6ec8d8, 0.22);
+    this.equatorTickMat = new THREE.LineBasicMaterial({
+      color: 0x8aa8b8,
+      transparent: true,
+      opacity: 0.38,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.equatorGroup = new THREE.Group();
+    this.equatorGroup.frustumCulled = false;
+    this.equatorGroup.visible = false;
+    const equatorRing = new THREE.Mesh(new THREE.RingGeometry(0.992, 1.008, 192), this.equatorRingMat);
+    equatorRing.rotation.x = Math.PI / 2;
+    const tickPos: number[] = [];
+    for (let deg = 0; deg < 360; deg += 10) {
+      const rad = (deg * Math.PI) / 180;
+      const major = deg % 90 === 0;
+      const mid = deg % 30 === 0;
+      const inner = major ? 0.955 : mid ? 0.972 : 0.984;
+      const outer = major ? 1.055 : mid ? 1.032 : 1.018;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      tickPos.push(c * inner, 0, s * inner, c * outer, 0, s * outer);
+    }
+    const tickGeom = new THREE.BufferGeometry();
+    tickGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tickPos), 3));
+    this.equatorGroup.add(equatorRing, new THREE.LineSegments(tickGeom, this.equatorTickMat));
+    this.group.add(this.equatorGroup);
+
+    this.groundWashMat = makeGlowMaterial(0xffd9a0, 0.0);
+    this.groundWash = new THREE.Mesh(new THREE.RingGeometry(1.4, 3.6, 48), this.groundWashMat);
+    this.groundWash.frustumCulled = false;
+    this.groundWash.visible = false;
+    this.group.add(this.groundWash);
   }
 
   setPlanet(planet: PlanetDef): void {
@@ -655,6 +885,9 @@ export class SpaceVfxRenderer {
     this.sunSprite.lookAt(0, 0, 0);
 
     this.updateOrbit(orbitPath, ship, cameraWorldPos, cameraMode, elapsedTime);
+    this.updateLandingAids(planet, ship, cameraWorldPos, jump, elapsedTime);
+    this.updateImpactMarkers(orbitPath, ship, cameraWorldPos, jump, elapsedTime);
+    this.updateEquatorRing(planet, cameraWorldPos, cameraMode, jump);
     this.updateJump(ship, jump, cameraWorldPos, cameraMode, elapsedTime);
     this.updateDust(ship, cameraWorldPos, jump, dt);
     this.updatePlume(planet, ship, cameraWorldPos, jump, elapsedTime);
@@ -916,6 +1149,171 @@ export class SpaceVfxRenderer {
     attr.needsUpdate = true;
   }
 
+  private hideLandingAids(): void {
+    this.landingReticle.visible = false;
+    this.radarBeam.visible = false;
+    this.driftLine.visible = false;
+  }
+
+  private orientFlush(obj: THREE.Object3D, nx: number, ny: number, nz: number): void {
+    this.tmpNormal.set(nx, ny, nz);
+    if (this.tmpNormal.lengthSq() < 1e-10) this.tmpNormal.set(0, 1, 0);
+    this.tmpNormal.normalize();
+    this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.tmpNormal);
+    obj.quaternion.copy(this.tmpQuat);
+  }
+
+  private updateLandingAids(
+    planet: PlanetDef,
+    ship: ShipState,
+    cameraWorldPos: Vec3,
+    jump: JumpState,
+    elapsedTime: number
+  ): void {
+    const show =
+      jump.tunnelIntensity <= 0.01 &&
+      planet.landable &&
+      !ship.landed &&
+      ship.altitudeAGL < LANDING_AID_AGL;
+    if (!show) {
+      this.hideLandingAids();
+      return;
+    }
+
+    const sample = samplePlanetTerrain(planet, ship.position);
+    const r = Math.hypot(ship.position.x, ship.position.y, ship.position.z) || 1;
+    const rx = ship.position.x / r;
+    const ry = ship.position.y / r;
+    const rz = ship.position.z / r;
+    const groundX = rx * sample.collisionRadius;
+    const groundY = ry * sample.collisionRadius;
+    const groundZ = rz * sample.collisionRadius;
+    const gx = groundX - cameraWorldPos.x;
+    const gy = groundY - cameraWorldPos.y;
+    const gz = groundZ - cameraWorldPos.z;
+
+    const nx = ship.surfaceNormal.x;
+    const ny = ship.surfaceNormal.y;
+    const nz = ship.surfaceNormal.z;
+    const color = landingReticleColor(ship);
+    this.landingRingMat.color.setHex(color);
+    this.landingInnerMat.color.setHex(color);
+    this.landingCrossMat.color.setHex(color);
+    this.radarBeamMat.color.setHex(color);
+    this.driftMat.color.setHex(color);
+
+    const pulse = 0.78 + 0.22 * Math.sin(elapsedTime * 7.4);
+    this.landingRingMat.opacity = 0.72 + 0.22 * pulse;
+    this.landingInnerMat.opacity = 0.58 + 0.28 * pulse;
+    this.landingCrossMat.opacity = 0.82 + 0.16 * pulse;
+
+    this.landingReticle.position.set(gx, gy, gz);
+    this.orientFlush(this.landingReticle, nx, ny, nz);
+    const reticleScale = THREE.MathUtils.clamp(1 + ship.altitudeAGL * 0.01, 1, 2.6);
+    this.landingReticle.scale.setScalar(reticleScale);
+    this.landingReticle.visible = true;
+
+    const bellyDrop = ship.gearProgress > 0.45 ? SHIP_CONSTANTS.GEAR_HEIGHT : SHIP_CONSTANTS.HULL_RADIUS;
+    const bellyR = Math.max(sample.collisionRadius + 0.35, r - bellyDrop);
+    this.radarBeamPos[0] = rx * bellyR - cameraWorldPos.x;
+    this.radarBeamPos[1] = ry * bellyR - cameraWorldPos.y;
+    this.radarBeamPos[2] = rz * bellyR - cameraWorldPos.z;
+    this.radarBeamPos[3] = gx;
+    this.radarBeamPos[4] = gy;
+    this.radarBeamPos[5] = gz;
+    (this.radarBeamGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    const proximity = 1 - THREE.MathUtils.clamp(ship.altitudeAGL / LANDING_AID_AGL, 0, 1);
+    const radarPulse = 0.55 + 0.45 * Math.sin(elapsedTime * (5.5 + proximity * 6.5));
+    this.radarBeamMat.opacity = (0.18 + 0.62 * proximity) * radarPulse;
+    this.radarBeam.visible = true;
+
+    const vr = ship.velocity.x * rx + ship.velocity.y * ry + ship.velocity.z * rz;
+    let hx = ship.velocity.x - vr * rx;
+    let hy = ship.velocity.y - vr * ry;
+    let hz = ship.velocity.z - vr * rz;
+    const hSpeed = Math.hypot(hx, hy, hz);
+    if (hSpeed > 0.18) {
+      const inv = 1 / hSpeed;
+      hx *= inv;
+      hy *= inv;
+      hz *= inv;
+      const driftLen = THREE.MathUtils.clamp(hSpeed * 0.85, 2.4, 28);
+      this.driftPos[0] = gx;
+      this.driftPos[1] = gy;
+      this.driftPos[2] = gz;
+      this.driftPos[3] = gx + hx * driftLen;
+      this.driftPos[4] = gy + hy * driftLen;
+      this.driftPos[5] = gz + hz * driftLen;
+      (this.driftGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      this.driftMat.opacity = THREE.MathUtils.clamp(0.35 + hSpeed * 0.04, 0.35, 0.95);
+      this.driftLine.visible = true;
+    } else {
+      this.driftLine.visible = false;
+    }
+  }
+
+  private updateImpactMarkers(
+    orbitPath: OrbitPathSample,
+    ship: ShipState,
+    cameraWorldPos: Vec3,
+    jump: JumpState,
+    elapsedTime: number
+  ): void {
+    const jumping = jump.tunnelIntensity > 0.01;
+    const impact = orbitPath.impactPoint;
+    if (jumping || ship.landed || !impact) {
+      this.impactRing.visible = false;
+    } else {
+      const ix = impact.x - cameraWorldPos.x;
+      const iy = impact.y - cameraWorldPos.y;
+      const iz = impact.z - cameraWorldPos.z;
+      const ilen = Math.hypot(impact.x, impact.y, impact.z) || 1;
+      this.impactRing.position.set(ix, iy, iz);
+      this.orientFlush(this.impactRing, impact.x / ilen, impact.y / ilen, impact.z / ilen);
+      const dist = Math.hypot(ix, iy, iz);
+      const pulse = 0.9 + 0.12 * Math.sin(elapsedTime * 5.6);
+      const scale = THREE.MathUtils.clamp(dist * 0.034, 10, 220) * pulse;
+      this.impactRing.scale.setScalar(scale);
+      this.impactRingMat.opacity = 0.62 + 0.28 * pulse;
+      this.impactInnerMat.opacity = 0.5 + 0.3 * pulse;
+      this.impactRing.visible = true;
+    }
+
+    const entry = orbitPath.atmoEntryPoint;
+    if (jumping || ship.landed || !entry) {
+      this.atmoMarker.visible = false;
+      return;
+    }
+    const ax = entry.x - cameraWorldPos.x;
+    const ay = entry.y - cameraWorldPos.y;
+    const az = entry.z - cameraWorldPos.z;
+    this.atmoMarker.position.set(ax, ay, az);
+    const dist = Math.hypot(ax, ay, az);
+    const scale = THREE.MathUtils.clamp(dist * 0.03, 9, 180);
+    this.atmoMarker.scale.setScalar(scale);
+    this.atmoMarker.lookAt(0, 0, 0);
+    this.atmoSprite.position.set(0, -1.55, 0);
+    this.atmoSprite.scale.set(2.6, 1.3, 1);
+    const pulse = 0.78 + 0.22 * Math.sin(elapsedTime * 4.8);
+    this.atmoRingMat.opacity = 0.55 + 0.3 * pulse;
+    this.atmoDiamondMat.opacity = 0.7 + 0.25 * pulse;
+    this.atmoMarker.visible = true;
+  }
+
+  private updateEquatorRing(
+    planet: PlanetDef,
+    cameraWorldPos: Vec3,
+    cameraMode: CameraMode,
+    jump: JumpState
+  ): void {
+    const show = cameraMode === 'ORBITAL' && jump.tunnelIntensity <= 0.01;
+    this.equatorGroup.visible = show;
+    if (!show) return;
+    this.equatorGroup.position.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
+    this.equatorGroup.scale.setScalar(planet.radius * 1.65);
+    this.equatorGroup.quaternion.identity();
+  }
+
   private updatePlume(
     planet: PlanetDef,
     ship: ShipState,
@@ -923,47 +1321,81 @@ export class SpaceVfxRenderer {
     jump: JumpState,
     elapsedTime: number
   ): void {
-    const active =
-      jump.tunnelIntensity <= 0.01 &&
+    const thrusting = ship.vtolThrottle > 0.06 || ship.throttle > 0.15;
+    const padSteam =
       planet.landable &&
-      ship.altitudeAGL < 48 &&
-      (ship.vtolThrottle > 0.06 || ship.throttle > 0.15);
+      ship.distanceToPad < PAD_STEAM_DIST &&
+      ship.altitudeAGL < PAD_STEAM_AGL &&
+      (ship.throttle > 0.15 || ship.vtolThrottle > 0.15);
+    const dustWash = planet.landable && ship.altitudeAGL < DUST_PLUME_AGL && thrusting;
+    const active = jump.tunnelIntensity <= 0.01 && (padSteam || dustWash);
     this.plume.visible = active;
+    this.groundWash.visible = active;
     if (!active) return;
 
-    const sx = ship.position.x;
-    const sy = ship.position.y;
-    const sz = ship.position.z;
-    const r = Math.hypot(sx, sy, sz) || 1;
-    const groundR = r - ship.altitudeAGL;
-    this.tmpNormal.set(sx / r, sy / r, sz / r);
+    const sample = samplePlanetTerrain(planet, ship.position);
+    const r = Math.hypot(ship.position.x, ship.position.y, ship.position.z) || 1;
+    this.tmpNormal.set(ship.position.x / r, ship.position.y / r, ship.position.z / r);
     this.tmpTangent.set(this.tmpNormal.y, -this.tmpNormal.x, 0);
     if (this.tmpTangent.lengthSq() < 1e-6) this.tmpTangent.set(1, 0, 0);
     this.tmpTangent.normalize();
     this.tmpBitangent.crossVectors(this.tmpNormal, this.tmpTangent).normalize();
 
+    const groundR = sample.collisionRadius;
     const gx = this.tmpNormal.x * groundR - cameraWorldPos.x;
     const gy = this.tmpNormal.y * groundR - cameraWorldPos.y;
     const gz = this.tmpNormal.z * groundR - cameraWorldPos.z;
     const thrust = Math.max(ship.vtolThrottle, ship.throttle * 0.7);
-    const fade = 1 - THREE.MathUtils.clamp(ship.altitudeAGL / 48, 0, 1);
+    const fadeSpan = padSteam ? PAD_STEAM_AGL : DUST_PLUME_AGL;
+    const fade = 1 - THREE.MathUtils.clamp(ship.altitudeAGL / fadeSpan, 0, 1);
+
+    if (padSteam) {
+      this.plumeUniforms.uColor.value.setRGB(1.18, 0.96, 0.72);
+      this.groundWashMat.color.setRGB(1.15, 0.82, 0.48);
+    } else {
+      const mid = planet.palette.mid;
+      this.plumeUniforms.uColor.value.setRGB(
+        mid[0] * 0.78 + 0.22,
+        mid[1] * 0.78 + 0.18,
+        mid[2] * 0.78 + 0.14
+      );
+      this.groundWashMat.color.setRGB(
+        mid[0] * 0.7 + 0.35,
+        mid[1] * 0.7 + 0.28,
+        mid[2] * 0.7 + 0.18
+      );
+    }
+
+    const swirl = padSteam ? 1.15 : 0.85;
+    const expand = padSteam ? 22 + thrust * 34 : 11 + thrust * 16;
+    const lift = padSteam ? 3.4 + thrust * 5.2 : 2.1 + thrust * 3.2;
+    const sizeBoost = padSteam ? 2.4 : 1.0;
 
     for (let i = 0; i < PLUME_COUNT; i++) {
-      const life = (elapsedTime * (0.55 + thrust * 0.7) + i / PLUME_COUNT) % 1;
-      const ang = (i / PLUME_COUNT) * Math.PI * 2 + elapsedTime * 0.35;
-      const radius = 1.6 + life * (10 + thrust * 16);
-      const height = life * (2.2 + thrust * 3.4);
+      const life = (elapsedTime * (0.62 + thrust * (padSteam ? 1.15 : 0.72)) + i / PLUME_COUNT) % 1;
+      const ang =
+        (i / PLUME_COUNT) * Math.PI * 2 +
+        elapsedTime * swirl +
+        Math.sin(elapsedTime * 2.4 + i * 0.7) * (padSteam ? 0.55 : 0.85);
+      const radius = (padSteam ? 2.4 : 1.5) + life * expand * (padSteam ? 0.55 + life * 0.9 : 1);
+      const height = life * lift * (1 - life * 0.35);
       const tx = this.tmpTangent.x * Math.cos(ang) + this.tmpBitangent.x * Math.sin(ang);
       const ty = this.tmpTangent.y * Math.cos(ang) + this.tmpBitangent.y * Math.sin(ang);
       const tz = this.tmpTangent.z * Math.cos(ang) + this.tmpBitangent.z * Math.sin(ang);
       this.plumePositions[i * 3] = gx + tx * radius + this.tmpNormal.x * height;
       this.plumePositions[i * 3 + 1] = gy + ty * radius + this.tmpNormal.y * height;
       this.plumePositions[i * 3 + 2] = gz + tz * radius + this.tmpNormal.z * height;
-      this.plumeSizes[i] = 1.4 + life * 4.8;
-      this.plumeAlphas[i] = (1 - life) * fade * (0.22 + thrust * 0.38);
+      this.plumeSizes[i] = (1.5 + life * 5.4) * sizeBoost * (padSteam ? 1 + life * 0.8 : 1);
+      this.plumeAlphas[i] = (1 - life) * fade * (padSteam ? 0.34 + thrust * 0.5 : 0.2 + thrust * 0.36);
     }
     (this.plumeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aAlpha') as THREE.BufferAttribute).needsUpdate = true;
+
+    this.groundWash.position.set(gx, gy, gz);
+    this.orientFlush(this.groundWash, this.tmpNormal.x, this.tmpNormal.y, this.tmpNormal.z);
+    const washScale = (padSteam ? 2.4 : 1.35) + thrust * (padSteam ? 3.8 : 2.2);
+    this.groundWash.scale.setScalar(washScale);
+    this.groundWashMat.opacity = fade * (padSteam ? 0.42 + thrust * 0.38 : 0.22 + thrust * 0.28);
   }
 }

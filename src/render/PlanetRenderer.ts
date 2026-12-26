@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { SHIP_CONSTANTS } from '../core/constants.ts';
 import { getQualityProfile } from '../core/device.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, Vec3 } from '../core/types.ts';
@@ -519,6 +520,8 @@ export class PlanetRenderer {
   private decor = new THREE.Group();
   private launchpadGroup: THREE.Group | null = null;
   private beaconMat: THREE.MeshStandardMaterial | null = null;
+  private approachRings: THREE.Mesh[] = [];
+  private approachRingMats: THREE.MeshBasicMaterial[] = [];
 
   constructor(planet: PlanetDef) {
     this.planet = planet;
@@ -542,6 +545,7 @@ export class PlanetRenderer {
     if (this.launchpadGroup) {
       this.launchpadGroup.position.addVectors(this.padCenter, planetCam);
       this.launchpadGroup.visible = this.launchpadGroup.position.lengthSq() < 3500 ** 2;
+      this.updateApproachGuides(shipPos, elapsedTime);
     }
 
     const sun = this.planet.sunDir;
@@ -613,6 +617,8 @@ export class PlanetRenderer {
       this.launchpadGroup = null;
     }
     this.beaconMat = null;
+    this.approachRings = [];
+    this.approachRingMats = [];
   }
 
   private buildLodRoots(): void {
@@ -1154,6 +1160,53 @@ export class PlanetRenderer {
       for (const piece of pieces) piece.dispose();
       g.add(new THREE.Mesh(geometry, material));
     }
+
+    this.approachRings = [];
+    this.approachRingMats = [];
+    const heights = [18, 48, 95];
+    const radii = [22.4, 24.2, 26.0];
+    for (let i = 0; i < heights.length; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38e8ff,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const ring = new THREE.Mesh(new THREE.RingGeometry(radii[i] - 1.15, radii[i], 72), mat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = heights[i];
+      ring.renderOrder = 4;
+      ring.frustumCulled = false;
+      g.add(ring);
+      this.approachRings.push(ring);
+      this.approachRingMats.push(mat);
+    }
     return g;
+  }
+
+  private updateApproachGuides(shipPos: Vec3, elapsedTime: number): void {
+    if (this.approachRingMats.length === 0) return;
+    const padDist = hypot3(
+      shipPos.x - this.padCenter.x,
+      shipPos.y - this.padCenter.y,
+      shipPos.z - this.padCenter.z
+    );
+    const shipR = hypot3(shipPos.x, shipPos.y, shipPos.z);
+    const sample = samplePlanetTerrain(this.planet, shipPos);
+    const agl = shipR - sample.collisionRadius - SHIP_CONSTANTS.GEAR_HEIGHT;
+    const distFade = 1 - THREE.MathUtils.smoothstep(padDist, 340, 500);
+    const airFade = THREE.MathUtils.smoothstep(agl, 0.7, 4.2);
+    const fade = THREE.MathUtils.clamp(distFade * airFade, 0, 1);
+    for (let i = 0; i < this.approachRingMats.length; i++) {
+      const wave = 0.5 + 0.5 * Math.sin(elapsedTime * 3.4 - i * 1.15);
+      const mat = this.approachRingMats[i];
+      mat.opacity = fade * (0.18 + 0.42 * wave);
+      const ring = this.approachRings[i];
+      ring.visible = fade > 0.02;
+      const pulse = 1 + 0.035 * wave;
+      ring.scale.set(pulse, pulse, 1);
+    }
   }
 }

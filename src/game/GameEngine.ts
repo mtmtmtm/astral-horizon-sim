@@ -80,8 +80,12 @@ export class GameEngine {
   private pendingSAS: SASMode | null = null;
   private pendingToggleGear = false;
   private pendingToggleHover = false;
+  private pendingToggleAutoLand = false;
   private pendingTimeWarpDelta = 0;
   private pendingQuickOrbit = false;
+
+  // Smoothed landing-approach camera framing factor (0 = cruise, 1 = final approach)
+  private landingCamBlend = 0;
 
   // Reusable Three.js scratch vectors
   private readonly tmpQuat = new THREE.Quaternion();
@@ -216,6 +220,9 @@ export class GameEngine {
       },
       onToggleHover: () => {
         this.pendingToggleHover = true;
+      },
+      onToggleAutoLand: () => {
+        this.pendingToggleAutoLand = true;
       },
       onSetTimeWarpDelta: (delta) => {
         this.pendingTimeWarpDelta += delta;
@@ -392,12 +399,14 @@ export class GameEngine {
       setSAS: this.pendingSAS ?? base.setSAS,
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
+      toggleAutoLand: base.toggleAutoLand || this.pendingToggleAutoLand,
       timeWarpDelta: base.timeWarpDelta + this.pendingTimeWarpDelta,
       quickOrbitAssist: base.quickOrbitAssist || this.pendingQuickOrbit,
     };
     this.pendingSAS = null;
     this.pendingToggleGear = false;
     this.pendingToggleHover = false;
+    this.pendingToggleAutoLand = false;
     this.pendingTimeWarpDelta = 0;
     this.pendingQuickOrbit = false;
     return merged;
@@ -518,19 +527,32 @@ export class GameEngine {
         .crossVectors(basisRight, basisUp)
         .normalize();
 
-      const cosP = Math.cos(this.chasePitch);
-      const sinP = Math.sin(this.chasePitch);
+      const descendingNearGround =
+        planet.landable &&
+        !ship.landed &&
+        jump.tunnelIntensity < 0.05 &&
+        ((ship.altitudeAGL < 190 && ship.verticalSpeed < -0.8) || ship.autoLandAssist);
+      const targetLandCam = descendingNearGround ? 1 : 0;
+      this.landingCamBlend += (targetLandCam - this.landingCamBlend) * Math.min(1, 2.5 * dt);
+
+      const effectivePitch = THREE.MathUtils.clamp(
+        this.chasePitch + this.landingCamBlend * 0.22,
+        -1.25,
+        1.25
+      );
+      const cosP = Math.cos(effectivePitch);
+      const sinP = Math.sin(effectivePitch);
       const sinY = Math.sin(this.chaseYaw);
       const cosY = Math.cos(this.chaseYaw);
 
       const jumpPullback = jump.tunnelIntensity * 9;
-      const dist = this.chaseDistance + jumpPullback;
+      const dist = this.chaseDistance + jumpPullback + this.landingCamBlend * 6;
 
       this.tmpOffset
         .set(0, 0, 0)
         .addScaledVector(orthoBack, dist * cosP * cosY)
         .addScaledVector(basisRight, dist * cosP * sinY)
-        .addScaledVector(basisUp, dist * sinP + 2.6);
+        .addScaledVector(basisUp, dist * sinP + 2.6 + this.landingCamBlend * 2.2);
 
       const desiredX = ship.position.x + this.tmpOffset.x;
       const desiredY = ship.position.y + this.tmpOffset.y;
@@ -542,12 +564,14 @@ export class GameEngine {
       this.cameraWorldPos.z += (desiredZ - this.cameraWorldPos.z) * blend;
       this.cameraInitialized = true;
 
+      // Look slightly downward toward ground reticle during final approach
+      const lookDrop = this.landingCamBlend * 3.8;
       const lookX =
-        ship.position.x + this.tmpForward.x * 3.5 - this.cameraWorldPos.x;
+        ship.position.x + this.tmpForward.x * 3.5 - basisUp.x * lookDrop - this.cameraWorldPos.x;
       const lookY =
-        ship.position.y + this.tmpForward.y * 3.5 - this.cameraWorldPos.y;
+        ship.position.y + this.tmpForward.y * 3.5 - basisUp.y * lookDrop - this.cameraWorldPos.y;
       const lookZ =
-        ship.position.z + this.tmpForward.z * 3.5 - this.cameraWorldPos.z;
+        ship.position.z + this.tmpForward.z * 3.5 - basisUp.z * lookDrop - this.cameraWorldPos.z;
       this.tmpTarget.set(lookX, lookY, lookZ);
       this.tmpLookMat.lookAt(new THREE.Vector3(0, 0, 0), this.tmpTarget, basisUp);
       this.tmpCamQuat.setFromRotationMatrix(this.tmpLookMat);
@@ -612,8 +636,10 @@ export class GameEngine {
 
     const input = this.mergeInputs(rawInput);
 
-    // Track gear toggle for audio cue
-    const prevGear = this.flight.getShipState().gearDeployed;
+    // Track gear & auto-land toggles for audio cues
+    const prevState = this.flight.getShipState();
+    const prevGear = prevState.gearDeployed;
+    const prevAutoLand = prevState.autoLandAssist;
 
     // 2. Step orbital & flight physics
     const stepRes = this.flight.step(dt, input);
@@ -627,8 +653,11 @@ export class GameEngine {
     if (ship.gearDeployed !== prevGear) {
       this.sound.playGearToggle(ship.gearDeployed);
     }
+    if (ship.autoLandAssist !== prevAutoLand && !stepRes.justLanded) {
+      this.sound.playAssistToggle(ship.autoLandAssist);
+    }
     if (stepRes.justLanded) {
-      this.sound.playTouchdown(stepRes.touchdownSpeed);
+      this.sound.playTouchdown(stepRes.touchdownSpeed, ship.landingScore);
       this.shakeImpulse = Math.min(1, 0.25 + stepRes.touchdownSpeed / 12);
     }
     if (stepRes.statusEvent) {

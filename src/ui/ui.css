@@ -69,6 +69,9 @@
 .ah-atlas [data-tone='bad'] {
   color: var(--coral);
 }
+.ah-hud [data-tone='pad'] {
+  color: var(--ice);
+}
 
 .ah-dot {
   flex: none;
@@ -188,7 +191,7 @@
   );
 }
 .ah-topbar,
-.ah-banner,
+.ah-notices,
 .ah-telemetry,
 .ah-deck,
 .ah-legend,
@@ -249,14 +252,21 @@
   color: var(--muted);
 }
 
-.ah-banner {
-  --tone: var(--ice);
+.ah-notices {
   position: absolute;
   top: calc(5.1em + var(--safe-top));
   left: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5em;
   width: max-content;
   max-width: min(50em, 100% - 40em);
   transform: translateX(-50%);
+}
+.ah-banner {
+  --tone: var(--ice);
+  max-width: 100%;
   padding: 0.55em 1.1em;
   overflow: hidden;
   text-align: center;
@@ -285,6 +295,16 @@
   gap: 1em;
   text-wrap: balance;
 }
+.ah-score {
+  flex: none;
+  align-self: center;
+  padding: 0.1em 0.6em;
+  border-radius: 0.4em;
+  font-size: 0.9em;
+  letter-spacing: 0.05em;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  box-shadow: 0 0 14px color-mix(in srgb, currentColor 32%, transparent);
+}
 .ah-banner-bar {
   min-width: 22em;
   height: 0.35em;
@@ -298,6 +318,45 @@
   height: 100%;
   background: var(--tone);
   transform-origin: left;
+}
+
+.ah-approach {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.35em;
+  max-width: 100%;
+  padding: 0.4em;
+}
+.ah-approach-pill {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  align-items: center;
+  /* Fixed enough that changing digits do not shift the bar */
+  min-width: 5.4em;
+  padding: 0.2em 0.5em 0.25em;
+  border-radius: 0.45em;
+  line-height: 1.25;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.ah-approach-pill .ah-label {
+  font-size: max(9px, 0.7em);
+}
+.ah-approach-pill .ah-value {
+  font-weight: 700;
+}
+.ah-approach-pill small {
+  margin-left: 0.25em;
+  font-size: 0.72em;
+  font-weight: 500;
+  opacity: 0.75;
+}
+.ah-approach-pill[data-tone='pad'] {
+  box-shadow: 0 0 14px rgba(77, 226, 255, 0.5);
+}
+.ah-approach-pill[data-tone='bad'] {
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .ah-telemetry {
@@ -441,7 +500,7 @@
 }
 .ah-toggles {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 0.35em;
   margin-top: 0.5em;
 }
@@ -459,6 +518,13 @@
   color: var(--emerald);
   background: rgba(75, 232, 154, 0.17);
   box-shadow: 0 0 12px rgba(75, 232, 154, 0.28);
+}
+.ah-toggles .ah-btn--land[aria-pressed='true'] {
+  color: #03170f;
+  background: linear-gradient(100deg, var(--emerald), var(--ice));
+  box-shadow:
+    0 0 0 1px rgba(190, 255, 235, 0.55),
+    0 0 16px rgba(75, 232, 190, 0.6);
 }
 .ah-toggles .ah-btn[data-busy='true'] {
   color: var(--amber);
@@ -552,7 +618,7 @@
   width: 40px;
   padding: 0;
 }
-.ah-hud[data-touch='true'] :is(.ah-banner, .ah-telemetry, .ah-legend) {
+.ah-hud[data-touch='true'] :is(.ah-notices, .ah-telemetry, .ah-legend) {
   top: calc(1.9em + 52px + var(--safe-top));
 }
 /* The throttle takes the bottom right corner */
@@ -581,7 +647,7 @@
 .ah-hud[data-layout='landscape'] {
   grid-template: 'top top top' auto 'data banner help' auto / auto minmax(0, 1fr) auto;
 }
-.ah-hud:not([data-layout='wide']) :is(.ah-topbar, .ah-banner, .ah-summary, .ah-telemetry, .ah-legend) {
+.ah-hud:not([data-layout='wide']) :is(.ah-topbar, .ah-notices, .ah-summary, .ah-telemetry, .ah-legend) {
   position: relative;
   inset: auto;
 }
@@ -648,14 +714,38 @@
   padding: 0;
 }
 
-.ah-hud:not([data-layout='wide']) .ah-banner {
+.ah-hud:not([data-layout='wide']) .ah-notices {
   grid-area: banner;
-  left: auto;
   justify-self: center;
+  gap: var(--gap);
   width: auto;
-  max-width: 40em;
-  padding: 0.45em 0.9em;
+  max-width: min(40em, 100%);
   transform: none;
+}
+.ah-hud:not([data-layout='wide']) .ah-banner {
+  padding: 0.45em 0.9em;
+}
+.ah-hud[data-layout='portrait'] .ah-banner-line {
+  flex-wrap: wrap;
+  gap: 0.2em 1em;
+}
+/* Full telemetry plus the approach bar leave no height for routine guidance */
+.ah-hud[data-telemetry='open']:not([data-layout='wide'])
+  .ah-notices:has(.ah-approach:not([hidden]))
+  .ah-banner:is([data-tone='info'], [data-tone='ready'], [data-tone='warn']) {
+  display: none;
+}
+.ah-hud:not([data-layout='wide']) .ah-approach {
+  gap: 3px;
+  padding: 3px;
+}
+.ah-hud:not([data-layout='wide']) .ah-approach-pill {
+  min-width: 50px;
+  padding: 1px 4px 2px;
+  font-size: 11px;
+}
+.ah-hud[data-layout='portrait'] .ah-approach-pill small {
+  display: none;
 }
 .ah-hud:not([data-layout='wide']) .ah-banner-bar {
   min-width: 12em;
@@ -739,7 +829,10 @@
   min-width: 0;
   padding: 0;
 }
+/* SAS modes and toggles share one grid: 12 buttons fill every row */
 .ah-hud:not([data-layout='wide']) .ah-deck-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   width: auto;
 }
@@ -747,14 +840,48 @@
   display: none;
 }
 .ah-hud:not([data-layout='wide']) :is(.ah-sas, .ah-toggles) {
-  gap: 4px;
-  margin: 0;
+  display: contents;
 }
 .ah-hud[data-layout='landscape'] .ah-gauges {
   align-self: stretch;
 }
 .ah-hud[data-layout='landscape'] .ah-deck-controls {
-  width: 164px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: 172px;
+}
+@media (max-width: 640px) {
+  /* Otherwise the last top bar button leaves the screen */
+  .ah-hud[data-layout='landscape'] .ah-topbar .ah-badge {
+    display: none;
+  }
+  /* The right touch cluster is wider than the stick on the left */
+  .ah-hud[data-layout='landscape'][data-touch='true'] .ah-deck {
+    left: calc(50% - 9px);
+  }
+  .ah-hud[data-layout='landscape'] .ah-deck-controls {
+    gap: 3px;
+    width: 150px;
+  }
+  .ah-hud[data-layout='landscape'] .ah-deck .ah-btn {
+    font-size: 10px;
+    letter-spacing: 0;
+  }
+  .ah-hud[data-layout='landscape'] .ah-telemetry {
+    width: 290px;
+    font-size: 10px;
+    line-height: 1.1;
+  }
+  /* No width is left for them beside the full telemetry */
+  .ah-hud[data-layout='landscape'][data-telemetry='open'] .ah-notices {
+    display: none;
+  }
+}
+/* Room for two rows between the touch clusters, safe areas included */
+@media (min-width: 800px) {
+  .ah-hud[data-layout='landscape'] .ah-deck-controls {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    width: 272px;
+  }
 }
 /* The throttle slider and the VTOL button already show these */
 .ah-hud[data-touch='true']:not([data-layout='wide']) :is(.ah-gauge--main, .ah-gauge--vtol) {
@@ -766,11 +893,20 @@
   gap: 5px;
   padding: 5px;
 }
-.ah-hud[data-layout='portrait'] .ah-deck-controls {
-  width: 100%;
+@media (max-width: 370px) {
+  .ah-hud[data-layout='portrait'] .ah-approach-pill {
+    min-width: 44px;
+    padding: 1px 3px 2px;
+    font-size: 10px;
+  }
+  .ah-hud[data-layout='portrait'] .ah-deck .ah-btn {
+    font-size: 10px;
+    letter-spacing: 0;
+  }
 }
-.ah-hud[data-layout='portrait'] .ah-sas {
-  grid-template-columns: 1fr 1fr;
+.ah-hud[data-layout='portrait'] .ah-deck-controls {
+  gap: 3px;
+  width: 100%;
 }
 .ah-hud[data-layout='portrait'] .ah-gauges {
   flex-direction: column;

@@ -1,9 +1,11 @@
+import { SHIP_CONSTANTS } from '../core/constants.ts';
 import type { JumpState, ShipState } from '../core/types.ts';
 
 /**
  * Pure WebAudio procedural synthesizer for Astral Horizon.
- * Generates engine thrusters, VTOL lift, atmospheric wind/reentry roar,
- * space ambience, hyperspace warp sweep, and touchdown cues without external audio files.
+ * Generates engine thrusters, launchpad acoustic reflection rumble, VTOL lift,
+ * atmospheric wind/Max-Q/reentry roar, radar altimeter descent pings,
+ * space ambience, hyperspace warp sweep, and touchdown cues.
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -28,6 +30,7 @@ export class SoundEngine {
   private muted = false;
   private initialized = false;
   private prevJumpPhase: JumpState['phase'] = 'IDLE';
+  private lastRadarPingTime = 0;
 
   public isMuted(): boolean {
     return this.muted;
@@ -53,7 +56,9 @@ export class SoundEngine {
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
     const ctx = new AudioCtx();
@@ -131,7 +136,7 @@ export class SoundEngine {
     this.vtolFilter = vtolFilter;
     this.vtolGain = vtolGain;
 
-    // 3. Atmospheric Wind / Reentry plasma roar
+    // 3. Atmospheric Wind / Max-Q / Reentry plasma roar
     const windNoise = makeLoopNoise();
     const windFilter = ctx.createBiquadFilter();
     windFilter.type = 'bandpass';
@@ -182,24 +187,27 @@ export class SoundEngine {
 
     const mainT = ship.fuel > 0 ? ship.throttle : 0;
     const vtolT = ship.fuel > 0 ? ship.vtolThrottle : 0;
+    // Acoustic ground-effect reflection makes launchpad liftoff & low hover feel weighty
+    const groundBoost = ship.altitudeAGL < 55 ? 1 + (1 - ship.altitudeAGL / 55) * 0.45 : 1;
 
     if (this.mainNoiseGain && this.mainFilter && this.mainSubGain && this.mainSubOsc) {
-      this.mainNoiseGain.gain.setTargetAtTime(mainT * 0.34, t, 0.06);
+      this.mainNoiseGain.gain.setTargetAtTime(Math.min(0.48, mainT * 0.34 * groundBoost), t, 0.06);
       this.mainFilter.frequency.setTargetAtTime(160 + mainT * 620, t, 0.08);
-      this.mainSubGain.gain.setTargetAtTime(mainT * 0.16, t, 0.06);
-      this.mainSubOsc.frequency.setTargetAtTime(42 + mainT * 38, t, 0.08);
+      this.mainSubGain.gain.setTargetAtTime(Math.min(0.28, (mainT * 0.16 + vtolT * 0.07) * groundBoost), t, 0.06);
+      this.mainSubOsc.frequency.setTargetAtTime(40 + mainT * 38, t, 0.08);
     }
 
     if (this.vtolGain && this.vtolFilter) {
-      this.vtolGain.gain.setTargetAtTime(vtolT * 0.24, t, 0.05);
+      this.vtolGain.gain.setTargetAtTime(Math.min(0.36, vtolT * 0.24 * groundBoost), t, 0.05);
       this.vtolFilter.frequency.setTargetAtTime(340 + vtolT * 480, t, 0.06);
     }
 
     if (this.windGain && this.windFilter) {
+      const qIntensity = Math.min(1, (ship.dynamicPressure || 0) / 4800);
       const aeroIntensity = Math.min(1, (ship.atmosphericDensity * ship.speed) / 95);
-      const totalWind = Math.min(1, aeroIntensity * 0.65 + ship.reentryHeat * 0.75);
-      this.windGain.gain.setTargetAtTime(totalWind * 0.28, t, 0.1);
-      this.windFilter.frequency.setTargetAtTime(220 + totalWind * 980, t, 0.1);
+      const totalWind = Math.min(1, Math.max(aeroIntensity, qIntensity) * 0.65 + ship.reentryHeat * 0.78);
+      this.windGain.gain.setTargetAtTime(totalWind * 0.3, t, 0.1);
+      this.windFilter.frequency.setTargetAtTime(200 + totalWind * 1020, t, 0.1);
     }
 
     if (this.warpOsc && this.warpGain) {
@@ -226,26 +234,65 @@ export class SoundEngine {
       this.prevJumpPhase = jump.phase;
     }
 
+    // Radar Altimeter descent sonar pings below 120 m AGL
+    if (
+      !this.muted &&
+      !ship.landed &&
+      jump.phase === 'IDLE' &&
+      ship.altitudeAGL > 1.5 &&
+      ship.altitudeAGL < 120 &&
+      ship.verticalSpeed < -1.2
+    ) {
+      const proximity = 1 - Math.min(1, ship.altitudeAGL / 120);
+      const interval = 0.85 - proximity * 0.67; // 0.85s at 120m -> 0.18s near touchdown
+      if (t - this.lastRadarPingTime >= interval) {
+        this.lastRadarPingTime = t;
+        const fast = -ship.verticalSpeed > SHIP_CONSTANTS.SAFE_LANDING_SPEED;
+        this.playRadarPing(fast, proximity);
+      }
+    }
+
     if (this.ambientGain) {
       const spaceBlend = ship.landed ? 0.025 : 0.05;
       this.ambientGain.gain.setTargetAtTime(spaceBlend, t, 0.3);
     }
   }
 
-  public playTouchdown(impactSpeed: number): void {
+  public playTouchdown(impactSpeed: number, landingScore?: string | null): void {
     if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
     const t = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
     const intensity = Math.min(1, Math.max(0.2, impactSpeed / 15));
-    osc.frequency.setValueAtTime(105, t);
-    osc.frequency.exponentialRampToValueAtTime(32, t + 0.22);
-    gain.gain.setValueAtTime(intensity * 0.45, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+    osc.frequency.setValueAtTime(108, t);
+    osc.frequency.exponentialRampToValueAtTime(30, t + 0.24);
+    gain.gain.setValueAtTime(intensity * 0.48, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
     osc.connect(gain).connect(this.masterGain);
     osc.start(t);
-    osc.stop(t + 0.28);
+    osc.stop(t + 0.3);
+
+    // Subtle harmonic confirmation chime for precision or starport pad landings
+    if (
+      landingScore === 'STARPORT PAD TOUCHDOWN' ||
+      landingScore === 'PRECISION LANDING'
+    ) {
+      const notes = landingScore === 'STARPORT PAD TOUCHDOWN' ? [523.25, 659.25, 783.99] : [523.25, 659.25];
+      notes.forEach((freq, idx) => {
+        if (!this.ctx || !this.masterGain) return;
+        const start = t + 0.09 + idx * 0.085;
+        const chime = this.ctx.createOscillator();
+        const cg = this.ctx.createGain();
+        chime.type = 'triangle';
+        chime.frequency.setValueAtTime(freq, start);
+        cg.gain.setValueAtTime(0.09, start);
+        cg.gain.exponentialRampToValueAtTime(0.001, start + 0.28);
+        chime.connect(cg).connect(this.masterGain);
+        chime.start(start);
+        chime.stop(start + 0.3);
+      });
+    }
   }
 
   public playGearToggle(deployed: boolean): void {
@@ -261,6 +308,36 @@ export class SoundEngine {
     osc.connect(gain).connect(this.masterGain);
     osc.start(t);
     osc.stop(t + 0.2);
+  }
+
+  public playAssistToggle(active: boolean): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(active ? 520 : 420, t);
+    osc.frequency.linearRampToValueAtTime(active ? 760 : 300, t + 0.11);
+    gain.gain.setValueAtTime(0.085, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.15);
+  }
+
+  private playRadarPing(warning: boolean, proximity: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = warning ? 'sawtooth' : 'sine';
+    const baseFreq = warning ? 920 : 620 + proximity * 240;
+    osc.frequency.setValueAtTime(baseFreq, t);
+    gain.gain.setValueAtTime(warning ? 0.08 : 0.045, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.075);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.09);
   }
 
   private playJumpBoom(): void {
