@@ -647,8 +647,8 @@ function flightPrompt(
       if (jump.blockedReason) return [`Stable orbit achieved! Jump Drive: ${jump.blockedReason}`, 'ready'];
       return [
         planet.landable
-          ? `Stable orbit achieved! ${map} to open Galaxy Map & Space Jump, or burn RETROGRADE to de-orbit & land`
-          : `Stable orbit achieved! ${map} to open Galaxy Map & Space Jump. This world has no surface to land on`,
+          ? `Stable orbit! Steer & ${throttle} to reshape orbit, burn RETRO to land, or ${map} to Space Jump`
+          : `Stable orbit! Steer & ${throttle} to reshape orbit, or ${map} to Space Jump. No landable surface`,
         'ready',
       ];
     case 'SUBORBITAL':

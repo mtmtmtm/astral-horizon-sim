@@ -106,9 +106,54 @@ describe('two-body mechanics', () => {
       maxError = Math.max(maxError, Math.abs(length(flight.getShipState().position) / r - 1));
     }
     expect(maxError).toBeLessThan(0.005);
-    expect(flight.getShipState().position.x).toBeCloseTo(r, 4);
+    expect(length(flight.getShipState().position)).toBeCloseTo(r, 4);
     expect(flight.getOrbitElements().specificEnergy).toBeCloseTo(start.specificEnergy, 6);
     expect(flight.getShipState().fuel).toBe(1);
+  });
+
+  it('releases PROGRADE lock into STAB on manual steering and reshapes orbit under thrust', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.step(0.1, { ...neutral, setSAS: 'PROGRADE' });
+    expect(flight.getShipState().sasMode).toBe('PROGRADE');
+
+    // Steer off-prograde manually (yaw toward normal/anti-normal)
+    const startNose = rotate(flight.getShipState().orientation, FORWARD);
+    flight.step(0.6, { ...neutral, yaw: 1 });
+    expect(flight.getShipState().sasMode).toBe('STAB');
+
+    // Release stick and verify attitude holds instead of snapping back to PROGRADE
+    flight.step(2.0, neutral);
+    const heldNose = rotate(flight.getShipState().orientation, FORWARD);
+    expect(dot(heldNose, startNose)).toBeLessThan(0.85);
+
+    // Burn along the new manual attitude and verify orbit elements actually change
+    const before = flight.getOrbitElements();
+    flight.step(2.0, { ...neutral, setThrottle: 1 });
+    const after = flight.getOrbitElements();
+    expect(Math.abs(after.inclination - before.inclination) + Math.abs(after.eccentricity - before.eccentricity))
+      .toBeGreaterThan(0.05);
+  });
+
+  it('preserves altitude, attitude, and orbital plane when circularizing in space', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    // Climb to a higher altitude and steer to a custom attitude
+    flight.step(2.5, { ...neutral, setThrottle: 1 });
+    flight.step(12, { ...neutral, setThrottle: 0 });
+    flight.step(0.4, { ...neutral, pitch: 0.8 });
+    const beforeShip = flight.getShipState();
+    const beforeAlt = beforeShip.altitudeASL;
+    const beforeNose = rotate(beforeShip.orientation, FORWARD);
+    expect(beforeAlt).toBeGreaterThan(1300);
+
+    flight.insertIntoQuickOrbit();
+    const afterShip = flight.getShipState();
+    const afterOrbit = flight.getOrbitElements();
+    expect(afterShip.altitudeASL).toBeCloseTo(beforeAlt, 3);
+    expect(dot(rotate(afterShip.orientation, FORWARD), beforeNose)).toBeCloseTo(1, 6);
+    expect(afterOrbit.eccentricity).toBeLessThan(1e-10);
+    expect(afterShip.sasMode).toBe('STAB');
   });
 });
 
@@ -245,7 +290,7 @@ describe('Space Jump', () => {
     expect(flight.getPlanet()).toBe(moon);
     expect(flight.getJumpState().phase).toBe('ARRIVING');
     expect(flight.getShipState()).toMatchObject({
-      landed: false, gearDeployed: false, throttle: 0, sasMode: 'PROGRADE',
+      landed: false, gearDeployed: false, throttle: 0, sasMode: 'STAB',
     });
     expect(flight.step(P.JUMP_ARRIVE_DURATION, neutral).justArrivedPlanet).toBeNull();
     expect(flight.getJumpState()).toMatchObject({ phase: 'IDLE', tunnelIntensity: 0, targetPlanetId: null });

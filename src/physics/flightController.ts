@@ -35,7 +35,7 @@ function initialState(planet: PlanetDef, landed: boolean): ShipState {
     ...(landed ? createLandedState(planet) : createCircularOrbitState(planet)),
     angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0, fuel: 1,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, hoverAssist: false,
-    sasMode: landed ? 'SURFACE_LEVEL' : 'PROGRADE', landed,
+    sasMode: landed ? 'SURFACE_LEVEL' : 'STAB', landed,
     altitudeASL: 0, altitudeAGL: 0, verticalSpeed: 0, horizontalSpeed: 0, speed: 0,
     atmosphericDensity: 0, reentryHeat: 0, gForce: 0, lastTouchdownSpeed: 0,
     flightPhase: landed ? 'LANDED' : 'ORBIT',
@@ -65,6 +65,15 @@ function sasTarget(s: ShipState, radial: Vec3): Quat | null {
 
 function updateAttitude(s: ShipState, radial: Vec3, dt: number, input?: FlightInput) {
   const manual = input && (input.pitch || input.yaw || input.roll);
+  // Manual steering while airborne releases auto-tracking SAS locks into STAB
+  // so the ship holds the pilot's new attitude instead of snapping back.
+  if (manual && !s.landed && s.sasMode !== 'OFF' && s.sasMode !== 'STAB') {
+    const pitchOrRoll = Math.abs(input.pitch) > 0.05 || Math.abs(input.roll) > 0.05;
+    const anySteer = pitchOrRoll || Math.abs(input.yaw) > 0.05;
+    if (s.sasMode === 'SURFACE_LEVEL' ? pitchOrRoll : anySteer) {
+      s.sasMode = 'STAB';
+    }
+  }
   let desired = zero();
   if (manual) {
     desired = scale({ x: input.pitch, y: input.yaw, z: input.roll }, S.MAX_ANGULAR_RATE);
@@ -168,7 +177,49 @@ export class FlightController {
   }
 
   insertIntoQuickOrbit(): void {
-    this.reset(false);
+    const p = this.planet;
+    const s = this.ship;
+    const rSafe = p.radius + Math.max(
+      p.atmosphereHeight + 280,
+      p.radius * P.CAPTURE_ORBIT_ALT_FACTOR
+    );
+    const currentR = length(s.position);
+    const radial = currentR > 1e-6 ? scale(s.position, 1 / currentR) : unit(p.launchpadDir);
+    const keepAltitude = !s.landed && currentR >= rSafe;
+    const targetR = keepAltitude ? currentR : rSafe;
+
+    // Preserve the pilot's current horizontal orbital plane or nose heading
+    const vHoriz = add(s.velocity, scale(radial, -dot(s.velocity, radial)));
+    const nose = rotate(s.orientation, FORWARD);
+    const noseHoriz = add(nose, scale(radial, -dot(nose, radial)));
+    let tangent: Vec3;
+    if (length(vHoriz) > 2) {
+      tangent = unit(vHoriz);
+    } else if (length(noseHoriz) > 0.1) {
+      tangent = unit(noseHoriz);
+    } else {
+      const east = { x: radial.z, y: 0, z: -radial.x };
+      tangent = length(east) > 1e-6 ? unit(east) : FORWARD;
+    }
+
+    s.position = scale(radial, targetR);
+    s.velocity = scale(tangent, Math.sqrt(p.mu / targetR));
+    if (!keepAltitude) {
+      s.orientation = facing(tangent, radial);
+    }
+    s.angularVelocity = zero();
+    s.rcsThrust = zero();
+    s.throttle = 0;
+    s.vtolThrottle = 0;
+    s.fuel = Math.max(s.fuel, 0.5);
+    s.gearDeployed = false;
+    s.gearProgress = 0;
+    s.hoverAssist = false;
+    s.landed = false;
+    s.sasMode = 'STAB';
+    this.jump = idleJump();
+    this.warpIndex = 0;
+    this.refreshTelemetry();
   }
 
   resetToSurface(): void {
