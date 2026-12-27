@@ -8,6 +8,7 @@ import {
   formatDistance,
   formatNumber,
   formatSpeed,
+  setData,
   setHidden,
   setPressed,
   setText,
@@ -25,11 +26,12 @@ export interface GalaxyMapCallbacks {
 /** On narrow screens the star map and the world list share the space above the dossier. */
 type Tab = 'map' | 'worlds';
 
-type Filter = 'all' | 'featured' | BiomeType;
+type Filter = 'all' | 'featured' | 'visited' | BiomeType;
 
 const FILTERS: ReadonlyArray<{ id: Filter; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'featured', label: 'Featured' },
+  { id: 'visited', label: 'Visited' },
   ...(
     ['temperate', 'oceanic', 'volcanic', 'ice', 'desert', 'jungle', 'crystal', 'toxic', 'barren', 'gas_giant'] as const
   ).map((id) => ({ id, label: BIOME_INFO[id].label })),
@@ -56,12 +58,18 @@ function createIcon(parent: Element): { svg: SVGSVGElement; path: SVGPathElement
   return { svg, path };
 }
 
+/** How far the pilot has got with a world */
+type Discovery = 'landed' | 'visited' | '';
+
 interface Row {
   root: HTMLButtonElement;
   dot: HTMLElement;
   name: HTMLElement;
   meta: HTMLElement;
+  target: HTMLElement;
   tag: HTMLElement;
+  discovery: HTMLElement;
+  discoveryText: HTMLElement;
   landing: HTMLElement;
   icon: ReturnType<typeof createIcon>;
 }
@@ -80,8 +88,17 @@ export class GalaxyMapUI {
   private selected: PlanetDef | null = null;
   private current: PlanetDef | null = null;
   private snapshot: GameSnapshot | null = null;
+  private visited: ReadonlySet<string> = new Set();
+  private landed: ReadonlySet<string> = new Set();
+  /** World of the active mission */
+  private target: PlanetDef | null = null;
 
   // Assigned by the build* methods called from the constructor
+  private discovered!: HTMLElement;
+  private landedCount!: HTMLElement;
+  private discoveryBar!: HTMLElement;
+  private targetRing!: HTMLElement;
+  private targetRingLabel!: HTMLElement;
   private search!: HTMLInputElement;
   private readonly filterButtons = new Map<Filter, HTMLButtonElement>();
   private resultCount!: HTMLElement;
@@ -95,6 +112,9 @@ export class GalaxyMapUI {
   private meta!: HTMLElement;
   private biomeBadge!: HTMLElement;
   private landingBadge!: HTMLElement;
+  private visitedBadge!: HTMLElement;
+  private landedBadge!: HTMLElement;
+  private targetBadge!: HTMLElement;
   private description!: HTMLElement;
   private radius!: HTMLElement;
   private gravity!: HTMLElement;
@@ -150,7 +170,25 @@ export class GalaxyMapUI {
     this.layout();
     this.select(this.selected ?? this.current ?? this.worlds[0]);
     this.map.start();
+    this.scrollToSelected();
+    this.placeTargetRing();
     this.root.focus({ preventScroll: true });
+  }
+
+  /** Selects a world and flies the map to it. Works before and after opening. */
+  focusPlanet(planetId: string): void {
+    const planet = this.worlds.find((w) => w.id === planetId);
+    if (!planet) return;
+    if (!this.results.includes(planet)) {
+      // The search or filter from last time would hide the world in the list
+      this.search.value = '';
+      this.filter = 'all';
+      this.applyFilter();
+    }
+    this.setTab('map');
+    this.select(planet);
+    this.scrollToSelected();
+    this.map.focus(planet);
   }
 
   isOpen(): boolean {
@@ -175,6 +213,15 @@ export class GalaxyMapUI {
     const titles = el('div', '', header);
     el('span', 'ah-label ah-eyebrow', titles, `ASTRAL HORIZON · ${formatNumber(this.worlds.length)} WORLDS`);
     el('h1', '', titles, 'Galaxy Map');
+
+    const progress = el('div', 'ah-discovery', header);
+    const counts = el('div', 'ah-discovery-counts', progress);
+    this.discovered = el('span', 'ah-value', counts);
+    this.landedCount = el('span', 'ah-value', counts);
+    this.landedCount.dataset.tone = 'good';
+    this.discoveryBar = el('div', 'ah-progress', progress);
+    el('i', '', this.discoveryBar);
+
     const tabs = el('div', 'ah-tabs', header);
     for (const [tab, label] of [['map', 'Map'], ['worlds', 'Worlds']] as const) {
       this.tabButtons.set(tab, button('ah-btn', tabs, label, '', () => this.setTab(tab)));
@@ -213,7 +260,8 @@ export class GalaxyMapUI {
         this.applyFilter();
       });
       if (id !== 'all' && id !== 'featured') {
-        el('i', 'ah-dot', pill).style.setProperty('--dot', BIOME_INFO[id].color);
+        const color = id === 'visited' ? 'var(--ice)' : BIOME_INFO[id].color;
+        el('i', 'ah-dot', pill).style.setProperty('--dot', color);
       }
       pill.append(label);
       setPressed(pill, id === this.filter);
@@ -237,6 +285,12 @@ export class GalaxyMapUI {
       },
     });
 
+    // Over the canvas but below the controls
+    const overlay = el('div', 'ah-map-overlay', stage);
+    this.targetRing = el('div', 'ah-target-ring', overlay);
+    this.targetRing.hidden = true;
+    this.targetRingLabel = el('span', '', this.targetRing, 'MISSION TARGET');
+
     const zoom = el('div', 'ah-zoom', stage);
     button('ah-btn ah-btn--square', zoom, '+', 'Zoom in', () => this.map.zoomBy(1.8));
     button('ah-btn ah-btn--square', zoom, '−', 'Zoom out', () => this.map.zoomBy(1 / 1.8));
@@ -255,6 +309,11 @@ export class GalaxyMapUI {
     this.name = el('h2', '', title);
     this.biomeBadge = el('span', 'ah-badge ah-badge--biome', title);
     this.landingBadge = el('span', 'ah-badge', title);
+    this.visitedBadge = el('span', 'ah-badge ah-badge--visited', title, 'VISITED');
+    this.landedBadge = el('span', 'ah-badge ah-badge--landed', title, 'LANDED');
+    this.landedBadge.dataset.tone = 'ready';
+    this.targetBadge = el('span', 'ah-badge ah-badge--target', title, 'MISSION TARGET');
+    this.targetBadge.dataset.tone = 'warn';
     this.meta = el('div', 'ah-dossier-meta', info);
     this.description = el('p', '', info);
 
@@ -289,6 +348,19 @@ export class GalaxyMapUI {
 
   // ------------------------------------------------------- filter and list
 
+  private passesFilter(w: PlanetDef): boolean {
+    switch (this.filter) {
+      case 'all':
+        return true;
+      case 'featured':
+        return w.featured;
+      case 'visited':
+        return this.visited.has(w.id);
+      default:
+        return w.biome === this.filter;
+    }
+  }
+
   private applyFilter(): void {
     const query = this.search.value.trim().toLowerCase();
     const { filter } = this;
@@ -296,9 +368,7 @@ export class GalaxyMapUI {
     this.results = unfiltered
       ? this.worlds
       : this.worlds.filter(
-          (w) =>
-            (filter === 'all' || (filter === 'featured' ? w.featured : w.biome === filter)) &&
-            this.searchIndex.get(w)!.includes(query)
+          (w) => this.passesFilter(w) && this.searchIndex.get(w)!.includes(query)
         );
     for (const [id, pill] of this.filterButtons) setPressed(pill, id === filter);
     this.map.setMatches(unfiltered ? null : new Set(this.results));
@@ -343,11 +413,15 @@ export class GalaxyMapUI {
     const dot = el('i', 'ah-dot', root);
     const text = el('span', 'ah-world-row-text', root);
     const name = el('strong', '', text);
-    const meta = el('span', '', text);
+    const line = el('span', 'ah-world-row-meta', text);
+    const target = el('b', 'ah-target-tag', line, 'MISSION TARGET');
+    const meta = el('span', '', line);
     const tag = el('span', 'ah-you', root, 'YOU');
+    const discovery = el('span', 'ah-discovered', root);
+    const discoveryText = el('span', '', discovery);
     const landing = el('span', 'ah-landing', root);
     const icon = createIcon(landing);
-    return { root, dot, name, meta, tag, landing, icon };
+    return { root, dot, name, meta, target, tag, discovery, discoveryText, landing, icon };
   }
 
   /** Virtualized: only the visible rows exist, recycled while scrolling. */
@@ -371,7 +445,17 @@ export class GalaxyMapUI {
       row.dot.style.setProperty('--dot', BIOME_INFO[planet.biome].color);
       setText(row.name, planet.name);
       setText(row.meta, `${planet.designation} · ${planet.sector}`);
-      setHidden(row.tag, planet !== this.current);
+      const here = planet === this.current;
+      setHidden(row.tag, !here);
+      const targeted = planet === this.target;
+      setHidden(row.target, !targeted);
+      setData(row.root, 'target', String(targeted));
+      const state = this.discovery(planet);
+      setHidden(row.discovery, state === '');
+      setData(row.discovery, 'state', state);
+      // Next to YOU the symbol alone has to do
+      setText(row.discoveryText, here ? '' : state.toUpperCase());
+      row.discovery.title = state === 'landed' ? 'Landed here' : 'Visited';
       const landing = planet.landable ? 'Landable' : 'Orbital only';
       if (row.landing.title !== landing) {
         row.landing.title = landing;
@@ -393,6 +477,62 @@ export class GalaxyMapUI {
     this.renderRows();
   }
 
+  // ------------------------------------------------- discoveries and mission
+
+  private discovery({ id }: PlanetDef): Discovery {
+    return this.landed.has(id) ? 'landed' : this.visited.has(id) ? 'visited' : '';
+  }
+
+  /** The profile only ever gains worlds, so its lengths tell when it changed. */
+  private applyProfile({ visitedPlanetIds, landedPlanetIds }: GameSnapshot['profile']): void {
+    const same =
+      visitedPlanetIds.length === this.visited.size && landedPlanetIds.length === this.landed.size;
+    if (same) return;
+    this.visited = new Set(visitedPlanetIds);
+    this.landed = new Set(landedPlanetIds);
+    const total = this.worlds.length;
+    setText(
+      this.discovered,
+      `${formatNumber(this.visited.size)} / ${formatNumber(total)} DISCOVERED`
+    );
+    setText(this.landedCount, `${formatNumber(this.landed.size)} LANDED`);
+    this.discoveryBar.style.setProperty('--level', (this.visited.size / total).toFixed(4));
+    if (this.filter === 'visited') this.applyFilter();
+    else this.renderRows();
+    this.updateDossierBadges();
+  }
+
+  private applyMission(targetId: string | null): void {
+    if (targetId === (this.target?.id ?? null)) return;
+    this.target = this.worlds.find((w) => w.id === targetId) ?? null;
+    this.renderRows();
+    this.updateDossierBadges();
+  }
+
+  private updateDossierBadges(): void {
+    const { selected } = this;
+    if (!selected) return;
+    const state = this.discovery(selected);
+    setHidden(this.visitedBadge, state === '');
+    setHidden(this.landedBadge, state !== 'landed');
+    setHidden(this.targetBadge, selected !== this.target);
+  }
+
+  /**
+   * Keeps the pulsing ring on the mission's world; call every frame, as the map
+   * pans and zooms by itself. It reads the map's own projection.
+   */
+  private placeTargetRing(): void {
+    const { target, map } = this;
+    setHidden(this.targetRing, !target);
+    if (!target) return;
+    const x = map['screenX'](target.galaxyPos.x);
+    const y = map['screenY'](target.galaxyPos.y);
+    this.targetRing.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+    // The map puts its own label for the current world in the same place
+    setHidden(this.targetRingLabel, target === this.current);
+  }
+
   // --------------------------------------------------- selection and state
 
   private select(planet: PlanetDef): void {
@@ -412,6 +552,7 @@ export class GalaxyMapUI {
     setText(this.atmosphere, planet.hasAtmosphere ? formatDistance(planet.atmosphereHeight, 0) : 'None');
     const lowOrbit = planet.radius * (1 + PHYSICS_CONSTANTS.CAPTURE_ORBIT_ALT_FACTOR);
     setText(this.orbitSpeed, formatSpeed(Math.sqrt(planet.mu / lowOrbit)));
+    this.updateDossierBadges();
     this.paintPreview();
 
     this.renderRows();
@@ -426,6 +567,9 @@ export class GalaxyMapUI {
       this.map.setCurrent(this.current);
       this.renderRows();
     }
+    this.applyProfile(snapshot.profile);
+    this.applyMission(snapshot.mission.recommendedPlanetId);
+    this.placeTargetRing();
     this.updateActions();
   }
 

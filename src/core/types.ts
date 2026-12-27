@@ -213,6 +213,9 @@ export interface ShipState {
   speed: number; // |velocity| (m/s)
   atmosphericDensity: number; // kg/m^3 at current altitude
   dynamicPressure: number; // 0.5 * rho * v^2 (Pa)
+  mach: number; // Atmospheric Mach number (0 in vacuum)
+  aoaDeg: number; // Aerodynamic angle of attack in degrees (0 in vacuum/landed)
+  liftG: number; // Aerodynamic lifting acceleration in Earth g's
   reentryHeat: number; // 0..1 thermal glow intensity
   gForce: number; // Felt proper acceleration in Earth g's
   twr: number; // Local Thrust-to-Weight Ratio (max main accel / local g)
@@ -302,6 +305,45 @@ export interface TerrainSample {
   isLaunchpad: boolean;
 }
 
+export interface MissionObjective {
+  id: string;
+  label: string;
+  done: boolean;
+  /** Optional 0..1 progress ratio for numeric goals */
+  progress?: number;
+}
+
+export interface MissionState {
+  id: string;
+  index: number;
+  title: string;
+  subtitle: string;
+  rewardCredits: number;
+  recommendedPlanetId: string | null;
+  objectives: readonly MissionObjective[];
+  /** 0..1 overall completion ratio */
+  progress: number;
+}
+
+export interface PilotProfile {
+  rank: string;
+  credits: number;
+  missionsCompleted: number;
+  visitedPlanetIds: readonly string[];
+  landedPlanetIds: readonly string[];
+  totalJumps: number;
+  totalDockings: number;
+  totalLandings: number;
+}
+
+export interface ToastEvent {
+  id: number;
+  kind: 'mission' | 'discovery' | 'milestone';
+  title: string;
+  detail: string;
+  accent?: 'ice' | 'emerald' | 'amber' | 'violet';
+}
+
 export interface GameSnapshot {
   planet: PlanetDef;
   ship: ShipState;
@@ -312,7 +354,11 @@ export interface GameSnapshot {
   cameraMode: CameraMode;
   timeWarp: number;
   galaxyMapOpen: boolean;
+  titleScreenOpen: boolean;
   audioMuted: boolean;
   statusMessage: string | null;
   elapsedTime: number;
+  mission: MissionState;
+  profile: PilotProfile;
+  activeToast: ToastEvent | null;
 }

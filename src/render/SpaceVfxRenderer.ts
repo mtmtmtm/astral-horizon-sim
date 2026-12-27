@@ -31,6 +31,11 @@ const LANDING_AID_AGL = 550;
 const PAD_STEAM_DIST = 70;
 const PAD_STEAM_AGL = 65;
 const DUST_PLUME_AGL = 55;
+const CONTRAIL_POINTS = 56;
+const CONTRAIL_LIFE = 2.35;
+const NACELLE_X = 5.45;
+const NACELLE_Y = -0.05;
+const NACELLE_Z = 2.35;
 
 const RETICLE_CYAN = 0x38e8ff;
 const RETICLE_EMERALD = 0x4be89a;
@@ -443,6 +448,75 @@ void main() {
 }
 `;
 
+const VAPOR_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vUv = uv;
+  vNormal = normalize(normalMatrix * normal);
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  vView = -mvPosition.xyz;
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const VAPOR_FRAG = /* glsl */ `
+uniform float uTime;
+uniform float uIntensity;
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+${PLASMA_NOISE}
+void main() {
+  float t = clamp(vUv.y, 0.0, 1.0);
+  float ang = vUv.x * 6.2831853;
+  vec3 flow = vec3(ang * 2.1, t * 4.8 - uTime * 3.4, uTime * 0.7);
+  float n = fbm(flow);
+  float n2 = fbm(flow * 2.4 + vec3(2.2, -uTime * 1.6, 1.1));
+  float shimmer = n * 0.58 + n2 * 0.42;
+  float radial = 0.55 + 0.45 * sin(ang * 9.0 + uTime * 7.5 + shimmer * 6.0);
+  float rim = smoothstep(0.08, 0.42, t) * (1.0 - smoothstep(0.72, 1.0, t));
+  float disc = exp(-pow((t - 0.38) * 4.6, 2.0));
+  vec3 ice = vec3(1.35, 1.48, 1.62);
+  vec3 white = vec3(1.55, 1.58, 1.62);
+  vec3 col = mix(white, ice, shimmer) * (0.72 + 0.55 * radial);
+  float fres = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 1.45);
+  col += ice * fres * 0.55;
+  float alpha = uIntensity * (0.18 + disc * 0.72 + rim * 0.38 + fres * 0.22) * (0.55 + 0.45 * shimmer);
+  alpha = clamp(alpha, 0.0, 0.88);
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col * (0.85 + uIntensity * 0.95), alpha);
+}
+`;
+
+const CONTRAIL_VERT = /* glsl */ `
+attribute float aAge;
+varying float vAge;
+varying vec2 vUv;
+void main() {
+  vAge = aAge;
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const CONTRAIL_FRAG = /* glsl */ `
+uniform float uTime;
+varying float vAge;
+varying vec2 vUv;
+void main() {
+  float edge = 1.0 - abs(vUv.x * 2.0 - 1.0);
+  float body = pow(max(edge, 0.0), 1.35);
+  float fade = pow(max(0.0, 1.0 - vAge), 1.45);
+  float silk = 0.78 + 0.22 * sin(vUv.y * 18.0 + uTime * 2.4);
+  vec3 col = mix(vec3(0.72, 0.95, 1.12), vec3(1.18, 1.22, 1.28), body);
+  float alpha = fade * body * silk * 0.62;
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
 function makeBadgeTexture(label: string, fill: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -661,6 +735,14 @@ function makeWakeGeometry(): THREE.BufferGeometry {
   });
 }
 
+function makeVaporConeGeometry(): THREE.BufferGeometry {
+  return makeLatheShell(64, 28, (t) => {
+    const flare = Math.sin(Math.min(1, t * 1.08) * Math.PI);
+    const radius = 0.55 + t * 7.8 + flare * 1.35;
+    return { radius: Math.max(0.08, radius), z: 1.4 - t * 11.5 };
+  });
+}
+
 function disposeTree(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -779,6 +861,22 @@ export class SpaceVfxRenderer {
   private reentrySparkSeed: Float32Array;
   private reentryFlow = new THREE.Vector3(0, 0, -1);
   private tmpVel = new THREE.Vector3();
+  private vaporCone: THREE.Mesh;
+  private vaporUniforms: Record<string, THREE.IUniform>;
+  private vaporFlow = new THREE.Vector3(0, 0, -1);
+  private contrailMesh: THREE.Mesh;
+  private contrailGeom: THREE.BufferGeometry;
+  private contrailPos: Float32Array;
+  private contrailAge: Float32Array;
+  private contrailUv: Float32Array;
+  private contrailUniforms: Record<string, THREE.IUniform>;
+  private contrailWorld: Float32Array;
+  private contrailStamp: Float32Array;
+  private contrailHead = 0;
+  private contrailFilled = 0;
+  private lastContrailEmit = 0;
+  private tmpNacelle = new THREE.Vector3();
+  private tmpShipQuat = new THREE.Quaternion();
 
   constructor() {
     this.group = new THREE.Group();
@@ -1340,6 +1438,64 @@ export class SpaceVfxRenderer {
     this.reentrySparks.visible = false;
     this.reentryGroup.add(this.reentrySparks);
     this.group.add(this.reentryGroup);
+
+    this.vaporUniforms = {
+      uTime: { value: 0 },
+      uIntensity: { value: 0 },
+    };
+    this.vaporCone = new THREE.Mesh(
+      makeVaporConeGeometry(),
+      new THREE.ShaderMaterial({
+        uniforms: this.vaporUniforms,
+        vertexShader: VAPOR_VERT,
+        fragmentShader: VAPOR_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.vaporCone.frustumCulled = false;
+    this.vaporCone.renderOrder = 4;
+    this.vaporCone.visible = false;
+    this.group.add(this.vaporCone);
+
+    const ribbonVerts = 2 * CONTRAIL_POINTS * 2;
+    this.contrailPos = new Float32Array(ribbonVerts * 3);
+    this.contrailAge = new Float32Array(ribbonVerts);
+    this.contrailUv = new Float32Array(ribbonVerts * 2);
+    this.contrailWorld = new Float32Array(2 * CONTRAIL_POINTS * 3);
+    this.contrailStamp = new Float32Array(CONTRAIL_POINTS);
+    const indices: number[] = [];
+    for (let trail = 0; trail < 2; trail++) {
+      const base = trail * CONTRAIL_POINTS * 2;
+      for (let i = 0; i < CONTRAIL_POINTS - 1; i++) {
+        const a = base + i * 2;
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+    }
+    this.contrailGeom = new THREE.BufferGeometry();
+    this.contrailGeom.setAttribute('position', new THREE.BufferAttribute(this.contrailPos, 3));
+    this.contrailGeom.setAttribute('aAge', new THREE.BufferAttribute(this.contrailAge, 1));
+    this.contrailGeom.setAttribute('uv', new THREE.BufferAttribute(this.contrailUv, 2));
+    this.contrailGeom.setIndex(indices);
+    this.contrailUniforms = { uTime: { value: 0 } };
+    this.contrailMesh = new THREE.Mesh(
+      this.contrailGeom,
+      new THREE.ShaderMaterial({
+        uniforms: this.contrailUniforms,
+        vertexShader: CONTRAIL_VERT,
+        fragmentShader: CONTRAIL_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.contrailMesh.frustumCulled = false;
+    this.contrailMesh.renderOrder = 3;
+    this.contrailMesh.visible = false;
+    this.group.add(this.contrailMesh);
   }
 
   setPlanet(planet: PlanetDef): void {
@@ -1399,6 +1555,8 @@ export class SpaceVfxRenderer {
     this.updateDust(ship, cameraWorldPos, jump, dt);
     this.updatePlume(planet, ship, cameraWorldPos, jump, elapsedTime);
     this.updateReentry(planet, ship, jump, cameraWorldPos, cameraMode, elapsedTime, dt);
+    this.updateVaporCone(planet, ship, jump, cameraWorldPos, cameraMode, elapsedTime, dt);
+    this.updateContrails(planet, ship, jump, cameraWorldPos, elapsedTime);
   }
 
   dispose(): void {
@@ -2138,5 +2296,164 @@ export class SpaceVfxRenderer {
     }
     (this.reentrySparkGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     (this.reentrySparkGeom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private updateVaporCone(
+    planet: PlanetDef,
+    ship: ShipState,
+    jump: JumpState,
+    cameraWorldPos: Vec3,
+    cameraMode: CameraMode,
+    elapsedTime: number,
+    dt: number
+  ): void {
+    const mach = ship.mach;
+    const active =
+      planet.hasAtmosphere &&
+      !ship.landed &&
+      jump.tunnelIntensity <= 0.01 &&
+      mach >= 0.88 &&
+      mach <= 1.24;
+    if (!active) {
+      this.vaporCone.visible = false;
+      this.vaporUniforms.uIntensity.value = 0;
+      return;
+    }
+
+    const peak = Math.exp(-(((mach - 1.0) / 0.11) ** 2));
+    const originX = cameraMode === 'COCKPIT' ? 0 : ship.position.x - cameraWorldPos.x;
+    const originY = cameraMode === 'COCKPIT' ? 0 : ship.position.y - cameraWorldPos.y;
+    const originZ = cameraMode === 'COCKPIT' ? 0 : ship.position.z - cameraWorldPos.z;
+    this.vaporCone.position.set(originX, originY, originZ);
+
+    this.tmpVel.set(ship.velocity.x, ship.velocity.y, ship.velocity.z);
+    const speed = this.tmpVel.length();
+    if (speed > 8) this.tmpVel.multiplyScalar(1 / speed);
+    else {
+      this.tmpShipQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
+      this.tmpVel.set(0, 0, -1).applyQuaternion(this.tmpShipQuat);
+    }
+    if (!this.vaporCone.visible || dt <= 1e-4) this.vaporFlow.copy(this.tmpVel);
+    else this.vaporFlow.lerp(this.tmpVel, 1 - Math.exp(-dt * 10));
+    if (this.vaporFlow.lengthSq() < 1e-8) this.vaporFlow.copy(this.tmpVel);
+    this.vaporFlow.normalize();
+    this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.vaporFlow);
+    this.vaporCone.quaternion.copy(this.tmpQuat);
+    const scale = 0.82 + peak * 0.38;
+    this.vaporCone.scale.setScalar(scale);
+    this.vaporUniforms.uTime.value = elapsedTime;
+    this.vaporUniforms.uIntensity.value = peak;
+    this.vaporCone.visible = peak > 0.04;
+  }
+
+  private nacelleWorld(ship: ShipState, side: number, out: THREE.Vector3): void {
+    this.tmpShipQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
+    out.set(side * NACELLE_X, NACELLE_Y, NACELLE_Z).applyQuaternion(this.tmpShipQuat);
+    out.x += ship.position.x;
+    out.y += ship.position.y;
+    out.z += ship.position.z;
+  }
+
+  private resetContrails(): void {
+    this.contrailHead = 0;
+    this.contrailFilled = 0;
+    this.lastContrailEmit = 0;
+    this.contrailMesh.visible = false;
+  }
+
+  private updateContrails(
+    planet: PlanetDef,
+    ship: ShipState,
+    jump: JumpState,
+    cameraWorldPos: Vec3,
+    elapsedTime: number
+  ): void {
+    const emit =
+      planet.hasAtmosphere &&
+      !ship.landed &&
+      jump.tunnelIntensity <= 0.01 &&
+      ship.atmosphericDensity > 0.03 &&
+      ship.speed > 70 &&
+      (ship.liftG > 0.2 || ship.speed > 130);
+
+    if (jump.tunnelIntensity > 0.01 || ship.landed || !planet.hasAtmosphere) {
+      this.resetContrails();
+      return;
+    }
+
+    if (this.contrailFilled > 0) {
+      const newest = (this.contrailHead + CONTRAIL_POINTS - 1) % CONTRAIL_POINTS;
+      const dx = this.contrailWorld[newest * 3] - ship.position.x;
+      const dy = this.contrailWorld[newest * 3 + 1] - ship.position.y;
+      const dz = this.contrailWorld[newest * 3 + 2] - ship.position.z;
+      if (dx * dx + dy * dy + dz * dz > 18000) {
+        this.resetContrails();
+      }
+    }
+
+    if (emit && elapsedTime - this.lastContrailEmit > 0.028) {
+      this.nacelleWorld(ship, -1, this.tmpNacelle);
+      const port = this.contrailHead * 3;
+      this.contrailWorld[port] = this.tmpNacelle.x;
+      this.contrailWorld[port + 1] = this.tmpNacelle.y;
+      this.contrailWorld[port + 2] = this.tmpNacelle.z;
+      this.nacelleWorld(ship, 1, this.tmpNacelle);
+      const star = (CONTRAIL_POINTS + this.contrailHead) * 3;
+      this.contrailWorld[star] = this.tmpNacelle.x;
+      this.contrailWorld[star + 1] = this.tmpNacelle.y;
+      this.contrailWorld[star + 2] = this.tmpNacelle.z;
+      this.contrailStamp[this.contrailHead] = elapsedTime;
+      this.contrailHead = (this.contrailHead + 1) % CONTRAIL_POINTS;
+      this.contrailFilled = Math.min(CONTRAIL_POINTS, this.contrailFilled + 1);
+      this.lastContrailEmit = elapsedTime;
+    }
+
+    if (this.contrailFilled < 2) {
+      this.contrailMesh.visible = false;
+      return;
+    }
+
+    this.tmpShipQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
+    this.tmpUp.set(0, 1, 0).applyQuaternion(this.tmpShipQuat);
+    let live = 0;
+    const oldest = (this.contrailHead - this.contrailFilled + CONTRAIL_POINTS) % CONTRAIL_POINTS;
+    for (let trail = 0; trail < 2; trail++) {
+      for (let i = 0; i < CONTRAIL_POINTS; i++) {
+        const valid = i < this.contrailFilled;
+        const src = valid
+          ? (oldest + i) % CONTRAIL_POINTS
+          : (oldest + this.contrailFilled - 1 + CONTRAIL_POINTS) % CONTRAIL_POINTS;
+        const age = valid ? (elapsedTime - this.contrailStamp[src]) / CONTRAIL_LIFE : 1;
+        const worldBase = (trail * CONTRAIL_POINTS + src) * 3;
+        const wx = this.contrailWorld[worldBase] - cameraWorldPos.x;
+        const wy = this.contrailWorld[worldBase + 1] - cameraWorldPos.y;
+        const wz = this.contrailWorld[worldBase + 2] - cameraWorldPos.z;
+        const width = 0.28 + Math.min(1, Math.max(0, age)) * 1.85;
+        const vx = this.tmpUp.x * width;
+        const vy = this.tmpUp.y * width;
+        const vz = this.tmpUp.z * width;
+        const vert = (trail * CONTRAIL_POINTS + i) * 2;
+        this.contrailPos[vert * 3] = wx - vx;
+        this.contrailPos[vert * 3 + 1] = wy - vy;
+        this.contrailPos[vert * 3 + 2] = wz - vz;
+        this.contrailPos[(vert + 1) * 3] = wx + vx;
+        this.contrailPos[(vert + 1) * 3 + 1] = wy + vy;
+        this.contrailPos[(vert + 1) * 3 + 2] = wz + vz;
+        const fadeAge = valid ? Math.min(1, Math.max(0, age)) : 1;
+        this.contrailAge[vert] = fadeAge;
+        this.contrailAge[vert + 1] = fadeAge;
+        const u = i / (CONTRAIL_POINTS - 1);
+        this.contrailUv[vert * 2] = 0;
+        this.contrailUv[vert * 2 + 1] = u;
+        this.contrailUv[(vert + 1) * 2] = 1;
+        this.contrailUv[(vert + 1) * 2 + 1] = u;
+        if (fadeAge < 0.98) live++;
+      }
+    }
+    (this.contrailGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    (this.contrailGeom.getAttribute('aAge') as THREE.BufferAttribute).needsUpdate = true;
+    (this.contrailGeom.getAttribute('uv') as THREE.BufferAttribute).needsUpdate = true;
+    this.contrailUniforms.uTime.value = elapsedTime;
+    this.contrailMesh.visible = live > 0;
   }
 }

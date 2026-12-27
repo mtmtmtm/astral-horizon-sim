@@ -1,6 +1,6 @@
 import { PHYSICS_CONSTANTS as P } from '../core/constants.ts';
 import type { NpcShipState, PlanetDef, SpaceStationState } from '../core/types.ts';
-import { add, facing, scale } from './orbitalMath.ts';
+import { add, facing, multiply, scale } from './orbitalMath.ts';
 
 const SUFFIXES = ['Gateway', 'Station', 'Orbital', 'Outpost', 'Relay', 'Citadel'];
 const FLEET: [string, NpcShipState['variant'], NpcShipState['accentColor']][] = [
@@ -15,7 +15,7 @@ const FLEET: [string, NpcShipState['variant'], NpcShipState['accentColor']][] = 
 ];
 
 // The ascending node is +X, matching createCircularOrbitState.
-function circularOrbit(mu: number, radius: number, inclination: number, phase: number) {
+function circularOrbit(mu: number, radius: number, inclination: number, phase: number, bank = 0) {
   const omega = Math.sqrt(mu / radius ** 3);
   const y = Math.sin(inclination);
   const z = -Math.cos(inclination);
@@ -25,9 +25,12 @@ function circularOrbit(mu: number, radius: number, inclination: number, phase: n
     const s = Math.sin(angle);
     const radial = { x: c, y: y * s, z: z * s };
     const tangent = { x: -s, y: y * c, z: z * c };
+    const level = facing(tangent, radial);
+    const halfRoll = 0.5 * bank * Math.sin(2 * angle + inclination);
     return {
       position: scale(radial, radius), velocity: scale(tangent, radius * omega),
-      orientation: facing(tangent, radial), tangent,
+      orientation: bank ? multiply(level, { x: 0, y: 0, z: Math.sin(halfRoll), w: Math.cos(halfRoll) }) : level,
+      tangent,
     };
   };
 }
@@ -57,20 +60,33 @@ export class OrbitalTraffic {
     this.stationOrbit = circularOrbit(mu, this.orbitRadius, tilt, phaseLead);
     this.captureOrbit = circularOrbit(mu, this.orbitRadius, tilt, 0);
 
-    const lower = radius + Math.max(atmosphereHeight + 25_000, radius * 0.20);
+    const lower = this.orbitRadius + 5_000;
     const upper = radius * 1.45;
     const nearby = [
       { altitude: -450, offset: -4_000 }, { altitude: 720, offset: 3_200 },
       { altitude: -1_800, offset: -10_500 }, { altitude: 2_400, offset: 13_000 },
     ];
-    this.fleet = FLEET.map(([callsign], i) => {
-      const near = nearby[i];
+    let lane = 0;
+    let patrolSide = 1;
+    this.fleet = FLEET.map(([callsign, variant]) => {
+      const shipId = id + '-' + callsign;
+      if (variant === 'shuttle') {
+        // Equal radii lock the patrols to the station's period. A 560 m
+        // along-track offset keeps each clear even at zero cross-track offset.
+        const side = patrolSide;
+        patrolSide *= -1;
+        const inc = tilt + side * 230 / this.orbitRadius;
+        const phase = phaseLead + side * 560 / this.orbitRadius;
+        return { id: shipId, orbit: circularOrbit(mu, this.orbitRadius, inc, phase, side * 0.32) };
+      }
+      const outerLane = lane - nearby.length;
+      const near = nearby[lane++];
       const r = near ? this.orbitRadius + near.altitude
-        : lower + (upper - lower) * (i - nearby.length + random()) / (FLEET.length - nearby.length);
-      const inc = near ? tilt + (random() - 0.5) * 0.035 : (random() - 0.5) * 1.1;
-      const phase = near ? phaseLead + near.offset / this.orbitRadius
-        : (i - nearby.length + 1 + random() * 0.6) * 1.2;
-      return { id: id + '-' + callsign, orbit: circularOrbit(mu, r, inc, phase) };
+        : lower + (upper - lower) * (outerLane + random()) / 2;
+      const inc = near ? tilt + (random() - 0.5) * 0.28 : (outerLane === 0 ? -0.7 : 1.1) + random() * 0.2;
+      const phase = near ? phaseLead + near.offset / this.orbitRadius : random() * Math.PI * 2;
+      const bank = variant === 'freighter' ? 0.09 : 0.23;
+      return { id: shipId, orbit: circularOrbit(mu, r, inc, phase, bank) };
     });
   }
 

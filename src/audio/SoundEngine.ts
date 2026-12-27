@@ -28,10 +28,13 @@ export class SoundEngine {
   private warpGain: GainNode | null = null;
 
   private ambientGain: GainNode | null = null;
+  private padOscs: OscillatorNode[] = [];
+  private padFilter: BiquadFilterNode | null = null;
 
   private muted = false;
   private initialized = false;
   private prevJumpPhase: JumpState['phase'] = 'IDLE';
+  private prevMach = 0;
   private lastRadarPingTime = 0;
 
   public isMuted(): boolean {
@@ -171,20 +174,33 @@ export class SoundEngine {
     this.warpOsc2 = warpOsc2;
     this.warpGain = warpGain;
 
-    // 5. Subtle Space Ambience
-    const ambOsc1 = ctx.createOscillator();
-    ambOsc1.type = 'sine';
-    ambOsc1.frequency.value = 55;
-    const ambOsc2 = ctx.createOscillator();
-    ambOsc2.type = 'sine';
-    ambOsc2.frequency.value = 82.41;
+    // 5. Evolving Ethereal Interstellar Synth Pad (warm A-minor / D-sus2 space chord)
+    const padFilter = ctx.createBiquadFilter();
+    padFilter.type = 'lowpass';
+    padFilter.frequency.value = 340;
+    padFilter.Q.value = 0.8;
     const ambGain = ctx.createGain();
-    ambGain.gain.value = 0.045;
-    ambOsc1.connect(ambGain);
-    ambOsc2.connect(ambGain);
-    ambGain.connect(master);
-    ambOsc1.start();
-    ambOsc2.start();
+    ambGain.gain.value = 0.038;
+    padFilter.connect(ambGain).connect(master);
+
+    const chordFreqs: Array<[number, OscillatorType]> = [
+      [55.0, 'sine'],      // A1 deep sub
+      [110.0, 'triangle'], // A2 warm root
+      [164.81, 'sine'],    // E3 fifth
+      [220.0, 'sine'],     // A3 octave shimmer
+      [246.94, 'sine'],    // B3 interstellar sus2 color
+    ];
+    this.padOscs = chordFreqs.map(([freq, type], idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.value = freq * (1 + (idx % 2 === 0 ? 0.0018 : -0.0015));
+      const voiceGain = ctx.createGain();
+      voiceGain.gain.value = idx === 0 ? 0.48 : idx < 3 ? 0.24 : 0.14;
+      osc.connect(voiceGain).connect(padFilter);
+      osc.start();
+      return osc;
+    });
+    this.padFilter = padFilter;
     this.ambientGain = ambGain;
 
     this.initialized = true;
@@ -210,8 +226,10 @@ export class SoundEngine {
     }
 
     if (this.vtolGain && this.vtolFilter) {
-      this.vtolGain.gain.setTargetAtTime(Math.min(0.42, vtolT * 0.25 * smokeBoost), t, 0.05);
-      this.vtolFilter.frequency.setTargetAtTime(320 + vtolT * 480, t, 0.06);
+      this.vtolGain.gain.setTargetAtTime(Math.min(0.45, vtolT * (ship.retroBrake ? 0.31 : 0.25) * smokeBoost), t, 0.05);
+      // Reverse sub-engine braking shifts to a deeper, punchier retro-thruster roar
+      const baseFreq = ship.retroBrake ? 210 + vtolT * 340 : 320 + vtolT * 480;
+      this.vtolFilter.frequency.setTargetAtTime(baseFreq, t, 0.06);
     }
 
     if (this.windGain && this.windFilter) {
@@ -270,10 +288,92 @@ export class SoundEngine {
       }
     }
 
-    if (this.ambientGain) {
-      const spaceBlend = ship.landed ? 0.025 : 0.05;
-      this.ambientGain.gain.setTargetAtTime(spaceBlend, t, 0.3);
+    // Sonic Boom crack when crossing Mach 1.0 in atmosphere
+    const curMach = ship.mach || 0;
+    if (this.prevMach < 1.0 && curMach >= 1.0 && ship.atmosphericDensity > 0.015 && !ship.landed) {
+      this.playSonicBoom();
     }
+    this.prevMach = curMach;
+
+    if (this.ambientGain && this.padFilter) {
+      const inSpace = !ship.landed && ship.atmosphericDensity < 0.01;
+      const spaceBlend = ship.landed ? 0.022 : inSpace ? 0.06 : 0.036;
+      const filterSweep = (inSpace ? 420 : 240) + Math.sin(t * 0.17) * 110;
+      this.ambientGain.gain.setTargetAtTime(spaceBlend, t, 0.45);
+      this.padFilter.frequency.setTargetAtTime(filterSweep, t, 0.45);
+    }
+  }
+
+  public playSonicBoom(): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(175, t);
+    osc.frequency.exponentialRampToValueAtTime(28, t + 0.34);
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1400, t);
+    filter.frequency.exponentialRampToValueAtTime(120, t + 0.32);
+    gain.gain.setValueAtTime(0.42, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
+    osc.connect(filter).connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.4);
+  }
+
+  public playMissionComplete(): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const notes = [440, 554.37, 659.25, 880];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const start = t + idx * 0.085;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.11, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.42);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(start);
+      osc.stop(start + 0.45);
+    });
+  }
+
+  public playDiscoveryChime(): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const notes = [329.63, 493.88, 659.25];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const start = t + idx * 0.1;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.095, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.5);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(start);
+      osc.stop(start + 0.54);
+    });
+  }
+
+  public playUiClick(): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(680, t);
+    osc.frequency.exponentialRampToValueAtTime(420, t + 0.045);
+    gain.gain.setValueAtTime(0.045, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.06);
   }
 
   public playTouchdown(impactSpeed: number, landingScore?: string | null): void {

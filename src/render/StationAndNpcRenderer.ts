@@ -5,8 +5,9 @@ const HABITAT_RADIUS = 38;
 const HABITAT_SPIN = 0.18;
 const DOCK_Z = -32;
 const CHEVRON_ZS = [-38, -56, -75, -95] as const;
+const CORRIDOR_PULSE_COUNT = 10;
 const STROBE_COUNT = 8;
-const WAKE_POINTS = 10;
+const WAKE_POINTS = 18;
 const BEACON_RANGE = 180;
 const APPROACH_GLOW_DIST = 600;
 
@@ -26,10 +27,11 @@ interface NpcInstance {
   engineMats: THREE.MeshBasicMaterial[];
   strobe: THREE.Mesh;
   strobeMat: THREE.MeshBasicMaterial;
-  wake: THREE.Line;
+  wake: THREE.Mesh;
   wakeGeom: THREE.BufferGeometry;
   wakePos: Float32Array;
-  wakeMat: THREE.LineBasicMaterial;
+  wakeCol: Float32Array;
+  wakeMat: THREE.MeshBasicMaterial;
 }
 
 function disposeTree(root: THREE.Object3D): void {
@@ -143,8 +145,12 @@ export class StationAndNpcRenderer {
   private readonly habitat: THREE.Group;
   private readonly strobes: THREE.Mesh[] = [];
   private readonly strobeMats: THREE.MeshBasicMaterial[] = [];
+  private readonly strobeFlares: THREE.Mesh[] = [];
+  private readonly strobeFlareMats: THREE.MeshBasicMaterial[] = [];
   private readonly chevrons: THREE.Mesh[] = [];
   private readonly chevronMats: THREE.MeshBasicMaterial[] = [];
+  private readonly corridorPulses: THREE.Mesh[] = [];
+  private readonly corridorPulseMats: THREE.MeshBasicMaterial[] = [];
   private readonly dockRingMat: THREE.MeshBasicMaterial;
   private readonly dockCrossMat: THREE.LineBasicMaterial;
   private readonly reactorMat: THREE.MeshStandardMaterial;
@@ -225,6 +231,14 @@ export class StationAndNpcRenderer {
         mat.color.setRGB(on ? 1.55 : 0.22, on ? 1.55 : 0.22, on ? 1.6 : 0.24);
         mat.opacity = on ? 1 : 0.2;
       }
+      const flareMat = this.strobeFlareMats[i];
+      const flare = this.strobeFlares[i];
+      if (flareMat && flare) {
+        const burst = on ? 1 : Math.max(0, 1 - phase * 4.2);
+        flareMat.opacity = burst * 0.72;
+        const scale = 0.85 + burst * 1.35;
+        flare.scale.setScalar(scale);
+      }
     }
 
     const approaching = ship.dockingPhase !== 'FREE' || station.distanceToShip < APPROACH_GLOW_DIST;
@@ -240,6 +254,16 @@ export class StationAndNpcRenderer {
       this.chevronMats[i].opacity = bright * pulse;
       const scale = 1 + towardBay * (approaching ? 0.18 : 0.08);
       this.chevrons[i].scale.setScalar(scale);
+    }
+
+    for (let i = 0; i < this.corridorPulses.length; i++) {
+      const travel = (elapsedTime * (approaching ? 1.15 : 0.55) - i / this.corridorPulses.length) % 1;
+      const wrapped = travel < 0 ? travel + 1 : travel;
+      const crest = Math.exp(-(((wrapped - 0.18) / 0.16) ** 2));
+      const mat = this.corridorPulseMats[i];
+      mat.opacity = (approaching ? 0.28 : 0.12) + crest * (approaching ? 0.82 : 0.38);
+      const scale = 0.82 + crest * 0.55;
+      this.corridorPulses[i].scale.setScalar(scale);
     }
 
     const showBeacon = !ship.landed && station.distanceToShip > BEACON_RANGE;
@@ -356,6 +380,16 @@ export class StationAndNpcRenderer {
       );
       this.strobes.push(strobe);
       this.strobeMats.push(mat);
+      const flareMat = glow(i % 2 === 0 ? 0xff5566 : 0xd8f4ff, 0.0, 1.6);
+      const flare = addMesh(
+        habitat,
+        new THREE.RingGeometry(0.55, 1.85, 20),
+        flareMat,
+        [Math.cos(a) * r, Math.sin(a) * r, 0]
+      );
+      flare.rotation.x = Math.PI / 2;
+      this.strobeFlares.push(flare);
+      this.strobeFlareMats.push(flareMat);
     }
 
     return habitat;
@@ -568,6 +602,21 @@ export class StationAndNpcRenderer {
         )
       );
     }
+
+    for (let i = 0; i < CORRIDOR_PULSE_COUNT; i++) {
+      const t = i / (CORRIDOR_PULSE_COUNT - 1);
+      const z = DOCK_Z - 6 - t * 92;
+      const radius = 6.6 + t * 5.4;
+      const mat = glow(i % 2 === 0 ? CYAN : EMERALD, 0.35, 1.35);
+      const pulse = addMesh(
+        this.stationRoot,
+        new THREE.TorusGeometry(radius, 0.09, 8, 36),
+        mat,
+        [0, 0, z]
+      );
+      this.corridorPulses.push(pulse);
+      this.corridorPulseMats.push(mat);
+    }
   }
 
   private updateNpcFleet(npcShips: readonly NpcShipState[], cameraWorldPos: Vec3, elapsedTime: number): void {
@@ -600,7 +649,7 @@ export class StationAndNpcRenderer {
         mat.color.setRGB(ar * 1.55 * flicker, ag * 1.55 * flicker, ab * 1.55 * flicker);
         mat.opacity = 0.55 + 0.35 * flicker;
       }
-      inst.wakeMat.color.setRGB(ar * 1.25, ag * 1.25, ab * 1.25);
+      inst.wakeMat.color.setRGB(ar * 1.55, ag * 1.55, ab * 1.55);
 
       const blink = (elapsedTime * 2.4 + npc.position.z * 0.002) % 1;
       const strobeOn = blink < 0.14;
@@ -608,15 +657,31 @@ export class StationAndNpcRenderer {
       inst.strobeMat.color.setRGB(strobeOn ? 1.6 : 0.3, strobeOn ? 0.25 : 0.05, strobeOn ? 0.22 : 0.05);
 
       const speed = Math.hypot(npc.velocity.x, npc.velocity.y, npc.velocity.z);
-      const wakeLen = THREE.MathUtils.clamp(8 + speed * 0.18, 10, 42);
+      const wakeLen = THREE.MathUtils.clamp(16 + speed * 0.32, 22, 78);
       for (let i = 0; i < WAKE_POINTS; i++) {
         const t = i / (WAKE_POINTS - 1);
-        inst.wakePos[i * 3] = Math.sin(elapsedTime * 3.2 + i) * 0.12 * t;
-        inst.wakePos[i * 3 + 1] = Math.cos(elapsedTime * 2.6 + i * 0.7) * 0.1 * t;
-        inst.wakePos[i * 3 + 2] = 6.5 + t * wakeLen;
+        const fade = Math.pow(1 - t, 1.15);
+        const width = 0.18 + t * 1.15;
+        const cx = Math.sin(elapsedTime * 3.2 + i) * 0.16 * t;
+        const cy = Math.cos(elapsedTime * 2.6 + i * 0.7) * 0.14 * t;
+        const cz = 6.5 + t * wakeLen;
+        const v = i * 2;
+        inst.wakePos[v * 3] = cx - width;
+        inst.wakePos[v * 3 + 1] = cy;
+        inst.wakePos[v * 3 + 2] = cz;
+        inst.wakePos[(v + 1) * 3] = cx + width;
+        inst.wakePos[(v + 1) * 3 + 1] = cy;
+        inst.wakePos[(v + 1) * 3 + 2] = cz;
+        inst.wakeCol[v * 3] = ar * (1.85 * fade + 0.15);
+        inst.wakeCol[v * 3 + 1] = ag * (1.85 * fade + 0.15);
+        inst.wakeCol[v * 3 + 2] = ab * (1.85 * fade + 0.15);
+        inst.wakeCol[(v + 1) * 3] = inst.wakeCol[v * 3];
+        inst.wakeCol[(v + 1) * 3 + 1] = inst.wakeCol[v * 3 + 1];
+        inst.wakeCol[(v + 1) * 3 + 2] = inst.wakeCol[v * 3 + 2];
       }
       (inst.wakeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-      inst.wakeMat.opacity = THREE.MathUtils.clamp(0.22 + speed * 0.004, 0.22, 0.72);
+      (inst.wakeGeom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+      inst.wakeMat.opacity = THREE.MathUtils.clamp(0.42 + speed * 0.006, 0.42, 0.95);
     }
 
     for (const [id, inst] of this.npcPool) {
@@ -696,20 +761,30 @@ export class StationAndNpcRenderer {
     const strobeMat = glow(0xff3344, 0.9, 1.5);
     const strobe = addMesh(root, new THREE.SphereGeometry(0.16, 8, 6), strobeMat, [0, variant === 'shuttle' ? 1.7 : 2.35, -1.2]);
 
-    const wakePos = new Float32Array(WAKE_POINTS * 3);
+    const wakePos = new Float32Array(WAKE_POINTS * 2 * 3);
+    const wakeCol = new Float32Array(WAKE_POINTS * 2 * 3);
+    const wakeIdx: number[] = [];
+    for (let i = 0; i < WAKE_POINTS - 1; i++) {
+      const a = i * 2;
+      wakeIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
     const wakeGeom = new THREE.BufferGeometry();
     wakeGeom.setAttribute('position', new THREE.BufferAttribute(wakePos, 3));
-    const wakeMat = new THREE.LineBasicMaterial({
-      color: 0x88f0ff,
+    wakeGeom.setAttribute('color', new THREE.BufferAttribute(wakeCol, 3));
+    wakeGeom.setIndex(wakeIdx);
+    const wakeMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      vertexColors: true,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.72,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      side: THREE.DoubleSide,
     });
-    const wake = new THREE.Line(wakeGeom, wakeMat);
+    const wake = new THREE.Mesh(wakeGeom, wakeMat);
     wake.frustumCulled = false;
     root.add(wake);
 
-    return { root, variant, engines, engineMats, strobe, strobeMat, wake, wakeGeom, wakePos, wakeMat };
+    return { root, variant, engines, engineMats, strobe, strobeMat, wake, wakeGeom, wakePos, wakeCol, wakeMat };
   }
 }

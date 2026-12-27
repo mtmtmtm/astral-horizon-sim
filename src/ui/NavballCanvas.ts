@@ -24,6 +24,20 @@ const MARKER_COLORS: Record<MarkerKind, string> = {
 };
 
 const DEG = Math.PI / 180;
+/** Pitch ladder: each rung's half width on the ball, and whether it has numbers */
+const LADDER: ReadonlyArray<{ elevation: number; half: number; label: 'always' | 'large' | 'never' }> = [
+  { elevation: 5, half: 0.05, label: 'never' },
+  { elevation: 10, half: 0.05, label: 'never' },
+  { elevation: 15, half: 0.13, label: 'large' },
+  { elevation: 30, half: 0.21, label: 'always' },
+  { elevation: 45, half: 0.13, label: 'large' },
+  { elevation: 60, half: 0.21, label: 'always' },
+  { elevation: 75, half: 0.08, label: 'never' },
+];
+/** On a smaller ball the numbers at 15 and 45 degrees would only be clutter. */
+const ALL_LABELS_MIN_PX = 120;
+/** Beyond this bank the roll pointer turns amber. */
+const STEEP_BANK = 60 * DEG;
 const CARDINALS = ['N', 'E', 'S', 'W'] as const;
 /** Below this speed the velocity direction is noise, so its markers are hidden. */
 const MIN_MARKER_SPEED = 0.5;
@@ -172,7 +186,7 @@ export class NavballCanvas {
   }
 
   private drawGrid(a: Attitude): void {
-    const { ctx, center: c, radius: r } = this;
+    const { ctx } = this;
 
     ctx.strokeStyle = 'rgba(235, 246, 255, 0.16)';
     ctx.lineWidth = 0.7;
@@ -183,38 +197,81 @@ export class NavballCanvas {
       this.strokeCurve((t) => this.direction(a, azimuth * DEG, (t * 160 - 80) * DEG), 24);
     }
 
-    // Pitch ladder on the meridian through the nose, continued over the poles
-    ctx.font = '700 8.5px ui-monospace, Consolas, monospace';
+    this.drawHeadingMarks(a);
+    this.drawPitchLadder(a);
+  }
+
+  /**
+   * Rungs on the meridian through the nose, continued over the poles. As on a
+   * head-up display they are dashed below the horizon, and their ends point to it.
+   */
+  private drawPitchLadder(a: Attitude): void {
+    const { ctx, center: c, radius: r } = this;
+    const allLabels = this.displaySize >= ALL_LABELS_MIN_PX;
+    ctx.font = '700 8px ui-monospace, Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
     for (const meridian of [a.heading, a.heading + Math.PI]) {
-      for (let elevation = -80; elevation <= 80; elevation += 10) {
-        if (elevation === 0) continue;
-        const major = elevation % 30 === 0;
-        const halfArc = (major ? 0.15 : 0.075) / Math.cos(elevation * DEG);
-        ctx.strokeStyle = major ? 'rgba(242, 249, 255, 0.85)' : 'rgba(242, 249, 255, 0.5)';
-        ctx.lineWidth = major ? 1.1 : 0.8;
-        this.strokeCurve(
-          (t) => this.direction(a, meridian + (t * 2 - 1) * halfArc, elevation * DEG),
-          6
-        );
-        if (major) {
-          const p = this.direction(a, meridian + halfArc * 2, elevation * DEG);
-          if (p.z > 0.25) {
-            ctx.fillStyle = 'rgba(242, 249, 255, 0.85)';
-            ctx.fillText(String(Math.abs(elevation)), c + p.x * r, c - p.y * r);
+      for (const { elevation: angle, half, label } of LADDER) {
+        const major = label !== 'never';
+        for (const sign of [1, -1]) {
+          const elevation = angle * sign * DEG;
+          const halfArc = half / Math.cos(elevation);
+          const rung = (t: number): Vec3 =>
+            this.direction(a, meridian + (t * 2 - 1) * halfArc, elevation);
+          const strokeRung = (): void => {
+            this.strokeCurve(rung, 8);
+            if (!major) return;
+            for (const end of [-1, 1]) {
+              this.strokeCurve(
+                (t) => this.direction(a, meridian + end * halfArc, elevation - sign * t * 2.6 * DEG),
+                1
+              );
+            }
+          };
+          ctx.lineCap = 'butt';
+          if (sign < 0 && major) ctx.setLineDash([3.2, 2]);
+          if (major) {
+            // Dark edge, so that the rungs stand out against the pale horizon
+            ctx.strokeStyle = 'rgba(2, 10, 22, 0.45)';
+            ctx.lineWidth = 2.8;
+            strokeRung();
+          }
+          ctx.strokeStyle = major ? '#f2f9ff' : 'rgba(242, 249, 255, 0.55)';
+          ctx.lineWidth = major ? 1.25 : 0.8;
+          strokeRung();
+          ctx.setLineDash([]);
+          ctx.lineCap = 'round';
+
+          if (label === 'never' || (label === 'large' && !allLabels)) continue;
+          for (const side of [-1, 1]) {
+            const p = this.direction(a, meridian + (side * (half + 0.12)) / Math.cos(elevation), elevation);
+            if (p.z < 0.3) continue;
+            const x = c + p.x * r;
+            const y = c - p.y * r;
+            ctx.strokeStyle = 'rgba(2, 10, 22, 0.6)';
+            ctx.lineWidth = 2.2;
+            ctx.strokeText(String(angle), x, y);
+            ctx.fillStyle = '#f2f9ff';
+            ctx.fillText(String(angle), x, y);
           }
         }
       }
     }
+  }
 
-    // Heading ticks and cardinal letters along the horizon
+  private drawHeadingMarks(a: Attitude): void {
+    const { ctx, center: c, radius: r } = this;
+    // Ticks and cardinal letters along the horizon
     ctx.strokeStyle = '#f2f9ff';
     ctx.lineWidth = 0.9;
     for (let azimuth = 0; azimuth < 360; azimuth += 15) {
       this.strokeCurve((t) => this.direction(a, azimuth * DEG, t * 3.5 * DEG), 1);
     }
     ctx.font = '700 9.5px ui-monospace, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     CARDINALS.forEach((letter, i) => {
       const p = this.direction(a, i * 90 * DEG, 8.5 * DEG);
       if (p.z < 0.2) return;
@@ -406,18 +463,40 @@ export class NavballCanvas {
     }
     ctx.stroke();
 
-    // Bank pointer toward local vertical; meaningless when the nose is vertical
+    // Fixed index at zero bank, just inside the ball
+    ctx.beginPath();
+    ctx.moveTo(c, c - r + 0.5);
+    ctx.lineTo(c - 4, c - r + 7);
+    ctx.lineTo(c + 4, c - r + 7);
+    ctx.closePath();
+    ctx.fillStyle = '#f2f9ff';
+    ctx.strokeStyle = 'rgba(2, 8, 18, 0.75)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.fill();
+
+    // Roll pointer toward local vertical: it meets the index when the wings are
+    // level. It means nothing while the nose is vertical.
     if (Math.hypot(a.up.x, a.up.y) > 0.05) {
+      const color = Math.abs(a.bank) > STEEP_BANK ? '#ffba49' : '#4de2ff';
       ctx.save();
       ctx.translate(c, c);
       ctx.rotate(-a.bank);
       ctx.beginPath();
-      ctx.moveTo(0, -r - 1);
-      ctx.lineTo(-3.4, -r - 7);
-      ctx.lineTo(3.4, -r - 7);
+      ctx.moveTo(0, -r - 0.5);
+      ctx.lineTo(-4.8, -r - 8.8);
+      ctx.lineTo(4.8, -r - 8.8);
       ctx.closePath();
-      ctx.fillStyle = '#4de2ff';
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 9 * (this.pixelSize / this.size);
+      ctx.fillStyle = color;
       ctx.fill();
+      // A second pass deepens the glow
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(235, 252, 255, 0.9)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
       ctx.restore();
     }
 

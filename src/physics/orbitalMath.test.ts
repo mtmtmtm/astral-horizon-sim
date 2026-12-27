@@ -6,8 +6,9 @@ import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
 import { FlightController } from './flightController.ts';
 import {
   add, computeOrbitElements, createCircularOrbitState, createLandedState, dot, FORWARD,
-  length, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
+  length, multiply, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
+import { OrbitalTraffic } from './orbitalTraffic.ts';
 
 const home = getPlanetById('aurelia-prime');
 const moon = getPlanetById('selene-iv');
@@ -596,8 +597,109 @@ describe('vacuum and ground effects', () => {
   });
 });
 
+describe('lifting-body flight', () => {
+  // Rotate about the flight path before pitching, keeping slip zero even in a bank.
+  function glide(degrees: number, speed = 175, bank = 0, altitude = 3_000) {
+    const flight = new FlightController(home);
+    const halfPitch = degrees * Math.PI / 360;
+    const orientation = multiply(
+      { x: 0, y: 0, z: Math.sin(bank / 2), w: Math.cos(bank / 2) },
+      { x: Math.sin(halfPitch), y: 0, z: 0, w: Math.cos(halfPitch) },
+    );
+    Object.assign(flight['ship'], {
+      landed: false, gearDeployed: false, sasMode: 'STAB', orientation,
+      position: scale(UP, home.radius + altitude), velocity: scale(FORWARD, speed),
+    });
+    flight.step(0, neutral);
+    return flight;
+  }
+
+  it('reports local Mach, signed pitch-plane AoA and lift only in flight', () => {
+    const zeroAir = { mach: 0, aoaDeg: 0, liftG: 0 };
+    expect(new FlightController(home).getShipState()).toMatchObject(zeroAir);
+    expect(glide(8, 340, 0, 0).getShipState().mach).toBeCloseTo(1, 6);
+    expect(glide(8, 295, 0, 69_000).getShipState().mach).toBeCloseTo(1, 1);
+    expect(glide(10, 4).getShipState().aoaDeg).toBe(0);
+    for (const angle of [-170, -12, 17, 160]) {
+      const flight = glide(angle);
+      flight['ship'].velocity.x = 60;
+      flight.step(0, neutral);
+      expect(flight.getShipState().aoaDeg).toBeCloseTo(angle, 8);
+    }
+    const flight = glide(-8);
+    expect(flight.getShipState().liftG).toBeGreaterThan(0);
+    flight.insertIntoQuickOrbit();
+    expect(flight.getShipState()).toMatchObject(zeroAir);
+  });
+
+  it('measures actual lift and drag in a glide and loses lift progressively after stall', () => {
+    for (const angle of [4, 8, 12, 16]) {
+      const flight = glide(angle);
+      const before = flight.getShipState();
+      const dt = 0.0001;
+      flight.step(dt, neutral);
+      const after = flight.getShipState();
+      const lift = after.velocity.y / dt + home.mu / length(before.position) ** 2;
+      const drag = (before.speed - after.speed) / dt;
+      expect(before.liftG).toBeCloseTo(lift / 9.81, 4);
+      expect(lift / drag).toBeGreaterThan(7.7);
+      expect(lift / drag).toBeLessThan(9.2);
+    }
+    const peak = glide(24).getShipState().liftG;
+    const partial = glide(34).getShipState().liftG;
+    expect(partial).toBeLessThan(peak);
+    expect(partial).toBeGreaterThan(peak * 0.5);
+    expect(glide(50).getShipState().liftG).toBeLessThan(peak * 0.2);
+  });
+
+  it('carves opposite coordinated turns with low sideslip under opposite banks', () => {
+    for (const sign of [-1, 1]) {
+      const flight = glide(9, 175, sign * 0.7);
+      flight.step(5, neutral);
+      const s = flight.getShipState();
+      const right = rotate(s.orientation, { x: 1, y: 0, z: 0 });
+      expect(-sign * s.velocity.x).toBeGreaterThan(24);
+      expect(Math.abs(dot(right, s.velocity))).toBeLessThan(1);
+      expect(s.throttle).toBe(0);
+    }
+  });
+
+  it('lets nose-up hypersonic entry bend the trajectory without suppressing heat', () => {
+    const level = glide(0, 2_250, 0, 48_000);
+    const raised = glide(15, 2_250, 0, 48_000);
+    for (const flight of [level, raised]) {
+      flight['ship'].velocity.y = -20;
+      flight.step(3, neutral);
+      expect(flight.getShipState().reentryHeat).toBeGreaterThan(0.9);
+    }
+    expect(level.getShipState().verticalSpeed).toBeLessThan(0);
+    expect(raised.getShipState().verticalSpeed).toBeGreaterThan(0);
+    expect(raised.getShipState().liftG).toBeLessThan(1.5);
+  });
+});
+
 describe('orbital traffic and docking', () => {
   const toggle = { ...neutral, toggleDocking: true };
+
+  it.each([home, moon, getPlanetById('kronos-major')])('keeps both patrols clear of the $name collar throughout an orbit', world => {
+    const traffic = new OrbitalTraffic(world);
+    const period = 2 * Math.PI * Math.sqrt(traffic.orbitRadius ** 3 / world.mu);
+    let maxBank = 0;
+    for (let i = 0; i < 32; i++) {
+      const station = traffic.station();
+      const patrols = traffic.npcShips().filter(ship => ship.variant === 'shuttle');
+      expect(patrols).toHaveLength(2);
+      for (const ship of patrols) {
+        const offset = add(ship.position, scale(station.dockPortPosition, -1));
+        expect(length(offset)).toBeGreaterThan(500);
+        expect(length(offset)).toBeLessThan(700);
+        expect(dot(rotate(ship.orientation, FORWARD), unit(ship.velocity))).toBeCloseTo(1, 10);
+        maxBank = Math.max(maxBank, Math.acos(dot(rotate(ship.orientation, UP), unit(ship.position))));
+      }
+      traffic.advance(period / 32);
+    }
+    expect(maxBank).toBeGreaterThan(0.25);
+  });
 
   it('propagates deterministic circular traffic at 100× and replaces it on arrival', () => {
     const flight = new FlightController(home);
@@ -851,31 +953,69 @@ describe('trajectory-first landing', () => {
     expect(flight.getShipState().reentryHeat).toBeGreaterThan(0.8);
   });
 
-  it('flies a real physical ascent and circularization burn when ORBIT button is pressed instead of teleporting', () => {
+  it('trims excess orbital speed and radial drift, and disengages on fuel depletion', () => {
     const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    const s = flight['ship'];
+    s.velocity = add(scale(s.velocity, 1.1), scale(unit(s.position), 80));
+    flight.step(0.1, { ...neutral, quickOrbitAssist: true });
+    expect(s.orbitStage).toBe('CIRCULARIZE');
+    flight.step(15, neutral);
+    expect(s.orbitAssist).toBe(false);
+    expect(s.sasMode).toBe('PROGRADE');
+    expect(flight.getOrbitElements().eccentricity).toBeLessThan(0.008);
+    s.fuel = 0;
+    s.velocity = scale(s.velocity, 0.9);
+    const result = flight.step(0.1, { ...neutral, quickOrbitAssist: true });
+    expect(result.statusEvent).toContain('fuel depleted');
+    expect(s.orbitAssist).toBe(false);
+    expect(s.throttle).toBe(0);
+  });
+
+  it.each([home, moon, getPlanetById('pyros-forge')])('flies a continuous four-stage orbit burn from $name', world => {
+    const flight = new FlightController(world);
     // Pressing ORBIT while landed engages physical maneuver (does NOT instantaneously teleport to 150 km!)
     flight.step(0.05, { ...neutral, quickOrbitAssist: true });
     expect(flight.getShipState().orbitAssist).toBe(true);
     expect(flight.getShipState().altitudeASL).toBeLessThan(1_000);
 
-    const stages = new Set<string>();
+    const stages: string[] = [];
     let achieved = false;
+    let retractionHeight = 0;
+    let maxTurnRate = 0;
+    let maxOvershoot = -Infinity;
     for (let i = 0; i < 1200 && !achieved; i++) {
       const res = flight.step(0.1, neutral);
       const s = flight.getShipState();
-      if (s.orbitStage) stages.add(s.orbitStage);
+      if (!s.gearDeployed && !retractionHeight) retractionHeight = s.altitudeAGL;
+      if (s.orbitStage && stages.at(-1) !== s.orbitStage) stages.push(s.orbitStage);
+      if (s.orbitStage === 'GRAVITY_TURN') maxTurnRate = Math.max(maxTurnRate, length(s.angularVelocity));
+      if (s.orbitStage === 'COAST_AP') expect(s.throttle + s.vtolThrottle).toBe(0);
+      if (s.orbitStage === 'CIRCULARIZE') {
+        maxOvershoot = Math.max(maxOvershoot, s.horizontalSpeed - flight.getOrbitElements().circularSpeed);
+      }
       if (!s.orbitAssist && flight.getOrbitElements().isStableOrbit) {
         achieved = true;
         expect(res.statusEvent).toContain('Stable circular orbit');
       }
     }
     expect(achieved).toBe(true);
-    expect(stages.has('LAUNCH')).toBe(true);
-    expect(stages.has('GRAVITY_TURN')).toBe(true);
-    expect(stages.has('CIRCULARIZE')).toBe(true);
+    expect(stages).toEqual(['LAUNCH', 'GRAVITY_TURN', 'COAST_AP', 'CIRCULARIZE']);
+    expect(retractionHeight).toBeGreaterThan(60);
+    expect(retractionHeight).toBeLessThan(75);
+    expect(maxTurnRate).toBeLessThan(0.2);
+    expect(maxOvershoot).toBeLessThanOrEqual(0);
+    expect(flight.getShipState()).toMatchObject({
+      gearDeployed: false, gearProgress: 0, sasMode: 'PROGRADE', throttle: 0, orbitStage: null,
+    });
     const orbit = flight.getOrbitElements();
     expect(orbit.isStableOrbit).toBe(true);
     expect(orbit.eccentricity).toBeLessThan(0.02);
+    expect(orbit.periapsisAltitude).toBeGreaterThan(Math.max(world.atmosphereHeight, 2 * world.terrainAmplitude));
     expect(flight.getShipState().fuel).toBeLessThan(1);
+    const fuel = flight.getShipState().fuel;
+    flight.step(10, neutral);
+    expect(flight.getShipState().fuel).toBe(fuel);
+    expect(flight.getOrbitElements().eccentricity).toBeCloseTo(orbit.eccentricity, 7);
   });
 });

@@ -6,10 +6,12 @@ import type {
   FlightPhase,
   GameSnapshot,
   JumpPhase,
+  MissionObjective,
   SASMode,
   ShipState,
+  ToastEvent,
 } from '../core/types.ts';
-import { getPlanetById } from '../data/galaxy.ts';
+import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
 import { computeAttitude } from './attitude.ts';
 import { BIOME_INFO } from './biomes.ts';
 import {
@@ -43,9 +45,14 @@ export interface HudActions {
   onToggleMute: () => void;
   /** Adds a TOUCH button that shows or hides the on-screen flight controls. */
   onToggleTouchControls?: () => void;
+  /** Leaves the title screen, for a first launch as well as for a resumed flight. */
+  onStartGame?: () => void;
+  /** Opens the galaxy map on the world the active mission is about. */
+  onOpenMissionTarget?: (planetId: string) => void;
+  onSkipMission?: () => void;
 }
 
-type Tone = '' | 'good' | 'warn' | 'bad' | 'pad';
+type Tone = '' | 'good' | 'warn' | 'bad' | 'pad' | 'muted';
 
 const SAS_OPTIONS: ReadonlyArray<{ mode: SASMode; label: string; title: string }> = [
   { mode: 'OFF', label: 'OFF', title: 'SAS off: free rotation [1]' },
@@ -143,6 +150,21 @@ function compactNavballSize(layout: Layout): number {
   return Math.round(clamp(Math.min(w * 0.25, w * 0.8 - 206), 80, 108));
 }
 
+const TOAST_ICONS: Record<ToastEvent['kind'], string> = {
+  // U+FE0E keeps iOS from drawing these as emoji
+  mission: '✓\uFE0E',
+  discovery: '✦\uFE0E',
+  milestone: '▲\uFE0E',
+};
+
+/** The controls named on the title screen; touch devices show them without the key. */
+const TITLE_CONTROLS: ReadonlyArray<[key: string, action: string]> = [
+  ['SPACE', 'LIFT'],
+  ['O', 'ORBIT BURN'],
+  ['K', 'DOCK'],
+  ['M', 'GALAXY'],
+];
+
 const PHASE_TONES: Record<FlightPhase, string> = {
   LANDED: 'ready',
   ATMOSPHERIC: 'info',
@@ -153,10 +175,12 @@ const PHASE_TONES: Record<FlightPhase, string> = {
 };
 
 class Readout {
+  readonly root: HTMLElement;
   private readonly value: HTMLElement;
 
   constructor(parent: Element, label: string, title: string, large = false) {
     const row = el('div', large ? 'ah-row ah-row--large' : 'ah-row', parent);
+    this.root = row;
     row.title = title;
     el('span', 'ah-label', row, label);
     this.value = el('span', 'ah-value', row, '—');
@@ -228,6 +252,34 @@ class Gauge {
   }
 }
 
+/** One line of the mission checklist. */
+class ObjectiveRow {
+  readonly root: HTMLElement;
+  private readonly check: HTMLElement;
+  private readonly label: HTMLElement;
+  private readonly bar: HTMLElement;
+
+  constructor(parent: Element) {
+    this.root = el('li', 'ah-objective', parent);
+    this.check = el('i', 'ah-check', this.root);
+    this.check.setAttribute('role', 'img');
+    this.label = el('span', '', this.root);
+    this.bar = el('div', 'ah-progress ah-progress--micro', this.root);
+    el('i', '', this.bar);
+  }
+
+  set({ label, done, progress }: MissionObjective): void {
+    setText(this.label, label);
+    if (this.root.dataset.done !== String(done)) {
+      setData(this.root, 'done', String(done));
+      this.check.setAttribute('aria-label', done ? 'Done' : 'To do');
+    }
+    const partial = !done && progress !== undefined && progress > 0;
+    setHidden(this.bar, !partial);
+    if (partial) setLevel(this.bar, progress);
+  }
+}
+
 export class HudManager {
   private readonly root: HTMLElement;
   private readonly listeners = new AbortController();
@@ -237,6 +289,9 @@ export class HudManager {
   private layout: Layout = 'wide';
   private touch = false;
   private telemetryOpen = false;
+  /** The card starts open where there is room for it, folded elsewhere. */
+  private readonly missionOpen = { wide: true, compact: false };
+  private toastId: number | null = null;
 
   // Assigned by the build* methods called from the constructor
   private planetName!: HTMLElement;
@@ -253,6 +308,35 @@ export class HudManager {
   private muteButton!: HTMLElement;
   private telemetryButton!: HTMLButtonElement;
   private touchButton: HTMLButtonElement | null = null;
+
+  private title!: HTMLElement;
+  private titlePilot!: HTMLElement;
+  private titleRank!: HTMLElement;
+  private titleCredits!: HTMLElement;
+  private titleWorlds!: HTMLElement;
+  private launchButton!: HTMLButtonElement;
+
+  private missionHead!: HTMLButtonElement;
+  private missionHeadTitle!: HTMLElement;
+  private missionPercent!: HTMLElement;
+  private missionBody!: HTMLElement;
+  private missionRank!: HTMLElement;
+  private missionCredits!: HTMLElement;
+  private missionWorlds!: HTMLElement;
+  private missionTitle!: HTMLElement;
+  private missionReward!: HTMLElement;
+  private missionSubtitle!: HTMLElement;
+  private missionBar!: HTMLElement;
+  private missionObjectives!: HTMLElement;
+  private readonly objectiveRows: ObjectiveRow[] = [];
+  private missionFooter!: HTMLElement;
+  private missionTarget!: HTMLButtonElement;
+  private missionTargetId: string | null = null;
+
+  private toast!: HTMLElement;
+  private toastIcon!: HTMLElement;
+  private toastTitle!: HTMLElement;
+  private toastDetail!: HTMLElement;
 
   private banner!: HTMLElement;
   private bannerScore!: HTMLElement;
@@ -289,6 +373,7 @@ export class HudManager {
   private twr!: Readout;
   private deltaV!: Readout;
   private atmosphere!: Readout;
+  private aero!: Readout;
   private heat!: Gauge;
   private apoapsis!: Readout;
   private timeToApoapsis!: Readout;
@@ -308,6 +393,9 @@ export class HudManager {
   private hoverButton!: HTMLElement;
   private landButton!: HTMLButtonElement;
   private dockButton!: HTMLButtonElement;
+  private deck!: HTMLElement;
+  private legendPanel!: HTMLElement;
+  private legendToggle!: HTMLButtonElement;
   private solar!: HTMLElement;
   private solarState!: HTMLElement;
 
@@ -322,8 +410,10 @@ export class HudManager {
     this.buildNotices();
     this.buildSummary();
     this.buildTelemetry();
+    this.buildMission();
     this.buildDeck();
     this.buildLegend();
+    this.buildTitle(container);
     this.setTelemetryOpen(false);
     this.setTouchMode(window.matchMedia('(pointer: coarse)').matches);
     window.addEventListener('resize', this.applyLayout, { signal: this.listeners.signal });
@@ -336,13 +426,16 @@ export class HudManager {
   setTouchMode(touch: boolean): void {
     this.touch = touch;
     setData(this.root, 'touch', String(touch));
+    setData(this.title, 'touch', String(touch));
     if (this.touchButton) setPressed(this.touchButton, touch);
     this.applyLayout();
   }
 
   update(snapshot: GameSnapshot): void {
-    setData(this.root, 'covered', String(snapshot.galaxyMapOpen));
-    if (snapshot.galaxyMapOpen) return;
+    this.updateTitle(snapshot);
+    const covered = snapshot.galaxyMapOpen || snapshot.titleScreenOpen;
+    setData(this.root, 'covered', String(covered));
+    if (covered) return;
 
     const { ship, planet, station } = snapshot;
     this.navball.render(ship, planet, station);
@@ -363,14 +456,53 @@ export class HudManager {
     this.updateBanner(snapshot);
     this.updateApproach(snapshot);
     this.updateDocking(snapshot);
+    this.updateToast(snapshot);
+    this.updateMission(snapshot);
   }
 
   dispose(): void {
     this.listeners.abort();
     this.root.remove();
+    this.title.remove();
   }
 
   // ---------------------------------------------------------------- build
+
+  /** Beside the HUD, not in it, because the HUD is hidden while the title shows. */
+  private buildTitle(container: HTMLElement): void {
+    this.title = el('section', 'ah-title', container);
+    this.title.hidden = true;
+    this.title.setAttribute('aria-label', 'Title screen');
+    const card = el('div', 'ah-panel ah-title-card', this.title);
+    keepPointer(card);
+
+    const intro = el('div', 'ah-title-intro', card);
+    el('span', 'ah-label ah-eyebrow', intro, 'ORBITAL FLIGHT & DEEP-SPACE EXPLORATION');
+    el('h1', '', intro, 'ASTRAL HORIZON');
+    el(
+      'p',
+      '',
+      intro,
+      // Hard spaces keep each dot at the end of a line, never at the start
+      `${TOTAL_WORLDS} Worlds\u00a0· Real Orbital Mechanics\u00a0· Atmospheric Gliding\u00a0· Space Jump`
+    );
+
+    const launch = el('div', 'ah-title-launch', card);
+    this.titlePilot = el('div', 'ah-pilot', launch);
+    this.titleRank = el('span', 'ah-badge', this.titlePilot);
+    this.titleCredits = el('span', 'ah-value', this.titlePilot);
+    this.titleWorlds = el('span', 'ah-value', this.titlePilot);
+    this.launchButton = button('ah-cta ah-launch', launch, 'LAUNCH MISSION', '', () =>
+      this.actions.onStartGame?.()
+    );
+    const controls = el('ul', 'ah-title-controls', launch);
+    controls.setAttribute('aria-label', 'Main controls');
+    for (const [key, action] of TITLE_CONTROLS) {
+      const chip = el('li', '', controls);
+      el('kbd', '', chip, key);
+      el('span', '', chip, action);
+    }
+  }
 
   private buildTopBar(): void {
     const bar = el('header', 'ah-panel ah-topbar', this.root);
@@ -430,7 +562,10 @@ export class HudManager {
     return node;
   }
 
-  /** Top centre column: the message banner, then the landing or the docking bar. */
+  /**
+   * Top centre column: the message banner, the landing or the docking bar, then
+   * the toast. The toast comes last so that it never moves the bars above it.
+   */
   private buildNotices(): void {
     const notices = el('div', 'ah-notices', this.root);
     this.banner = el('div', 'ah-panel ah-banner', notices);
@@ -470,6 +605,74 @@ export class HudManager {
     this.dockingAlign = new Pill(this.docking, 'ALIGN', 'Alignment with the docking port');
     this.dockingTraffic = new Pill(this.docking, 'TRAFFIC', 'Other ships flying around this world');
     this.dockingTraffic.root.classList.add('ah-docking-traffic');
+
+    this.toast = el('div', 'ah-panel ah-toast', notices);
+    this.toast.setAttribute('role', 'status');
+    this.toast.hidden = true;
+    this.toastIcon = el('i', 'ah-toast-icon', this.toast);
+    this.toastIcon.setAttribute('aria-hidden', 'true');
+    const text = el('div', 'ah-toast-text', this.toast);
+    this.toastTitle = el('strong', '', text);
+    this.toastDetail = el('span', '', text);
+  }
+
+  /**
+   * On wide screens one panel that folds down to its header. The compact layouts
+   * dissolve the panel: its header becomes a pill and its body a separate card.
+   */
+  private buildMission(): void {
+    const root = el('section', 'ah-panel ah-mission', this.root);
+    root.setAttribute('aria-label', 'Mission');
+
+    this.missionHead = button('ah-mission-head', root, '', 'Show or hide the mission', () =>
+      this.setMissionOpen(!this.isMissionOpen())
+    );
+    el('span', 'ah-label', this.missionHead, 'MISSION');
+    this.missionHeadTitle = el('span', 'ah-mission-head-title', this.missionHead);
+    this.missionPercent = el('span', 'ah-value', this.missionHead);
+    el('i', 'ah-chevron', this.missionHead);
+
+    const body = el('div', 'ah-mission-body', root);
+    this.missionBody = body;
+    body.id = 'ah-mission-body';
+    this.missionHead.setAttribute('aria-controls', body.id);
+    keepPointer(body);
+    // The camera zoom would otherwise claim the wheel before the card can scroll
+    body.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
+
+    const pilot = el('div', 'ah-pilot', body);
+    this.missionRank = el('span', 'ah-badge', pilot);
+    this.missionRank.title = 'Pilot rank';
+    this.missionCredits = el('span', 'ah-value', pilot);
+    this.missionCredits.title = 'Credits earned';
+    this.missionWorlds = el('span', 'ah-value', pilot);
+    this.missionWorlds.title = 'Worlds visited';
+
+    const title = el('div', 'ah-mission-title', body);
+    this.missionTitle = el('strong', '', title);
+    this.missionReward = el('span', 'ah-badge', title);
+    this.missionReward.dataset.tone = 'warn';
+    this.missionReward.title = 'Reward';
+    this.missionSubtitle = el('p', 'ah-mission-subtitle', body);
+    this.missionBar = el('div', 'ah-progress', body);
+    el('i', '', this.missionBar);
+    this.missionObjectives = el('ul', 'ah-objectives', body);
+
+    this.missionFooter = el('div', 'ah-mission-footer', body);
+    this.missionTarget = button(
+      'ah-btn ah-btn--primary',
+      this.missionFooter,
+      'TARGET IN MAP',
+      'Show the mission target in the galaxy map',
+      () => {
+        if (this.missionTargetId) this.actions.onOpenMissionTarget?.(this.missionTargetId);
+      }
+    );
+    if (this.actions.onSkipMission) {
+      button('ah-btn ah-btn--quiet', this.missionFooter, 'SKIP', 'Swap this mission for another one', () =>
+        this.actions.onSkipMission?.()
+      );
+    }
   }
 
   /** Stands in for the telemetry panel on small screens while it is folded. */
@@ -496,6 +699,12 @@ export class HudManager {
     this.twr = new Readout(panel, 'TWR', 'Thrust-to-weight ratio: above 1 the main engine can lift the ship');
     this.deltaV = new Readout(panel, 'ΔV', 'Speed change left in the propellant');
     this.atmosphere = new Readout(panel, 'ATMO / Q', 'Air density in kg/m³ (full panel only) and dynamic pressure');
+    this.aero = new Readout(
+      panel,
+      'AERO',
+      'Mach number and angle of attack, then lift (full panel only): GLIDE means the hull carries the ship'
+    );
+    for (const { root: row } of [this.atmosphere, this.aero]) row.classList.add('ah-row--dense');
     this.heat = new Gauge(panel, 'HEAT', 'heat', false);
 
     panel = el('div', 'ah-telemetry-group', root);
@@ -513,6 +722,7 @@ export class HudManager {
 
   private buildDeck(): void {
     const deck = el('section', 'ah-panel ah-deck', this.root);
+    this.deck = deck;
     deck.setAttribute('aria-label', 'Flight deck');
 
     const gauges = el('div', 'ah-gauges', deck);
@@ -549,8 +759,8 @@ export class HudManager {
   private buildLegend(): void {
     const legend = el('aside', 'ah-legend', this.root);
     const panel = el('dl', 'ah-panel ah-legend-panel', legend);
+    this.legendPanel = panel;
     panel.id = 'ah-controls-legend';
-    panel.hidden = true;
     for (const [rows, kind] of [
       [CONTROLS, 'ah-keys-help'],
       [TOUCH_CONTROLS, 'ah-touch-help'],
@@ -560,14 +770,14 @@ export class HudManager {
         el('dd', kind, panel, action);
       }
     }
-    const toggle = button('ah-btn ah-legend-toggle', legend, '?', 'Show or hide flight controls', () => {
-      panel.hidden = !panel.hidden;
-      toggle.setAttribute('aria-expanded', String(!panel.hidden));
-    });
+    const toggle = button('ah-btn ah-legend-toggle', legend, '?', 'Show or hide flight controls', () =>
+      this.setLegendOpen(panel.hidden)
+    );
+    this.legendToggle = toggle;
     el('span', 'ah-legend-word', toggle, 'CONTROLS');
     toggle.setAttribute('aria-label', 'Flight controls help');
-    toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-controls', panel.id);
+    this.setLegendOpen(false);
   }
 
   private buildReticle(): void {
@@ -584,11 +794,53 @@ export class HudManager {
     setData(this.root, 'telemetry', open ? 'open' : 'folded');
     this.telemetryButton.setAttribute('aria-expanded', String(open));
     setPressed(this.telemetryButton, open);
+    if (open) this.foldCompactMission();
+  }
+
+  private setLegendOpen(open: boolean): void {
+    setHidden(this.legendPanel, !open);
+    setData(this.root, 'legend', open ? 'open' : 'folded');
+    this.legendToggle.setAttribute('aria-expanded', String(open));
+    if (open) this.foldCompactMission();
+  }
+
+  private isMissionOpen(): boolean {
+    return this.missionOpen[this.layout === 'wide' ? 'wide' : 'compact'];
+  }
+
+  /** The compact layouts have room for one open panel at a time. */
+  private setMissionOpen(open: boolean): void {
+    const compact = this.layout !== 'wide';
+    this.missionOpen[compact ? 'compact' : 'wide'] = open;
+    this.applyMissionOpen();
+    if (!open || !compact) return;
+    this.setTelemetryOpen(false);
+    this.setLegendOpen(false);
+    this.fitMissionCard();
+  }
+
+  private applyMissionOpen(): void {
+    const open = this.isMissionOpen();
+    setData(this.root, 'mission', open ? 'open' : 'folded');
+    this.missionHead.setAttribute('aria-expanded', String(open));
+  }
+
+  /** Makes way for a panel or a notice that needs the space of the open card. */
+  private foldCompactMission(): void {
+    if (this.layout !== 'wide' && this.missionOpen.compact) this.setMissionOpen(false);
+  }
+
+  /** On compact screens the card scrolls rather than reach down to the deck. */
+  private fitMissionCard(): void {
+    const compact = this.layout !== 'wide' && this.missionOpen.compact;
+    const room = this.deck.offsetTop - this.missionBody.offsetTop - 6;
+    this.missionBody.style.maxHeight = compact ? `${Math.max(0, room)}px` : '';
   }
 
   private readonly applyLayout = (): void => {
     this.layout = currentLayout(this.touch);
     setData(this.root, 'layout', this.layout);
+    setData(this.title, 'layout', this.layout);
     const compact = this.layout !== 'wide';
 
     if (compact) {
@@ -601,13 +853,84 @@ export class HudManager {
       this.navball.setDisplaySize(Math.round(NAVBALL_PX * scale));
     }
 
+    this.title.style.fontSize = this.root.style.fontSize;
+
     setText(this.mapButton.firstElementChild as HTMLElement, compact ? 'MAP' : 'GALAXY MAP');
     setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'ORBIT BURN');
     setText(this.resetButton, compact ? 'RESET' : 'LANDPAD RESET');
+    this.applyMissionOpen();
+    this.fitMissionCard();
     this.lastTextUpdate = -Infinity;
   };
 
   // --------------------------------------------------------------- update
+
+  private updateTitle({ titleScreenOpen, galaxyMapOpen, profile }: GameSnapshot): void {
+    const visible = titleScreenOpen && !galaxyMapOpen;
+    const opened = visible && this.title.hidden;
+    setHidden(this.title, !visible);
+    if (!visible) return;
+
+    const visited = profile.visitedPlanetIds.length;
+    const returning = profile.missionsCompleted > 0 || visited > 1;
+    setHidden(this.titlePilot, !returning);
+    setText(this.titleRank, profile.rank);
+    setText(this.titleCredits, `${formatNumber(profile.credits)} CR`);
+    setText(this.titleWorlds, `${formatNumber(visited)} / ${TOTAL_WORLDS} worlds`);
+    setText(this.launchButton, returning ? 'RESUME FLIGHT' : 'LAUNCH MISSION');
+    // Lets Enter start the game
+    if (opened) this.launchButton.focus({ preventScroll: true });
+  }
+
+  private updateMission({ mission, profile }: GameSnapshot): void {
+    setText(this.missionHeadTitle, mission.title);
+    // Rounded down, so that 100% always means complete
+    setText(this.missionPercent, `${Math.floor(clamp01(mission.progress) * 100)}%`);
+    if (!this.isMissionOpen()) return;
+
+    setText(this.missionRank, profile.rank);
+    setText(this.missionCredits, `${formatNumber(profile.credits)} CR`);
+    setText(
+      this.missionWorlds,
+      `${formatNumber(profile.visitedPlanetIds.length)} / ${TOTAL_WORLDS} worlds`
+    );
+    setText(this.missionTitle, mission.title);
+    setText(this.missionReward, `+${formatNumber(mission.rewardCredits)} CR`);
+    setText(this.missionSubtitle, mission.subtitle);
+    setLevel(this.missionBar, mission.progress);
+
+    const { objectives, recommendedPlanetId } = mission;
+    while (this.objectiveRows.length < objectives.length) {
+      this.objectiveRows.push(new ObjectiveRow(this.missionObjectives));
+    }
+    this.objectiveRows.forEach((row, i) => {
+      setHidden(row.root, i >= objectives.length);
+      if (i < objectives.length) row.set(objectives[i]);
+    });
+
+    this.missionTargetId = recommendedPlanetId;
+    const targetable = recommendedPlanetId !== null && this.actions.onOpenMissionTarget !== undefined;
+    setHidden(this.missionTarget, !targetable);
+    setHidden(this.missionFooter, !targetable && !this.actions.onSkipMission);
+  }
+
+  private updateToast({ activeToast }: GameSnapshot): void {
+    const id = activeToast?.id ?? null;
+    if (id === this.toastId) return;
+    this.toastId = id;
+    setHidden(this.toast, !activeToast);
+    if (!activeToast) return;
+    this.foldCompactMission();
+    setData(this.toast, 'accent', activeToast.accent ?? 'ice');
+    setText(this.toastIcon, TOAST_ICONS[activeToast.kind]);
+    setText(this.toastTitle, activeToast.title);
+    setText(this.toastDetail, activeToast.detail);
+    // Toasts can follow each other without a gap: slide each one in
+    for (const animation of this.toast.getAnimations()) {
+      animation.cancel();
+      animation.play();
+    }
+  }
 
   private updateTopBar({ planet, ship, timeWarp, cameraMode, audioMuted, jump }: GameSnapshot): void {
     if (planet.id !== this.lastPlanetId) {
@@ -669,6 +992,7 @@ export class HudManager {
           ? `${formatNumber(ship.atmosphericDensity, 3)} · ${pressure}`
           : pressure
     );
+    this.aero.set(...aeroReading(ship, this.layout === 'wide'));
     this.heat.setLabel(
       `${Math.round(clamp01(ship.reentryHeat) * 100)}%`,
       ship.reentryHeat > 0.65 ? 'bad' : ''
@@ -769,6 +1093,7 @@ export class HudManager {
       !ship.landed &&
       jump.phase === 'IDLE' &&
       (ship.altitudeAGL < APPROACH_AGL_M || ship.autoLandAssist);
+    if (visible && this.approach.hidden) this.foldCompactMission();
     setHidden(this.approach, !visible);
     if (!visible) return;
 
@@ -804,6 +1129,7 @@ export class HudManager {
       jump.phase === 'IDLE' &&
       this.approach.hidden &&
       (ship.dockingPhase !== 'FREE' || (!ship.landed && station.distanceToShip < DOCKING_RANGE_M));
+    if (visible && this.docking.hidden) this.foldCompactMission();
     setHidden(this.docking, !visible);
     if (!visible) return;
 
@@ -847,6 +1173,14 @@ export class HudManager {
   }
 }
 
+const TOTAL_WORLDS = formatNumber(GALAXY_WORLDS.length);
+
+/** Air thinner than this neither lifts the ship nor gives a useful Mach number. */
+const AERO_MIN_DENSITY = 0.002;
+/** Lift (g) from which the ship glides, and from which there is any to speak of. */
+const GLIDE_LIFT_G = 0.25;
+const SLIGHT_LIFT_G = 0.05;
+
 /** Below this height the landing approach bar shows even without auto-land. */
 const APPROACH_AGL_M = 1_800;
 /** Below this height sink and drift are judged against the touchdown limits. */
@@ -863,6 +1197,31 @@ const DOCKING_RANGE_M = 4_500;
 /** Output of the rotating sub-engines, whichever way they point. */
 function subEngineLevel(ship: ShipState): number {
   return Math.max(ship.vtolThrottle, ship.subEngineThrottle);
+}
+
+/** Sets the fill of an .ah-progress bar, 0..1. */
+function setLevel(bar: HTMLElement, level: number): void {
+  const value = clamp01(level).toFixed(3);
+  if (bar.style.getPropertyValue('--level') !== value) bar.style.setProperty('--level', value);
+}
+
+/** Drags that start on this panel do not turn the camera. */
+function keepPointer(panel: HTMLElement): void {
+  panel.addEventListener('pointerdown', (e) => e.stopPropagation());
+}
+
+/** Live aerodynamics; the narrow panels leave the lift state to the colour. */
+function aeroReading(ship: ShipState, full: boolean): [text: string, tone: Tone] {
+  if (ship.landed) return ['—', 'muted'];
+  if (ship.atmosphericDensity <= AERO_MIN_DENSITY) return ['VACUUM', 'muted'];
+  const aoa = Math.round(ship.aoaDeg);
+  const gliding = ship.liftG >= GLIDE_LIFT_G;
+  const parts = [
+    `M ${formatNumber(ship.mach, ship.mach < 9.995 ? 2 : 1)}`,
+    `${aoa > 0 ? '+' : ''}${formatNumber(aoa)}°`,
+  ];
+  if (full) parts.push(gliding ? 'GLIDE' : ship.liftG >= SLIGHT_LIFT_G ? 'LIFT' : 'NO LIFT');
+  return [parts.join(' · '), ship.mach >= 1 ? 'warn' : gliding ? 'pad' : ''];
 }
 
 function limitTone(value: number, caution: number, danger: number): Tone {

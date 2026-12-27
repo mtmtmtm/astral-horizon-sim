@@ -331,11 +331,22 @@ void main() {
   float fresnel = 0.025 + 0.975 * pow(1.0 - saturate(dot(n, eye)), 5.0);
   vec3 sky = mix(uAtmoColor * uAtmoColor * 0.58, uAtmoColor + 0.17, fresnel);
   sky = mix(sky, uSunsetColor, dusk(sun) * 0.83);
-  float nh = saturate(dot(n, normalize(uSunDir + eye)));
-  float path = pow(nh, 110.0) * 0.48 + pow(nh, 1650.0) * 6.8;
+  float dist = length(vEyePos);
+  float orbitView = smoothstep(1800.0, 28000.0, dist);
+  float nearView = 1.0 - smoothstep(220.0, 6500.0, dist);
+  vec3 glitterN = normalize(n + field(vPlanet * mix(22.0, 5.4, orbitView) + wind * 0.55).xyz * mix(0.18, 0.07, orbitView));
+  float nh = saturate(dot(glitterN, normalize(uSunDir + eye)));
+  float sparkleField = noise3(vPlanet * mix(36.0, 7.2, orbitView) + wind * 0.8);
+  float sparkle = smoothstep(0.04, 0.38, sparkleField) * (0.55 + 0.45 * noise3(vPlanet * mix(90.0, 16.0, orbitView) - wind));
+  float specWide = pow(nh, mix(72.0, 42.0, orbitView));
+  float specTight = pow(nh, mix(2400.0, 780.0, orbitView));
+  float specOrbit = pow(nh, mix(180.0, 96.0, orbitView));
+  float path = specWide * (0.42 + 0.22 * nearView)
+             + specTight * (5.4 + 11.5 * sparkle) * (0.72 + 0.55 * nearView)
+             + specOrbit * (1.15 + 2.4 * sparkle) * orbitView;
   vec3 col = water * (0.028 + light * (0.17 + 0.84 * max(dot(n, uSunDir), 0.0)));
   col = mix(col, sky * (0.012 + light), fresnel);
-  col += sunlight(sun) * path * light;
+  col += sunlight(sun) * path * light * (0.92 + 0.28 * sparkle);
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
 
@@ -513,6 +524,109 @@ void main() {
   gl_FragColor = vec4(col, 1.0);
 ` + OUTPUT;
 
+const AURORA_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
+varying vec2 vUv;
+varying vec3 vPlanet;
+varying vec3 vEyePos;
+void main() {
+  vUv = uv;
+  vPlanet = mat3(modelMatrix) * position;
+  vEyePos = (modelMatrix * vec4(position, 1.0)).xyz;
+  gl_Position = projectionMatrix * viewMatrix * vec4(vEyePos, 1.0);
+  #include <logdepthbuf_vertex>
+}
+`;
+
+const AURORA_FRAG = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_fragment>
+varying vec2 vUv;
+varying vec3 vPlanet;
+varying vec3 vEyePos;
+uniform float uTime;
+uniform vec3 uLow, uHigh, uSunDir;
+void main() {
+  float h = clamp(vUv.y, 0.0, 1.0);
+  float around = vUv.x;
+  float t = uTime;
+  float wave = sin(around * 26.0 + t * 0.78 + sin(h * 7.2 + t * 0.42) * 1.55);
+  float wave2 = sin(around * 49.0 - t * 1.18 + h * 5.4);
+  float folds = 0.48 + 0.52 * (0.5 + 0.5 * wave) * (0.55 + 0.45 * wave2);
+  float rays = pow(abs(sin(around * 78.0 + t * 0.33 + h * 2.6)), 1.55);
+  float shimmer = 0.62 + 0.38 * sin(t * 3.6 + around * 21.0 + h * 9.0);
+  float heightFade = smoothstep(0.0, 0.14, h) * (1.0 - smoothstep(0.58, 1.0, h));
+  float curtain = folds * (0.38 + 0.92 * rays) * shimmer;
+  vec3 col = mix(uLow, uHigh, smoothstep(0.28, 0.96, h));
+  col *= curtain * (1.15 + 0.85 * rays);
+  float sun = dot(normalize(vPlanet), uSunDir);
+  float night = 1.0 - smoothstep(-0.18, 0.38, sun);
+  float alpha = heightFade * curtain * (0.28 + 0.72 * night);
+  alpha *= smoothstep(0.0, 0.08, abs(dot(normalize(vPlanet), normalize(-vEyePos))) + 0.35);
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col * (1.25 + 1.65 * night), clamp(alpha, 0.0, 0.92));
+  #include <logdepthbuf_fragment>
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+function auroraPalette(biome: PlanetDef['biome']): { low: THREE.Color; high: THREE.Color } {
+  if (biome === 'crystal' || biome === 'toxic') {
+    return { low: new THREE.Color(1.15, 0.28, 1.35), high: new THREE.Color(0.22, 1.25, 1.45) };
+  }
+  if (biome === 'volcanic' || biome === 'desert') {
+    return { low: new THREE.Color(1.45, 0.62, 0.12), high: new THREE.Color(1.35, 0.12, 0.18) };
+  }
+  return { low: new THREE.Color(0.18, 1.25, 0.92), high: new THREE.Color(0.72, 0.28, 1.35) };
+}
+
+function makePolarAuroraGeometry(
+  hoverRadius: number,
+  curtainHeight: number,
+  latMinDeg: number,
+  latMaxDeg: number,
+  segs: number
+): THREE.BufferGeometry {
+  const layers = 4;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const bottom = hoverRadius - curtainHeight * 0.18;
+  const top = hoverRadius + curtainHeight * 0.82;
+  for (const pole of [1, -1]) {
+    for (let layer = 0; layer < layers; layer++) {
+      const lat = THREE.MathUtils.degToRad(
+        latMinDeg + ((latMaxDeg - latMinDeg) * layer) / Math.max(1, layers - 1)
+      );
+      const cy = Math.sin(lat) * pole;
+      const ring = Math.cos(lat);
+      const base = positions.length / 3;
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        const x = Math.cos(a) * ring;
+        const z = Math.sin(a) * ring;
+        const u = i / segs;
+        positions.push(x * bottom, cy * bottom, z * bottom);
+        uvs.push(u, 0);
+        positions.push(x * top, cy * top, z * top);
+        uvs.push(u, 1);
+      }
+      for (let i = 0; i < segs; i++) {
+        const i0 = base + i * 2;
+        indices.push(i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2);
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 export class PlanetRenderer {
   readonly group: THREE.Group;
 
@@ -529,9 +643,14 @@ export class PlanetRenderer {
   private ambientLight = new THREE.AmbientLight(0x223344, 0.18);
   private decor = new THREE.Group();
   private launchpadGroup: THREE.Group | null = null;
+  private starportGroup: THREE.Group | null = null;
   private beaconMat: THREE.MeshStandardMaterial | null = null;
   private approachRings: THREE.Mesh[] = [];
   private approachRingMats: THREE.MeshBasicMaterial[] = [];
+  private runwayLightMats: THREE.MeshBasicMaterial[] = [];
+  private outpostRadar: THREE.Object3D | null = null;
+  private outpostTowerMats: THREE.MeshBasicMaterial[] = [];
+  private auroraUniforms: Record<string, THREE.IUniform> | null = null;
   private lastShipPos: Vec3 | null = null;
   private lodNeedsWarmup = true;
 
@@ -554,10 +673,16 @@ export class PlanetRenderer {
     this.time.value = elapsedTime;
     const planetCam = this.planetCenter.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
     this.decor.position.copy(planetCam);
+    if (this.auroraUniforms) this.auroraUniforms.uTime.value = elapsedTime;
     if (this.launchpadGroup) {
       this.launchpadGroup.position.addVectors(this.padCenter, planetCam);
       this.launchpadGroup.visible = this.launchpadGroup.position.lengthSq() < 3500 ** 2;
       this.updateApproachGuides(shipPos, elapsedTime);
+    }
+    if (this.starportGroup) {
+      this.starportGroup.position.copy(planetCam);
+      this.starportGroup.visible = hypot3(shipPos.x, shipPos.y, shipPos.z) < this.planet.radius + 28000;
+      this.updateStarportLandmarks(elapsedTime);
     }
 
     const sun = this.planet.sunDir;
@@ -631,9 +756,18 @@ export class PlanetRenderer {
       disposeObject(this.launchpadGroup);
       this.launchpadGroup = null;
     }
+    if (this.starportGroup) {
+      this.group.remove(this.starportGroup);
+      disposeObject(this.starportGroup);
+      this.starportGroup = null;
+    }
     this.beaconMat = null;
     this.approachRings = [];
     this.approachRingMats = [];
+    this.runwayLightMats = [];
+    this.outpostRadar = null;
+    this.outpostTowerMats = [];
+    this.auroraUniforms = null;
   }
 
   private buildLodRoots(): void {
@@ -1031,6 +1165,31 @@ export class PlanetRenderer {
         clouds.renderOrder = 2;
         this.decor.add(clouds);
       }
+      const hover = p.radius + p.atmosphereHeight * 0.62;
+      const curtainH = Math.max(180, p.atmosphereHeight * 0.22);
+      const palette = auroraPalette(p.biome);
+      this.auroraUniforms = {
+        uTime: this.time,
+        uLow: { value: palette.low },
+        uHigh: { value: palette.high },
+        uSunDir: { value: new THREE.Vector3(sun.x, sun.y, sun.z) },
+      };
+      const aurora = new THREE.Mesh(
+        makePolarAuroraGeometry(hover, curtainH, 66, 76, QUALITY.isMobile ? 64 : 96),
+        new THREE.ShaderMaterial({
+          name: 'Polar aurora curtains',
+          vertexShader: AURORA_VERT,
+          fragmentShader: AURORA_FRAG,
+          uniforms: this.auroraUniforms,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+        })
+      );
+      aurora.frustumCulled = false;
+      aurora.renderOrder = 3;
+      this.decor.add(aurora);
     }
     if (p.hasRings) {
       const inner = p.radius * p.ringInnerRatio;
@@ -1061,6 +1220,8 @@ export class PlanetRenderer {
       this.padCenter.set(pad.x, pad.y, pad.z).multiplyScalar(samplePlanetTerrain(p, pad).collisionRadius);
       this.launchpadGroup = this.buildLaunchpad();
       this.group.add(this.launchpadGroup);
+      this.starportGroup = this.buildStarportLandmarks();
+      this.group.add(this.starportGroup);
     }
   }
 
@@ -1229,6 +1390,202 @@ export class PlanetRenderer {
       ring.visible = fade > 0.02;
       const pulse = 1 + 0.035 * wave;
       ring.scale.set(pulse, pulse, 1);
+    }
+  }
+
+  private padTangentFrame(): { up: THREE.Vector3; tangent: THREE.Vector3; right: THREE.Vector3 } {
+    const up = this.padCenter.clone().normalize();
+    const east = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), up);
+    if (east.lengthSq() < 1e-8) east.set(0, 0, -1);
+    const tangent = east.normalize().negate();
+    const right = new THREE.Vector3().crossVectors(up, tangent).normalize();
+    return { up, tangent, right };
+  }
+
+  private sampleSurfacePose(dir: THREE.Vector3): { position: THREE.Vector3; normal: THREE.Vector3 } {
+    const unit = dir.clone().normalize();
+    const sample = samplePlanetTerrain(this.planet, unit);
+    const position = unit.clone().multiplyScalar(sample.surfaceRadius);
+    const eps = 0.00018;
+    const east = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), unit);
+    if (east.lengthSq() < 1e-8) east.set(1, 0, 0);
+    east.normalize();
+    const north = new THREE.Vector3().crossVectors(unit, east).normalize();
+    const sampleAt = (offset: THREE.Vector3) => {
+      const d = unit.clone().addScaledVector(offset, eps).normalize();
+      const s = samplePlanetTerrain(this.planet, d);
+      return d.multiplyScalar(s.surfaceRadius);
+    };
+    const pE = sampleAt(east);
+    const pN = sampleAt(north);
+    const normal = new THREE.Vector3().subVectors(pE, position).cross(new THREE.Vector3().subVectors(pN, position));
+    if (normal.dot(unit) < 0) normal.negate();
+    if (normal.lengthSq() < 1e-10) normal.copy(unit);
+    else normal.normalize();
+    return { position, normal };
+  }
+
+  private offsetFromPad(tangent: THREE.Vector3, meters: number): THREE.Vector3 {
+    const radius = Math.max(1, this.padCenter.length());
+    return this.padCenter.clone().addScaledVector(tangent, meters).normalize().multiplyScalar(radius);
+  }
+
+  private buildStarportLandmarks(): THREE.Group {
+    const g = new THREE.Group();
+    g.name = 'Starport Landmarks';
+    const { tangent, right } = this.padTangentFrame();
+    this.runwayLightMats = [];
+
+    const lampGeo = new THREE.SphereGeometry(0.42, 10, 8);
+    const mastGeo = new THREE.CylinderGeometry(0.07, 0.1, 1.35, 8);
+    const mastMat = new THREE.MeshStandardMaterial({ color: 0x2a3844, metalness: 0.55, roughness: 0.42 });
+    for (let i = 0; i < 8; i++) {
+      const dist = 45 + (i * (240 - 45)) / 7;
+      const guess = this.offsetFromPad(tangent, dist);
+      const pose = this.sampleSurfacePose(guess);
+      const side = (i % 2 === 0 ? 1 : -1) * 3.4;
+      pose.position.addScaledVector(right, side);
+      const grounded = this.sampleSurfacePose(pose.position);
+      const lamp = new THREE.Group();
+      lamp.position.copy(grounded.position);
+      lamp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), grounded.normal);
+      const mast = new THREE.Mesh(mastGeo, mastMat);
+      mast.position.y = 0.68;
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? new THREE.Color(0.18, 2.4, 3.2) : new THREE.Color(0.22, 2.6, 1.35),
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const bulb = new THREE.Mesh(lampGeo, mat);
+      bulb.position.y = 1.42;
+      lamp.add(mast, bulb);
+      g.add(lamp);
+      this.runwayLightMats.push(mat);
+    }
+
+    const outGuess = this.offsetFromPad(tangent, 320);
+    const outPose = this.sampleSurfacePose(outGuess);
+    const outpost = this.buildScienceOutpost();
+    outpost.position.copy(outPose.position);
+    outpost.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), outPose.normal);
+    g.add(outpost);
+    return g;
+  }
+
+  private buildScienceOutpost(): THREE.Group {
+    const g = new THREE.Group();
+    g.name = 'Horizon Science Outpost';
+    const ceramic = new THREE.MeshStandardMaterial({ color: 0xd5e0de, metalness: 0.22, roughness: 0.34 });
+    const armor = new THREE.MeshStandardMaterial({ color: 0x6d7f8c, metalness: 0.48, roughness: 0.4 });
+    const dark = new THREE.MeshStandardMaterial({ color: 0x24323c, metalness: 0.42, roughness: 0.55 });
+    const windowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.35, 1.55, 0.55) });
+    const cyanGlow = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.25, 2.2, 2.8),
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(16.5, 17.2, 0.7, 24), dark);
+    pad.position.y = 0.2;
+    g.add(pad);
+
+    const dome = new THREE.Mesh(new THREE.IcosahedronGeometry(8.4, 2), ceramic);
+    dome.position.y = 5.4;
+    dome.scale.set(1, 0.72, 1);
+    g.add(dome);
+
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const win = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.85, 0.18), windowMat);
+      win.position.set(Math.cos(a) * 7.15, 5.15, Math.sin(a) * 7.15);
+      win.lookAt(0, 5.15, 0);
+      g.add(win);
+    }
+    const oculus = new THREE.Mesh(new THREE.SphereGeometry(1.15, 12, 10), windowMat);
+    oculus.position.y = 11.15;
+    g.add(oculus);
+
+    const annex = new THREE.Mesh(new THREE.BoxGeometry(7.4, 3.2, 5.6), armor);
+    annex.position.set(-11.2, 1.7, 3.4);
+    g.add(annex);
+    const annexWin = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.7, 0.12), windowMat);
+    annexWin.position.set(-11.2, 2.15, 6.22);
+    g.add(annexWin);
+
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.28, 14.5, 10), dark);
+    mast.position.set(10.4, 7.4, -4.2);
+    g.add(mast);
+    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.48, 10, 8), cyanGlow);
+    beacon.position.set(10.4, 14.85, -4.2);
+    g.add(beacon);
+
+    const radarBase = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.45, 1.6, 12), armor);
+    radarBase.position.set(8.6, 1.15, 8.2);
+    g.add(radarBase);
+    const radar = new THREE.Group();
+    radar.position.set(8.6, 2.35, 8.2);
+    const dish = new THREE.Mesh(
+      new THREE.SphereGeometry(2.35, 18, 10, 0, Math.PI * 2, Math.PI * 0.62, Math.PI * 0.38),
+      ceramic
+    );
+    dish.rotation.x = 0.72;
+    const feed = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 2.1, 8), dark);
+    feed.position.set(0, 0.85, 0.55);
+    feed.rotation.x = 0.72;
+    radar.add(dish, feed);
+    g.add(radar);
+    this.outpostRadar = radar;
+
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 1.15, 28, 10), armor);
+    tower.position.set(-6.8, 14.1, -9.4);
+    g.add(tower);
+    const cabin = new THREE.Mesh(new THREE.CylinderGeometry(1.55, 1.35, 2.4, 10), ceramic);
+    cabin.position.set(-6.8, 28.4, -9.4);
+    g.add(cabin);
+    this.outpostTowerMats = [];
+    const redMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.6, 0.18, 0.14),
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const cyanMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.2, 2.3, 2.9),
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const red = new THREE.Mesh(new THREE.SphereGeometry(0.38, 10, 8), redMat);
+    red.position.set(-6.8, 30.05, -9.4);
+    const cyan = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 8), cyanMat);
+    cyan.position.set(-6.8, 22.4, -9.4);
+    g.add(red, cyan);
+    this.outpostTowerMats.push(redMat, cyanMat);
+    return g;
+  }
+
+  private updateStarportLandmarks(elapsedTime: number): void {
+    for (let i = 0; i < this.runwayLightMats.length; i++) {
+      const phase = (elapsedTime * 1.65 + i / this.runwayLightMats.length) % 1;
+      const on = phase < 0.18;
+      const mat = this.runwayLightMats[i];
+      mat.opacity = on ? 1 : 0.22;
+      const pulse = on ? 1.15 : 0.55;
+      if (i % 2 === 0) mat.color.setRGB(0.18 * pulse, 2.4 * pulse, 3.2 * pulse);
+      else mat.color.setRGB(0.22 * pulse, 2.6 * pulse, 1.35 * pulse);
+    }
+    if (this.outpostRadar) this.outpostRadar.rotation.y = elapsedTime * 0.85;
+    if (this.outpostTowerMats.length >= 2) {
+      const redOn = Math.sin(elapsedTime * 5.4) > 0.15;
+      const cyanOn = Math.sin(elapsedTime * 3.1 + 1.2) > 0.05;
+      this.outpostTowerMats[0].opacity = redOn ? 1 : 0.18;
+      this.outpostTowerMats[1].opacity = cyanOn ? 0.95 : 0.2;
     }
   }
 }

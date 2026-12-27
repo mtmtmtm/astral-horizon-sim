@@ -23,6 +23,7 @@ import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
 import { HudManager } from '../ui/HudManager.ts';
 import { InputManager } from '../ui/InputManager.ts';
 import { TouchControls } from '../ui/TouchControls.ts';
+import { MissionManager } from './MissionManager.ts';
 
 const CAMERA_MODES: readonly CameraMode[] = ['CHASE', 'COCKPIT', 'ORBITAL'];
 
@@ -40,6 +41,7 @@ export class GameEngine {
   private readonly camera: THREE.PerspectiveCamera;
 
   private readonly flight: FlightController;
+  private readonly missionManager: MissionManager;
   private readonly planetRenderer: PlanetRenderer;
   private readonly shipRenderer: ShipRenderer;
   private readonly stationRenderer: StationAndNpcRenderer;
@@ -52,6 +54,7 @@ export class GameEngine {
 
   private cameraMode: CameraMode = 'CHASE';
   private galaxyMapOpen = false;
+  private titleScreenOpen = true;
   private touchControlsEnabled: boolean;
   private contextLost = false;
   private elapsedTime = 0;
@@ -198,6 +201,7 @@ export class GameEngine {
     // 4. Simulation & Render Subsystems (PlanetRenderer owns dynamic sun/sky lighting)
     const homeworld = getPlanetById(GALAXY_CONSTANTS.HOMEWORLD_ID);
     this.flight = new FlightController(homeworld);
+    this.missionManager = new MissionManager(homeworld);
     this.orbitalDistance = homeworld.radius * 2.35;
 
     this.planetRenderer = new PlanetRenderer(homeworld);
@@ -225,13 +229,23 @@ export class GameEngine {
     this.touchControls = new TouchControls({
       onUserGesture: () => this.sound.unlock(),
     });
-    this.touchControls.setVisible(this.touchControlsEnabled);
+    // Hide touch deck while the cinematic title screen is active
+    this.touchControls.setVisible(false);
 
     // 6. HUD & Galaxy Atlas UI
     this.hud = new HudManager(hudRoot, {
+      onStartGame: () => this.startGame(),
+      onOpenMissionTarget: (planetId) => this.openMissionTarget(planetId),
+      onSkipMission: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.missionManager.skipCurrentMission(this.flight.getPlanet());
+      },
       onToggleGalaxyMap: () => this.setGalaxyMapOpen(!this.galaxyMapOpen),
       onCycleCamera: () => this.cycleCamera(),
       onSetSAS: (mode) => {
+        this.sound.unlock();
+        this.sound.playUiClick();
         this.pendingSAS = mode;
       },
       onToggleGear: () => {
@@ -247,12 +261,15 @@ export class GameEngine {
         this.pendingToggleDocking = true;
       },
       onSetTimeWarpDelta: (delta) => {
+        this.sound.playUiClick();
         this.pendingTimeWarpDelta += delta;
       },
       onQuickOrbit: () => {
+        this.sound.playUiClick();
         this.pendingQuickOrbit = true;
       },
       onResetSurface: () => {
+        this.sound.playUiClick();
         this.flight.resetToSurface();
         this.cameraInitialized = false;
         this.showStatus('Returned to Launchpad Alpha');
@@ -360,17 +377,40 @@ export class GameEngine {
     this.showStatus(`Camera: ${this.cameraMode}`, 2.2);
   }
 
+  private startGame(): void {
+    if (!this.titleScreenOpen) return;
+    this.sound.unlock();
+    this.sound.playUiClick();
+    this.titleScreenOpen = false;
+    this.chaseYaw = 0.34;
+    this.chasePitch = 0.24;
+    this.chaseDistance = 28;
+    this.touchControls.setVisible(this.touchControlsEnabled && !this.galaxyMapOpen);
+    this.showStatus(
+      this.touchControlsEnabled
+        ? 'Aurelia Prime · Launchpad Alpha — Hold VTOL LIFT to take off'
+        : 'Aurelia Prime · Launchpad Alpha — Hold SPACE to lift off'
+    );
+  }
+
+  private openMissionTarget(planetId: string): void {
+    this.sound.unlock();
+    this.sound.playUiClick();
+    this.setGalaxyMapOpen(true);
+    this.galaxyMap.focusPlanet(planetId);
+  }
+
   private setTouchControlsEnabled(enabled: boolean): void {
     this.touchControlsEnabled = enabled;
     this.hud.setTouchMode(enabled);
-    this.touchControls.setVisible(enabled && !this.galaxyMapOpen);
+    this.touchControls.setVisible(enabled && !this.galaxyMapOpen && !this.titleScreenOpen);
     this.showStatus(enabled ? 'Touch flight controls enabled' : 'Touch flight controls hidden', 2.4);
   }
 
   private setGalaxyMapOpen(open: boolean): void {
     if (this.galaxyMapOpen === open) return;
     this.galaxyMapOpen = open;
-    this.touchControls.setVisible(this.touchControlsEnabled && !open);
+    this.touchControls.setVisible(this.touchControlsEnabled && !open && !this.titleScreenOpen);
     this.galaxyMap.setOpen(open, this.buildSnapshot());
   }
 
@@ -409,9 +449,13 @@ export class GameEngine {
       cameraMode: this.cameraMode,
       timeWarp: this.flight.getTimeWarp(),
       galaxyMapOpen: this.galaxyMapOpen,
+      titleScreenOpen: this.titleScreenOpen,
       audioMuted: this.sound.isMuted(),
       statusMessage: activeStatus,
       elapsedTime: this.elapsedTime,
+      mission: this.missionManager.getMission(),
+      profile: this.missionManager.getProfile(),
+      activeToast: this.missionManager.getActiveToast(),
     };
   }
 
@@ -452,7 +496,12 @@ export class GameEngine {
     const jump = this.flight.getJumpState();
     const orbitDelta = this.input.consumeCameraOrbitDelta();
 
-    if (!this.galaxyMapOpen) {
+    if (this.titleScreenOpen) {
+      // Gentle cinematic hero orbit around AX-2001 on Launchpad Alpha
+      this.chaseYaw = 0.55 + this.elapsedTime * 0.14;
+      this.chasePitch = 0.19 + Math.sin(this.elapsedTime * 0.32) * 0.06;
+      this.chaseDistance = 24;
+    } else if (!this.galaxyMapOpen) {
       if (this.cameraMode === 'CHASE') {
         this.chaseYaw -= orbitDelta.dx * 0.0055;
         this.chasePitch = THREE.MathUtils.clamp(
@@ -724,11 +773,11 @@ export class GameEngine {
     this.elapsedTime += dt;
 
     // 1. Gather keyboard + touch + HUD button inputs
-    const rawInput = this.input.consumeFrameInput(this.galaxyMapOpen);
-    if (rawInput.toggleGalaxyMap) {
+    const rawInput = this.input.consumeFrameInput(this.galaxyMapOpen || this.titleScreenOpen);
+    if (!this.titleScreenOpen && rawInput.toggleGalaxyMap) {
       this.setGalaxyMapOpen(!this.galaxyMapOpen);
     }
-    if (!this.galaxyMapOpen && rawInput.cycleCamera) {
+    if (!this.titleScreenOpen && !this.galaxyMapOpen && rawInput.cycleCamera) {
       this.cycleCamera();
     }
 
@@ -746,12 +795,15 @@ export class GameEngine {
     const stepRes = this.flight.step(dt, input);
     const ship = this.flight.getShipState();
     const planet = this.flight.getPlanet();
+    const orbit = this.flight.getOrbitElements();
     const jump = this.flight.getJumpState();
     const station = this.flight.getStationState();
     const npcShips = this.flight.getNpcShips();
 
     // Sync touch throttle slider indicator with physics state (e.g. auto-cut on landing/docking)
     this.touchControls.syncThrottle(ship.throttle);
+
+    const justDocked = ship.dockingPhase === 'DOCKED' && prevDockingPhase !== 'DOCKED';
 
     if (prevLanded && !ship.landed) {
       // Visceral liftoff rumble burst right as the ship breaks pad contact!
@@ -804,6 +856,28 @@ export class GameEngine {
         `Arrived in capture orbit around ${arrived.name} (${arrived.designation})`,
         5.0
       );
+    }
+
+    // 3b. Step campaign & procedural exploration missions + discovery toasts
+    if (!this.titleScreenOpen) {
+      const missionRes = this.missionManager.update(
+        planet,
+        ship,
+        orbit,
+        jump,
+        station,
+        this.elapsedTime,
+        {
+          justLanded: stepRes.justLanded,
+          justDocked,
+          justArrivedPlanet: stepRes.justArrivedPlanet,
+        }
+      );
+      if (missionRes.missionCompleted) {
+        this.sound.playMissionComplete();
+      } else if (missionRes.newWorldDiscovered || missionRes.milestoneTriggered) {
+        this.sound.playDiscoveryChime();
+      }
     }
 
     // 4. Update camera (floating origin + takeoff/landing shake + docked framing)
