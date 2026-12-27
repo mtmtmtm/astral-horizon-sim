@@ -544,7 +544,8 @@ export class GameEngine {
         planet.landable &&
         !ship.landed &&
         jump.tunnelIntensity < 0.05 &&
-        ((ship.altitudeAGL < 190 && ship.verticalSpeed < -0.8) || ship.autoLandAssist);
+        ((ship.altitudeAGL < 145 && ship.verticalSpeed < -0.8) ||
+          ship.landingStage === 'FINAL_VERTICAL');
       const targetLandCam = descendingNearGround ? 1 : 0;
       this.landingCamBlend += (targetLandCam - this.landingCamBlend) * Math.min(1, 2.5 * dt);
 

@@ -909,10 +909,15 @@ function flightPrompt(
   if (ship.reentryHeat > 0.65) return ['High reentry heat. Reduce speed or raise your periapsis', 'bad'];
 
   if (ship.autoLandAssist) {
-    return [
-      'Auto-Land Computer active — killing drift & descending to surface (throttle/lift to override)',
-      'ready',
-    ];
+    const stageText =
+      ship.landingStage === 'DEORBIT'
+        ? 'Auto-Land 1/4 · De-orbit burn — shaping descent trajectory'
+        : ship.landingStage === 'TRAJECTORY'
+          ? 'Auto-Land 2/4 · Trajectory descent — following curved entry path'
+          : ship.landingStage === 'BRAKING'
+            ? 'Auto-Land 3/4 · Retrograde braking along trajectory'
+            : 'Auto-Land 4/4 · Final vertical descent — aligning for touchdown';
+    return [`${stageText} (throttle/lift to override)`, 'ready'];
   }
 
   if (ship.dockingAssist && ship.dockingPhase !== 'FREE') {

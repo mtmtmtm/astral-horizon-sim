@@ -277,18 +277,24 @@ describe('flight, guidance and surface contact', () => {
     expect(initial.altitudeAGL).toBeCloseTo(250, 0);
     expect(initial.horizontalSpeed).toBeGreaterThan(40);
     flight.step(1, { ...neutral, toggleAutoLand: true, setThrottle: 0.1 });
-    expect(flight.getShipState()).toMatchObject({ autoLandAssist: true, gearDeployed: false, throttle: 0 });
-    expect(flight.getShipState().verticalSpeed).toBeGreaterThan(-3);
-    flight.step(10, neutral);
+    expect(flight.getShipState()).toMatchObject({ autoLandAssist: true, gearDeployed: false });
+    expect(['TRAJECTORY', 'BRAKING']).toContain(flight.getShipState().landingStage);
+    for (let i = 0; i < 160 && flight.getShipState().landingStage !== 'FINAL_VERTICAL'; i++) {
+      flight.step(0.1, neutral);
+    }
     const descent = flight.getShipState();
-    expect(descent.altitudeAGL).toBeLessThan(180);
-    expect(descent.gearProgress).toBe(1);
-    expect(descent.horizontalSpeed).toBeLessThan(0.01);
-    const g = home.mu / length(descent.position) ** 2;
-    expect(descent.suicideBurnAltitude).toBeCloseTo(descent.verticalSpeed ** 2 / (2 * (S.VTOL_ACCEL - g)));
-    expect(descent.dynamicPressure).toBeCloseTo(0.5 * descent.atmosphericDensity * descent.speed ** 2);
-    expect(descent.twr).toBeCloseTo(S.MAIN_ENGINE_ACCEL / g);
-    expect(descent.orbitalDeltaV).toBeCloseTo(descent.fuel / S.FUEL_BURN_RATE * S.MAIN_ENGINE_ACCEL);
+    expect(descent.landingStage).toBe('FINAL_VERTICAL');
+    expect(descent.altitudeAGL).toBeLessThan(120);
+    expect(descent.gearDeployed).toBe(true);
+    flight.step(3, neutral);
+    const vertical = flight.getShipState();
+    expect(vertical.gearProgress).toBe(1);
+    expect(vertical.horizontalSpeed).toBeLessThan(2);
+    const g = home.mu / length(vertical.position) ** 2;
+    expect(vertical.suicideBurnAltitude).toBeCloseTo(vertical.verticalSpeed ** 2 / (2 * (S.VTOL_ACCEL - g)));
+    expect(vertical.dynamicPressure).toBeCloseTo(0.5 * vertical.atmosphericDensity * vertical.speed ** 2);
+    expect(vertical.twr).toBeCloseTo(S.MAIN_ENGINE_ACCEL / g);
+    expect(vertical.orbitalDeltaV).toBeCloseTo(vertical.fuel / S.FUEL_BURN_RATE * S.MAIN_ENGINE_ACCEL);
     for (let i = 0; i < 200 && flight.getShipState().altitudeAGL > 15; i++) flight.step(0.1, neutral);
     const final = flight.getShipState();
     expect(final.altitudeAGL).toBeGreaterThan(14);
@@ -638,5 +644,39 @@ describe('orbital traffic and docking', () => {
     flight.step(0, toggle);
     expect(flight.getShipState().dockingPhase).toBe('FREE');
     expect(flight.step(0.1, neutral).statusEvent).toContain('Docked at');
+  });
+
+  it('executes trajectory-first de-orbit, curved reentry/braking, then final vertical touchdown from orbit', () => {
+    for (const worldId of ['aurelia-prime', 'selene-iv', 'pyros-forge']) {
+      const world = getPlanetById(worldId);
+      const flight = new FlightController(world);
+      flight.insertIntoQuickOrbit();
+      flight.step(0.05, { ...neutral, toggleAutoLand: true });
+      const stages = new Set<string>();
+      let maxHorizDuringDescent = 0;
+      let landed = false;
+      let touchdownSpeed = Infinity;
+
+      for (let i = 0; i < 1600 && !landed; i++) {
+        const res = flight.step(0.1, neutral);
+        const s = flight.getShipState();
+        if (s.landingStage) stages.add(s.landingStage);
+        if (s.altitudeAGL > 150 && s.verticalSpeed < -2) {
+          maxHorizDuringDescent = Math.max(maxHorizDuringDescent, s.horizontalSpeed);
+        }
+        if (res.justLanded) {
+          landed = true;
+          touchdownSpeed = res.touchdownSpeed;
+        }
+      }
+
+      expect(landed).toBe(true);
+      expect(stages.has('DEORBIT')).toBe(true);
+      expect(stages.has('TRAJECTORY') || stages.has('BRAKING')).toBe(true);
+      expect(stages.has('FINAL_VERTICAL')).toBe(true);
+      // Confirm the ship follows a real curved trajectory at altitude instead of stopping dead vertically
+      expect(maxHorizDuringDescent).toBeGreaterThan(25);
+      expect(touchdownSpeed).toBeLessThan(4.5);
+    }
   });
 });

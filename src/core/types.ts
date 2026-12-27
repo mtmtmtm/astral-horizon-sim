@@ -111,6 +111,8 @@ export type JumpPhase = 'IDLE' | 'CHARGING' | 'JUMPING' | 'ARRIVING';
 
 export type DockingPhase = 'FREE' | 'RENDEZVOUS' | 'APPROACH' | 'DOCKED';
 
+export type LandingStage = 'DEORBIT' | 'TRAJECTORY' | 'BRAKING' | 'FINAL_VERTICAL';
+
 export type NpcShipVariant = 'freighter' | 'courier' | 'corvette' | 'shuttle';
 
 export interface SpaceStationState {
@@ -174,7 +176,8 @@ export interface ShipState {
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
   hoverAssist: boolean;
-  autoLandAssist: boolean; // Precision powered-descent & landing computer
+  autoLandAssist: boolean; // Precision trajectory-to-vertical landing computer
+  landingStage: LandingStage | null;
   dockingAssist: boolean; // Automated orbital rendezvous & station docking computer
   dockingPhase: DockingPhase;
   sasMode: SASMode;
