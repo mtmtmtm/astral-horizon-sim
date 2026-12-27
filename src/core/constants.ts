@@ -5,8 +5,10 @@ export const SHIP_CONSTANTS = {
   HULL_RADIUS: 2.2,
   /** Main forward fusion drive max acceleration (m/s^2) — ~8.7g for fun 40-60s ascents to 2.2 km/s orbit */
   MAIN_ENGINE_ACCEL: 85.0,
-  /** Vertical VTOL thruster max acceleration (m/s^2) */
-  VTOL_ACCEL: 32.0,
+  /** Vertical VTOL / 360-degree sub-engine max acceleration (m/s^2) */
+  VTOL_ACCEL: 36.0,
+  /** Sub-engine 360-degree gimbal slew rate (rad/s) */
+  SUB_ENGINE_SLEW_RATE: 5.2,
   /** Auxiliary horizontal braking thrust during Hover / Final Vertical Landing (m/s^2) */
   LATERAL_BRAKE_ACCEL: 18.0,
   /** Rotational RCS angular acceleration (rad/s^2) */

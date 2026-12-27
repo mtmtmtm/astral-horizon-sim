@@ -7,6 +7,7 @@ import type {
   GameSnapshot,
   JumpPhase,
   SASMode,
+  ShipState,
 } from '../core/types.ts';
 import { getPlanetById } from '../data/galaxy.ts';
 import { computeAttitude } from './attitude.ts';
@@ -66,13 +67,14 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['Z / X', 'Full / cut throttle'],
   ['Space', 'Vertical thrust'],
   ['V or Alt', 'Vertical descent'],
+  ['B', 'Reverse Brake (360° Sub-Engines)'],
   ['G / H', 'Gear / hover assist'],
   ['L', 'Auto-Land Assist'],
   ['K', 'Station Docking / Undock'],
   ['1–9', 'SAS modes (incl. Normal/Radial)'],
   ['T', 'Next SAS mode'],
   [', / .', 'Time warp'],
-  ['O', 'Quick orbit'],
+  ['O', 'Orbit maneuver burn'],
   ['C / M', 'Camera / galaxy map'],
   ['Drag / wheel', 'Orbit / zoom camera'],
 ];
@@ -84,6 +86,7 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['THROTTLE', 'Drag, or tap MAX / 0%'],
   ['VTOL LIFT', 'Hold for vertical thrust'],
   ['DESC', 'Hold for vertical descent'],
+  ['BRAKE', 'Reverse sub-engines'],
   ['LAND', 'Auto-Land Assist'],
   ['DOCK', 'Station Docking / Undock'],
   ['NRM / RAD', 'SAS: orbit normal / radial'],
@@ -200,15 +203,16 @@ class Pill {
 }
 
 class Gauge {
+  readonly root: HTMLElement;
   private readonly fill: HTMLElement;
   private readonly value: HTMLElement | null;
   private last = -1;
 
   constructor(parent: Element, label: string, kind: string, vertical: boolean) {
-    const root = el('div', `ah-gauge ah-gauge--${kind}${vertical ? ' ah-gauge--vertical' : ''}`, parent);
-    el('span', 'ah-label', root, label);
-    this.fill = el('i', '', el('div', 'ah-gauge-track', root));
-    this.value = el('span', 'ah-value', root);
+    this.root = el('div', `ah-gauge ah-gauge--${kind}${vertical ? ' ah-gauge--vertical' : ''}`, parent);
+    el('span', 'ah-label', this.root, label);
+    this.fill = el('i', '', el('div', 'ah-gauge-track', this.root));
+    this.value = el('span', 'ah-value', this.root);
   }
 
   setLevel(level: number): void {
@@ -297,7 +301,7 @@ export class HudManager {
   private orbitStatus!: HTMLElement;
 
   private main!: Gauge;
-  private vtol!: Gauge;
+  private sub!: Gauge;
   private fuel!: Gauge;
   private readonly sasButtons = new Map<SASMode, HTMLButtonElement>();
   private gearButton!: HTMLElement;
@@ -343,7 +347,8 @@ export class HudManager {
     const { ship, planet, station } = snapshot;
     this.navball.render(ship, planet, station);
     this.main.setLevel(ship.throttle);
-    this.vtol.setLevel(ship.vtolThrottle);
+    this.sub.setLevel(subEngineLevel(ship));
+    setData(this.sub.root, 'retro', String(ship.retroBrake));
     this.fuel.setLevel(ship.fuel);
     this.heat.setLevel(ship.reentryHeat);
     this.updateReticle(snapshot);
@@ -393,7 +398,7 @@ export class HudManager {
     this.mapButton = this.keyButton(nav, 'GALAXY MAP', 'M', 'Open the galaxy map', () => this.actions.onToggleGalaxyMap());
     this.mapButton.classList.add('ah-btn--primary');
     this.cameraButton = this.keyButton(nav, 'CAM: CHASE', 'C', 'Switch camera', () => this.actions.onCycleCamera());
-    this.orbitButton = this.keyButton(nav, 'QUICK ORBIT', 'O', 'Place the ship in a safe orbit', () => this.actions.onQuickOrbit());
+    this.orbitButton = this.keyButton(nav, 'ORBIT BURN', 'O', 'Fly an automated orbital insertion burn', () => this.actions.onQuickOrbit());
     this.resetButton = button('ah-btn', nav, 'LANDPAD RESET', 'Return the ship to the landing pad', () =>
       this.actions.onResetSurface()
     );
@@ -512,7 +517,8 @@ export class HudManager {
 
     const gauges = el('div', 'ah-gauges', deck);
     this.main = new Gauge(gauges, 'MAIN', 'main', true);
-    this.vtol = new Gauge(gauges, 'VTOL', 'vtol', true);
+    this.sub = new Gauge(gauges, 'SUB', 'sub', true);
+    this.sub.root.title = 'Sub-engines (360° VTOL / Reverse Brake)';
     this.fuel = new Gauge(gauges, 'FUEL', 'fuel', true);
 
     deck.appendChild(this.navball.element);
@@ -596,7 +602,7 @@ export class HudManager {
     }
 
     setText(this.mapButton.firstElementChild as HTMLElement, compact ? 'MAP' : 'GALAXY MAP');
-    setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'QUICK ORBIT');
+    setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'ORBIT BURN');
     setText(this.resetButton, compact ? 'RESET' : 'LANDPAD RESET');
     this.lastTextUpdate = -Infinity;
   };
@@ -625,6 +631,11 @@ export class HudManager {
     setText(this.cameraButton.firstElementChild as HTMLElement, compact ? 'CAM' : `CAM: ${camera}`);
     const jumping = jump.phase !== 'IDLE';
     this.orbitButton.disabled = jumping;
+    setPressed(this.orbitButton, ship.orbitAssist);
+    setText(
+      this.orbitButton.firstElementChild as HTMLElement,
+      ship.orbitAssist ? (compact ? 'BURN…' : 'ORBITING…') : compact ? 'ORBIT' : 'ORBIT BURN'
+    );
     this.resetButton.disabled = jumping || !planet.landable;
     setText(this.muteButton, compact ? (audioMuted ? 'MUTED' : 'AUDIO') : audioMuted ? 'AUDIO OFF' : 'AUDIO ON');
     setPressed(this.muteButton, !audioMuted);
@@ -694,7 +705,7 @@ export class HudManager {
   private updateDeck({ ship, planet, jump }: GameSnapshot): void {
     const percent = (v: number): string => `${Math.round(clamp01(v) * 100)}%`;
     this.main.setLabel(percent(ship.throttle));
-    this.vtol.setLabel(percent(ship.vtolThrottle));
+    this.sub.setLabel(percent(subEngineLevel(ship)));
     this.fuel.setLabel(percent(ship.fuel), ship.fuel < 0.1 ? 'bad' : ship.fuel < 0.25 ? 'warn' : '');
 
     for (const [mode, node] of this.sasButtons) setPressed(node, mode === ship.sasMode);
@@ -849,6 +860,11 @@ const STEEP_GROUND_AGL_M = 250;
 /** Within this distance the docking bar shows even without the docking computer. */
 const DOCKING_RANGE_M = 4_500;
 
+/** Output of the rotating sub-engines, whichever way they point. */
+function subEngineLevel(ship: ShipState): number {
+  return Math.max(ship.vtolThrottle, ship.subEngineThrottle);
+}
+
 function limitTone(value: number, caution: number, danger: number): Tone {
   return value > danger ? 'bad' : value >= caution ? 'warn' : 'good';
 }
@@ -927,6 +943,19 @@ function flightPrompt(
   }
   if (ship.fuel <= 0) return [`Propellant exhausted. ${outOfFuel}`, 'bad'];
   if (ship.reentryHeat > 0.65) return ['High reentry heat. Reduce speed or raise your periapsis', 'bad'];
+
+  if (ship.orbitAssist) {
+    const cancel = touch ? 'tap ORBIT' : 'press O';
+    const stageText =
+      ship.orbitStage === 'LAUNCH'
+        ? 'Orbit Maneuver 1/4 · Ascent burn — climbing off the pad'
+        : ship.orbitStage === 'GRAVITY_TURN'
+          ? 'Orbit Maneuver 2/4 · Gravity turn — accelerating toward horizon'
+          : ship.orbitStage === 'COAST_AP'
+            ? 'Orbit Maneuver 3/4 · Coasting to apoapsis for circularization'
+            : 'Orbit Maneuver 4/4 · Circularization burn — locking stable orbit';
+    return [`${stageText} (${cancel} or throttle to override)`, 'ready'];
+  }
 
   if (ship.autoLandAssist) {
     const stageText =

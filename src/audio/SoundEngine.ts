@@ -195,7 +195,7 @@ export class SoundEngine {
     const t = this.ctx.currentTime;
 
     const mainT = ship.fuel > 0 ? ship.throttle : 0;
-    const vtolT = ship.fuel > 0 ? ship.vtolThrottle : 0;
+    const vtolT = ship.fuel > 0 ? Math.max(ship.vtolThrottle, ship.subEngineThrottle || 0) : 0;
     const smokeBoost = 1 + (ship.takeoffSmokeIntensity || 0) * 0.72;
 
     if (this.mainNoiseGain && this.mainFilter && this.mainSubGain && this.mainSubOsc) {

@@ -582,13 +582,20 @@ const ENGINE_POSITIONS: readonly Point2[] = [
   [0.86, AFT_Y - 0.72],
   [-0.86, AFT_Y - 0.72],
 ];
-const VTOL_POSITIONS: readonly Point2[] = [
-  [3.15, -1.2],
-  [-3.15, -1.2],
-  [3.15, 2.05],
-  [-3.15, 2.05],
-];
-const VTOL_EXIT_Y = -1.72;
+/**
+ * Gimbal centres of the four vectoring sub-engines, mirrored to port. The aft pair sits
+ * further outboard, so its reverse exhaust passes outside the forward nacelles.
+ */
+const SUB_ENGINE_MOUNTS = [
+  { pos: [4.72, -0.1, -1.9], root: [3.2, -0.04, -1.72], front: true },
+  { pos: [5.45, -0.05, 2.35], root: [3.5, -0.02, 2.1], front: false },
+] as const satisfies ReadonlyArray<{ pos: Triple; root: Triple; front: boolean }>;
+/** Distance from the gimbal axis to the nozzle lip; nothing on a nacelle reaches further out. */
+const SUB_ENGINE_REACH = 1.14;
+/** Half-width of a nacelle along its gimbal axis. */
+const SUB_ENGINE_HALF_WIDTH = 0.38;
+/** Differential pitch trim of the front against the rear pair at full pitch command (rad). */
+const SUB_ENGINE_TRIM = 0.14;
 const BELLY_Y = -1.25;
 
 /** Height of the ankle joint above the bottom face of the footpad. */
@@ -623,6 +630,16 @@ interface RcsJet {
   plume: Plume;
   /** Unit torque this jet applies to the ship, compared against the commanded torque. */
   torque: THREE.Vector3;
+}
+
+interface SubEngine {
+  /** rotation.x is the gimbal angle; nozzle and exhaust run along the pivot's +Z. */
+  pivot: THREE.Group;
+  front: boolean;
+  outer: Plume;
+  mid: Plume;
+  core: Plume;
+  halo: THREE.Sprite;
 }
 
 /** Photovoltaic blade face: 4 x 12 indigo cells, contact fingers and gold busbars. */
@@ -705,9 +722,22 @@ export class ShipRenderer {
   private readonly coilMat: THREE.MeshStandardMaterial;
   private readonly engineLight = new THREE.PointLight(0x66dcff, 0, 46, 1.8);
 
-  private readonly vtolPlumes: Array<{ outer: Plume; core: Plume; halo: THREE.Sprite }> = [];
-  private readonly vtolThroatMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
-  private readonly vtolLight = new THREE.PointLight(0x9fdcff, 0, 34, 1.8);
+  private readonly subEngines: SubEngine[] = [];
+  private readonly subThroatMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  private readonly subCoilMat: THREE.MeshStandardMaterial;
+  private readonly gimbalMat: THREE.MeshStandardMaterial;
+  private readonly subLight = new THREE.PointLight(0x9fdcff, 0, 34, 1.8);
+  /** Shared by the exhausts of all four sub-engines and tinted while they brake */
+  private readonly subColors = {
+    outerHot: new THREE.Color(),
+    outerCool: new THREE.Color(),
+    midHot: new THREE.Color(),
+    midCool: new THREE.Color(),
+    coreCool: new THREE.Color(),
+  };
+  private subTrim = 0;
+  /** 0..1 smoothed reverse-braking tint */
+  private subRetro = 0;
 
   private readonly rcsJets: RcsJet[] = [];
   private readonly gearLegs: GearLeg[] = [];
@@ -770,6 +800,8 @@ export class ShipRenderer {
 
     this.mats = this.createMaterials();
     this.coilMat = this.mats.cyan.clone();
+    this.subCoilMat = this.mats.cyan.clone();
+    this.gimbalMat = this.mats.cyan.clone();
     this.ringCoilMat = this.mats.cyan.clone();
     this.solarTrimMat = this.mats.cyan.clone();
     this.plumeGeometry = new THREE.CylinderGeometry(1, 1, 1, 28, 28, true);
@@ -782,7 +814,7 @@ export class ShipRenderer {
     this.buildDorsalSystems(batch);
     this.buildAftBlock(batch);
     this.buildSolarArray(batch);
-    this.buildVtolPods(batch);
+    this.buildSubEngines(batch);
     this.buildLandingGear(batch);
     this.buildRcs(batch);
     this.buildLamps(batch);
@@ -800,8 +832,7 @@ export class ShipRenderer {
     this.ringHalo = this.glow(0x5fd8ff, 9, [0, AFT_Y, RING_Z + 0.2]);
 
     this.engineLight.position.set(0, AFT_Y, ENGINE_EXIT_Z + 1.5);
-    this.vtolLight.position.set(0, VTOL_EXIT_Y - 0.55, 0.4);
-    this.hull.add(this.engineLight, this.vtolLight);
+    this.hull.add(this.engineLight, this.subLight);
 
     this.floodBeam = this.plume({ hot: new THREE.Color(1, 0.9, 0.7), cool: new THREE.Color(0.7, 0.6, 0.45), tip: 5.5, soft: 1.6, fall: 1.7 }, 40);
     this.floodBeam.mesh.position.set(0, BELLY_Y - 0.12, -1.0);
@@ -836,14 +867,14 @@ export class ShipRenderer {
     this.spin.value = (this.spin.value + dt * (0.45 + jumpLevel * 24)) % (TAU * 100);
 
     const throttle = clamp(ship.throttle, 0, 1);
-    const vtol = clamp(ship.vtolThrottle, 0, 1);
+    const sub = clamp(ship.subEngineThrottle, 0, 1);
     const flood = ship.gearDeployed && ship.altitudeAGL < 180 ? 1 : 0;
     // Brighten with height so the pool of light stays readable all the way up to 180 m.
     const floodIntensity = flood * (26 + 1.1 * Math.pow(clamp(ship.altitudeAGL, 0, 180), 1.4));
 
     if (cockpit) {
       this.cockpitFloodlight.intensity = floodIntensity;
-      this.updateCockpit(ship, throttle, vtol, jumpLevel, elapsedTime);
+      this.updateCockpit(ship, throttle, Math.max(sub, clamp(ship.vtolThrottle, 0, 1)), jumpLevel, elapsedTime);
       return;
     }
     this.cockpitGroup.position.set(0, 0, 0);
@@ -853,7 +884,8 @@ export class ShipRenderer {
     this.floodBeam.set(flood * 0.07, 7, 0.16);
     this.floodLensMat.color.setRGB(3 * flood + 0.05, 2.7 * flood + 0.05, 2 * flood + 0.05);
 
-    this.updateEngines(throttle, vtol, jumpLevel, elapsedTime);
+    this.updateEngines(throttle, jumpLevel, elapsedTime);
+    this.updateSubEngines(ship, sub, elapsedTime, dt);
     this.updateRcs(ship.rcsThrust, elapsedTime);
     this.updateGear(clamp(ship.gearProgress, 0, 1));
     this.updateShockwave(ship);
@@ -884,7 +916,7 @@ export class ShipRenderer {
     return Math.max(jump.phase === 'JUMPING' ? 1 : 1 - p, clamp(jump.tunnelIntensity, 0, 1));
   }
 
-  private updateEngines(throttle: number, vtol: number, jump: number, t: number): void {
+  private updateEngines(throttle: number, jump: number, t: number): void {
     const drive = Math.max(throttle, jump * 0.85);
     this.enginePlumes.forEach((e, i) => {
       const flicker = 0.93 + 0.05 * Math.sin(t * 43 + i * 1.9) + 0.03 * Math.sin(t * 91 + i * 4.1);
@@ -901,18 +933,53 @@ export class ShipRenderer {
     this.coilMat.emissiveIntensity = 0.8 + drive * 1.7;
     this.engineLight.intensity = 1.2 + drive * 13 + jump * 22;
     this.engineLight.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.7);
+  }
 
-    this.vtolPlumes.forEach((e, i) => {
-      const flicker = 0.92 + 0.08 * Math.sin(t * 51 + i * 2.3);
-      const on = smoothstep(vtol, 0.005, 0.1);
-      const len = (0.7 + vtol * 2.9) * flicker;
-      e.outer.set(on * (0.16 + vtol * 0.28), len, 0.34);
-      e.core.set(on * (0.3 + vtol * 0.55), len * 0.62, 0.17);
-      e.halo.material.opacity = vtol * 0.2 * flicker;
+  /** Swivels the four nacelles and drives their exhaust, which turns amber while braking. */
+  private updateSubEngines(ship: ShipState, power: number, t: number, dt: number): void {
+    const angle = ship.subEngineAngle;
+    // At full thrust all four line up exactly with the commanded direction.
+    const trim = clamp(ship.rcsThrust.x, -1, 1) * SUB_ENGINE_TRIM * (1 - power);
+    this.subTrim += (trim - this.subTrim) * (1 - Math.exp(-dt * 9));
+    this.subRetro += ((ship.retroBrake ? 1 : 0) - this.subRetro) * (1 - Math.exp(-dt * 7));
+    const retro = this.subRetro;
+
+    const c = this.subColors;
+    c.outerHot.setRGB(lerp(0.6, 2.3, retro), lerp(1.55, 1.15, retro), lerp(2.3, 0.5, retro));
+    c.outerCool.setRGB(lerp(0.1, 1.5, retro), lerp(0.4, 0.42, retro), lerp(1.4, 0.06, retro));
+    c.midHot.setRGB(lerp(1.1, 0.9, retro), lerp(2.1, 1.9, retro), lerp(2.6, 2.3, retro));
+    c.midCool.setRGB(lerp(0.18, 1.3, retro), lerp(0.75, 0.8, retro), lerp(1.9, 0.7, retro));
+    c.coreCool.setRGB(lerp(0.85, 1.1, retro), lerp(1.65, 1.8, retro), lerp(2.5, 2.2, retro));
+
+    const on = smoothstep(power, 0.005, 0.1);
+    this.subEngines.forEach((e, i) => {
+      const a = angle + (e.front ? this.subTrim : -this.subTrim);
+      e.pivot.rotation.x = a;
+      const flicker = 0.93 + 0.05 * Math.sin(t * 51 + i * 2.3) + 0.03 * Math.sin(t * 97 + i * 4.7);
+      let length = (0.8 + power * 3.4) * flicker;
+      // Firing aft, stop short of the rear pylon or of the deployed solar wings.
+      const aftStop = e.front ? 2.0 : ship.solarPanelProgress > 0.02 ? SOLAR_Z - 0.3 : Infinity;
+      const aft = Math.cos(a);
+      if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / aft - SUB_ENGINE_REACH);
+      e.outer.set(on * (0.14 + power * 0.26), length, 0.3 + power * 0.05);
+      e.mid.set(on * (0.16 + power * 0.28), length * 0.7, 0.22);
+      e.core.set(on * (0.3 + power * 0.6) * flicker, length * 0.72, 0.13);
+      e.halo.material.opacity = on * (0.05 + power * 0.2) * flicker;
+      e.halo.material.color.setRGB(lerp(0.4, 1, retro), lerp(0.85, 0.68, retro), lerp(1, 0.32, retro));
+      e.halo.scale.setScalar(1 + power * 1.1);
     });
-    const vt = 0.12 + vtol * 1.8;
-    this.vtolThroatMat.color.setRGB(0.5 * vt, 0.85 * vt, 1.15 * vt);
-    this.vtolLight.intensity = vtol * 20;
+
+    // The nozzles keep a faint pilot glow and light up warm at the first whiff of thrust.
+    const lit = smoothstep(power, 0.02, 0.12);
+    const throat = 0.1 + lit * (0.55 + power * 1.4);
+    this.subThroatMat.color.setRGB(lerp(0.55, 1.6, retro) * throat, lerp(0.9, 0.85, retro) * throat, lerp(1.15, 0.45, retro) * throat);
+    this.subCoilMat.emissive.setRGB(lerp(0.22, 1, retro), lerp(0.86, 0.56, retro), lerp(1, 0.16, retro));
+    this.subCoilMat.emissiveIntensity = 0.35 + lit * (0.9 + power * 1.6);
+    this.gimbalMat.emissiveIntensity = 1.5 + 0.3 * Math.sin(t * 2.1) + power * 1.2;
+    this.subLight.intensity = power * 20;
+    this.subLight.color.setRGB(lerp(0.35, 1, retro), lerp(0.72, 0.55, retro), lerp(1, 0.22, retro));
+    // Outside the hull on whichever side the exhaust leaves
+    this.subLight.position.set(0, -Math.sin(angle) * 2.6, 0.2 + Math.cos(angle) * 7.4);
   }
 
   private updateRcs(command: Vec3, t: number): void {
@@ -1128,9 +1195,9 @@ export class ShipRenderer {
     };
   }
 
-  private plume(style: PlumeStyle, seed: number): Plume {
+  private plume(style: PlumeStyle, seed: number, parent: THREE.Object3D = this.hull): Plume {
     const p = new Plume(this.plumeGeometry, style, this.time, seed);
-    this.hull.add(p.mesh);
+    parent.add(p.mesh);
     return p;
   }
 
@@ -1742,33 +1809,137 @@ export class ShipRenderer {
     this.solarBlades.push(cellMesh);
   }
 
-  private buildVtolPods(batch: PartBatch): void {
-    const { armor, mech, metal } = this.mats;
-    VTOL_POSITIONS.forEach(([x, z], i) => {
-      batch.add(armor, new THREE.CylinderGeometry(0.66, 0.6, 0.5, 8), { rot: [0, Math.PI / 8, 0], pos: [x, -0.72, z], tint: TINT.slate });
-      batch.add(mech, new THREE.CylinderGeometry(0.52, 0.48, 0.34, 8), { rot: [0, Math.PI / 8, 0], pos: [x, -1.12, z], tint: TINT.steel });
-      const bell = new THREE.LatheGeometry(
-        [[0.2, -1.3], [0.29, -1.44], [0.37, -1.6], [0.385, VTOL_EXIT_Y], [0.43, VTOL_EXIT_Y], [0.42, -1.56], [0.36, -1.36], [0.36, -1.2]].map(([r, y]) => new THREE.Vector2(r, y)),
-        24
-      );
-      batch.add(metal, bell, { smooth: true, pos: [x, 0, z], tint: 0x8a8079 });
-      for (let k = 0; k < 4; k++) {
-        const a = (k * TAU) / 4 + Math.PI / 4;
-        batch.pipe(metal, v3(x + Math.cos(a) * 0.5, -0.95, z + Math.sin(a) * 0.5), v3(x + Math.cos(a) * 0.42, -1.5, z + Math.sin(a) * 0.42), 0.035, { tint: TINT.steel });
-      }
-      const throat = new THREE.Mesh(new THREE.CircleGeometry(0.24, 20), this.vtolThroatMat);
-      throat.rotation.x = Math.PI / 2;
-      throat.position.set(x, -1.36, z);
-      this.hull.add(throat);
+  /** Four nacelles on outrigger pylons; each turns through 360 degrees about its own X axis. */
+  private buildSubEngines(batch: PartBatch): void {
+    const nacelle = new THREE.Group();
+    this.buildNacelle(nacelle);
+    const throatGeometry = new THREE.CircleGeometry(0.17, 20);
 
-      const outer = this.plume({ hot: new THREE.Color(0.8, 1.6, 2.3), cool: new THREE.Color(0.14, 0.45, 1.4), tip: 0.5, bulge: 0.15, soft: 1.6, fall: 1.7 }, i + 31);
-      const core = this.plume({ hot: new THREE.Color(2.4, 2.8, 3.1), cool: new THREE.Color(0.8, 1.6, 2.5), tip: 0.25, soft: 0.9, fall: 1.2, diamonds: 4 }, i + 37);
-      for (const p of [outer, core]) {
-        p.mesh.position.set(x, p === outer ? VTOL_EXIT_Y + 0.05 : -1.42, z);
-        p.setDirection(v3(0, -1, 0));
+    let seed = 31;
+    for (const { pos, root, front } of SUB_ENGINE_MOUNTS) {
+      this.buildOutrigger(batch, new THREE.Vector3(...pos), new THREE.Vector3(...root));
+      for (const side of [1, -1]) {
+        const pivot = new THREE.Group();
+        pivot.name = `SubEngine${front ? 'Front' : 'Rear'}${side > 0 ? 'Starboard' : 'Port'}`;
+        pivot.position.set(pos[0] * side, pos[1], pos[2]);
+        this.hull.add(pivot);
+        // The nacelle is symmetric, so all four share the same geometry.
+        for (const part of nacelle.children) pivot.add(part.clone());
+        const throat = new THREE.Mesh(throatGeometry, this.subThroatMat);
+        throat.position.z = 0.62;
+        pivot.add(throat);
+
+        const c = this.subColors;
+        const outer = this.plume({ hot: c.outerHot, cool: c.outerCool, tip: 0.35, bulge: 0.2, soft: 1.7, fall: 1.5 }, seed++, pivot);
+        const mid = this.plume({ hot: c.midHot, cool: c.midCool, tip: 0.15, soft: 1.3, fall: 1.4 }, seed++, pivot);
+        const core = this.plume({ hot: new THREE.Color(2.5, 2.8, 3), cool: c.coreCool, tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 }, seed++, pivot);
+        for (const p of [outer, mid, core]) {
+          p.mesh.position.z = p === outer ? SUB_ENGINE_REACH - 0.06 : 0.66;
+          p.setDirection(v3(0, 0, 1));
+        }
+        const halo = this.glow(0x9fe4ff, 1, [0, 0, SUB_ENGINE_REACH + 0.06], pivot);
+        this.subEngines.push({ pivot, front, outer, mid, core, halo });
       }
-      this.vtolPlumes.push({ outer, core, halo: this.glow(0x9fe4ff, 1.5, [x, VTOL_EXIT_Y - 0.08, z]) });
-    });
+    }
+  }
+
+  /** Fixed half of a sub-engine mount: armored pylon, bracing, hydraulics and gimbal collar. */
+  private buildOutrigger(batch: PartBatch, pivot: THREE.Vector3, root: THREE.Vector3): void {
+    const { armor, mech, metal, chrome } = this.mats;
+    const m: PartOptions = { mirror: true };
+    const inboard = pivot.x - SUB_ENGINE_HALF_WIDTH;
+    const collar = v3(inboard - 0.2, pivot.y, pivot.z);
+    const at = (f: number, dy: number, dz: number): THREE.Vector3 => root.clone().lerp(collar, f).add(v3(0, dy, dz));
+
+    // Main spar with a raised armor sleeve, and a lower strut carrying the lift loads.
+    batch.beam(mech, root, collar, 0.22, 0.44, { ...m, tint: TINT.slate });
+    batch.beam(armor, at(0.42, 0.02, 0), at(0.86, 0.02, 0), 0.32, 0.54, { ...m, tint: TINT.bone });
+    batch.beam(armor, at(0.58, 0.03, 0), at(0.7, 0.03, 0), 0.34, 0.56, { ...m, tint: TINT.orange });
+    batch.beam(armor, at(0.1, -0.46, 0), at(0.93, -0.17, 0), 0.13, 0.26, { ...m, tint: TINT.steel });
+    // Twin hydraulic rams and a coolant line
+    for (const dz of [-0.33, 0.33]) {
+      batch.pipe(metal, at(0.2, 0.04, dz), at(0.66, 0.02, dz), 0.055, { ...m, tint: TINT.slate });
+      batch.pipe(chrome, at(0.6, 0.02, dz), at(0.99, 0, dz * 0.7), 0.03, { ...m, tint: TINT.white });
+    }
+    batch.pipe(metal, at(0.1, 0.17, 0.12), at(0.98, 0.2, 0.12), 0.028, { ...m, tint: TINT.bronze });
+
+    // Rotary collar around the gimbal axis, ringed by actuator lights
+    const axial: PartOptions = { ...m, rot: [0, 0, -Math.PI / 2] };
+    batch.add(armor, new THREE.CylinderGeometry(0.31, 0.36, 0.22, 12), { ...axial, pos: [inboard - 0.25, pivot.y, pivot.z], tint: TINT.steel });
+    batch.add(mech, new THREE.CylinderGeometry(0.25, 0.25, 0.16, 16), { ...axial, pos: [inboard - 0.08, pivot.y, pivot.z], tint: TINT.slate });
+    const ring: PartOptions = { ...m, rot: [0, Math.PI / 2, 0], smooth: true };
+    batch.add(this.gimbalMat, new THREE.TorusGeometry(0.262, 0.024, 8, 32), { ...ring, pos: [inboard - 0.105, pivot.y, pivot.z] });
+    batch.add(metal, new THREE.TorusGeometry(0.262, 0.026, 8, 32), { ...ring, pos: [inboard - 0.05, pivot.y, pivot.z], tint: TINT.steel });
+    for (let k = 0; k < 8; k++) {
+      const a = ((k + 0.5) * TAU) / 8;
+      batch.box(k % 2 ? this.gimbalMat : mech, [0.1, 0.07, 0.07], {
+        ...m,
+        pos: [inboard - 0.25, pivot.y + Math.cos(a) * 0.34, pivot.z + Math.sin(a) * 0.34],
+        rot: [a, 0, 0],
+        tint: TINT.bronze,
+      });
+    }
+  }
+
+  /** Rotating half of a sub-engine, around the gimbal axis with its nozzle along +Z. */
+  private buildNacelle(parent: THREE.Object3D): void {
+    const { armor, mech, metal, vent, cyan } = this.mats;
+    const parts = new PartBatch(2);
+    // Eight-sided shells with flats facing up, down, inboard and outboard
+    const shell = (profile: ReadonlyArray<readonly [number, number]>): THREE.BufferGeometry => {
+      const g = latheZ(profile, 8);
+      g.rotateZ(Math.PI / 8);
+      return g;
+    };
+
+    // Dark inner body showing through the gaps between three armor shells
+    parts.add(mech, shell([[0.24, -0.74], [0.35, -0.6], [0.355, 0.4], [0.27, 0.56], [0.2, 0.56]]), { tint: TINT.dark });
+    parts.add(armor, shell([[0.2, -0.86], [0.27, -0.86], [0.375, -0.62], [0.4, -0.3], [0.34, -0.29]]), { tint: TINT.white });
+    parts.add(armor, shell([[0.34, -0.22], [0.41, -0.2], [0.41, 0.2], [0.34, 0.22]]), { tint: TINT.steel });
+    parts.add(armor, shell([[0.34, 0.27], [0.4, 0.28], [0.37, 0.46], [0.29, 0.55], [0.25, 0.55]]), { tint: TINT.bone });
+    parts.add(metal, shell([[0.34, -0.27], [0.385, -0.27], [0.385, -0.24], [0.34, -0.24]]), { tint: TINT.steel });
+
+    // Reactant intake in the nose
+    parts.add(metal, new THREE.TorusGeometry(0.225, 0.03, 8, 24), { pos: [0, 0, -0.86], smooth: true, tint: TINT.steel });
+    parts.add(mech, new THREE.CylinderGeometry(0.21, 0.21, 0.04, 16), { rot: [Math.PI / 2, 0, 0], pos: [0, 0, -0.79], tint: 0x14181d });
+    parts.add(cyan, new THREE.TorusGeometry(0.13, 0.012, 6, 24), { pos: [0, 0, -0.82] });
+    for (let k = 0; k < 6; k++) {
+      const a = (k * TAU) / 6;
+      parts.box(metal, [0.2, 0.022, 0.05], { pos: [Math.cos(a) * 0.11, Math.sin(a) * 0.11, -0.83], rot: [0, 0, a], tint: TINT.slate });
+    }
+
+    // Dorsal and ventral heat vents: glowing troughs behind dark louvres
+    for (const s of [1, -1]) {
+      parts.box(mech, [0.27, 0.07, 0.4], { pos: [0, s * 0.375, 0], tint: 0x1a1f25 });
+      parts.box(vent, [0.19, 0.02, 0.32], { pos: [0, s * 0.406, 0] });
+      for (let k = 0; k < 5; k++) {
+        parts.box(metal, [0.22, 0.045, 0.026], { pos: [0, s * 0.418, -0.13 + k * 0.065], rot: [s * 0.6, 0, 0], tint: TINT.dark });
+      }
+      parts.box(armor, [0.17, 0.04, 0.28], { pos: [0, s * 0.37, -0.45], rot: [s * -0.07, 0, 0], tint: TINT.orange });
+      // Trunnion caps on the gimbal axis, inboard and outboard
+      parts.add(metal, new THREE.CylinderGeometry(0.19, 0.21, 0.03, 16), { rot: [0, 0, s * -Math.PI / 2], pos: [s * 0.388, 0, 0], tint: TINT.steel });
+      parts.add(cyan, new THREE.TorusGeometry(0.13, 0.012, 6, 24), { rot: [0, Math.PI / 2, 0], pos: [s * 0.403, 0, 0] });
+    }
+
+    // Sculpted bell with cooling hoops, armored petals and glowing inner coils
+    const lip = SUB_ENGINE_REACH;
+    parts.add(
+      metal,
+      latheZ([[0.2, 0.52], [0.24, 0.58], [0.23, 0.66], [0.28, 0.84], [0.325, 1.02], [0.335, lip - 0.01], [0.3, lip], [0.285, 1.0], [0.225, 0.8], [0.165, 0.64], [0.14, 0.6]], 28),
+      { smooth: true, tint: 0x8a8079 }
+    );
+    for (const [r, z] of [[0.265, 0.74], [0.312, 0.93]] as const) {
+      parts.add(armor, new THREE.TorusGeometry(r, 0.024, 6, 20), { pos: [0, 0, z], tint: TINT.slate });
+    }
+    for (let k = 0; k < 4; k++) {
+      const a = (k * TAU) / 4 + Math.PI / 4;
+      const quat = new THREE.Quaternion().setFromAxisAngle(v3(0, 0, 1), a - Math.PI / 2);
+      parts.box(armor, [0.2, 0.035, 0.42], { quat, pos: [Math.cos(a) * 0.335, Math.sin(a) * 0.335, 0.72], tint: k % 2 ? TINT.steel : TINT.bone });
+    }
+    for (const [r, z] of [[0.185, 0.69], [0.24, 0.86], [0.282, 1.02]] as const) {
+      parts.add(this.subCoilMat, new THREE.TorusGeometry(r, 0.011, 6, 28), { pos: [0, 0, z], smooth: true });
+    }
+    parts.build(parent);
   }
 
   private buildLandingGear(batch: PartBatch): void {
@@ -1959,8 +2130,8 @@ export class ShipRenderer {
       mat.side = THREE.FrontSide;
       this.shockGroup.add(new THREE.Mesh(g, mat));
     };
-    shell([5.2, 2.7, 8.5], 0);
-    shell([6.0, 3.5, 9.6], 1);
+    shell([6.5, 2.9, 8.5], 0);
+    shell([7.3, 3.7, 9.6], 1);
     this.shockGroup.visible = false;
     this.hull.add(this.shockGroup);
   }

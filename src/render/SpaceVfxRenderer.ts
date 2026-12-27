@@ -18,6 +18,12 @@ const SPARK_COUNT = 48;
 const WARP_RING_COUNT = 5;
 const CHARGE_FILAMENT_COUNT = 96;
 const CHARGE_RING_COUNT = 4;
+const REENTRY_SPARK_COUNT = 140;
+const REENTRY_HEAT_ON = 0.03;
+const REENTRY_SPARK_ON = 0.08;
+const BOW_SHOCK_RADIUS = 4.5;
+const BOW_SHOCK_LENGTH = 18;
+const BOW_SHOCK_LEAD = 4.2;
 const SUN_DISTANCE = 28_000_000;
 const STAR_RADIUS = 45_000_000;
 const NEBULA_RADIUS = 50_000_000;
@@ -270,6 +276,148 @@ void main() {
 }
 `;
 
+const PLASMA_NOISE = /* glsl */ `
+float hash(vec3 p) {
+  p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.23));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float noise(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x),
+        mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+        mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
+    f.z);
+}
+
+float fbm(vec3 p) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 5; i++) {
+    s += a * noise(p);
+    p *= 2.11;
+    a *= 0.5;
+  }
+  return s;
+}
+`;
+
+const BOW_SHOCK_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vUv = uv;
+  vNormal = normalize(normalMatrix * normal);
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  vView = -mvPosition.xyz;
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const BOW_SHOCK_FRAG = /* glsl */ `
+uniform float uTime;
+uniform float uHeat;
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+${PLASMA_NOISE}
+void main() {
+  float t = clamp(vUv.y, 0.0, 1.0);
+  float ang = vUv.x * 6.2831853;
+  vec3 flow = vec3(ang * 1.7, t * 5.4 - uTime * 4.6, uTime * 0.85 + t * 2.2);
+  float n = fbm(flow);
+  float n2 = fbm(flow * 2.35 + vec3(3.1, -uTime * 1.8, 1.7));
+  float turb = n * 0.62 + n2 * 0.38;
+  float stag = exp(-t * t * 22.0);
+  float shear = smoothstep(0.12, 0.95, t);
+  float flicker = 0.78 + 0.22 * sin(uTime * 19.0 + n * 14.0 + ang * 3.0);
+
+  vec3 whiteGold = vec3(2.72, 2.38, 1.78);
+  vec3 amber = vec3(2.28, 1.05, 0.22);
+  vec3 orange = vec3(1.95, 0.46, 0.08);
+  vec3 crimson = vec3(1.62, 0.14, 0.42);
+  vec3 violet = vec3(1.42, 0.28, 1.72);
+
+  vec3 col = mix(whiteGold, amber, smoothstep(0.0, 0.22, t));
+  col = mix(col, orange, smoothstep(0.18, 0.55, t));
+  col = mix(col, mix(crimson, violet, n2), smoothstep(0.48, 1.0, t));
+  col *= 0.72 + 0.58 * turb;
+  col += whiteGold * stag * (1.25 + 0.95 * uHeat);
+  col += mix(amber, violet, t) * shear * turb * 0.55;
+
+  vec3 nrm = normalize(vNormal);
+  vec3 view = normalize(vView);
+  float fres = pow(1.0 - abs(dot(nrm, view)), 1.55);
+  col += mix(amber, violet, t) * fres * (0.7 + 0.55 * uHeat);
+  col += whiteGold * fres * stag * 0.65;
+
+  float heat = pow(max(uHeat, 0.0), 0.52);
+  float body = 0.18 + stag * 0.82 + shear * (0.28 + 0.42 * turb) + fres * 0.38;
+  float alpha = heat * flicker * body * (0.55 + 0.45 * (1.0 - smoothstep(0.68, 1.0, t)));
+  alpha = clamp(alpha, 0.0, 1.0);
+  if (alpha < 0.012) discard;
+  vec3 hdr = col * (0.72 + heat * 1.45);
+  gl_FragColor = vec4(hdr, alpha);
+}
+`;
+
+const WAKE_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vUv = uv;
+  vNormal = normalize(normalMatrix * normal);
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  vView = -mvPosition.xyz;
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const WAKE_FRAG = /* glsl */ `
+uniform float uTime;
+uniform float uHeat;
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vView;
+${PLASMA_NOISE}
+void main() {
+  float along = clamp(vUv.y, 0.0, 1.0);
+  float ang = vUv.x * 6.2831853;
+  vec3 flow = vec3(ang * 2.4, along * 6.5 - uTime * 12.0, uTime * 1.6);
+  float n = fbm(flow);
+  float n2 = fbm(flow * 2.6 + vec3(1.4, -uTime * 3.2, 2.8));
+  float turb = n * 0.58 + n2 * 0.42;
+  float flicker = 0.74 + 0.26 * sin(uTime * 21.0 + n * 16.0 + along * 9.0);
+
+  vec3 gold = vec3(2.35, 1.42, 0.38);
+  vec3 orange = vec3(2.05, 0.62, 0.12);
+  vec3 crimson = vec3(1.55, 0.16, 0.38);
+  vec3 magenta = vec3(1.28, 0.12, 1.18);
+  vec3 col = mix(gold, orange, smoothstep(0.0, 0.28, along));
+  col = mix(col, crimson, smoothstep(0.22, 0.62, along));
+  col = mix(col, magenta, smoothstep(0.55, 1.0, along));
+  col *= 0.68 + 0.7 * turb;
+  col += gold * (1.0 - along) * (0.55 + 0.45 * n2);
+
+  float fres = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 1.35);
+  col += mix(orange, magenta, along) * fres * 0.7;
+
+  float heat = pow(max(uHeat, 0.0), 0.55);
+  float fade = (1.0 - along) * (1.0 - along * 0.35);
+  float alpha = heat * flicker * fade * (0.28 + 0.62 * turb + fres * 0.22);
+  alpha = clamp(alpha, 0.0, 1.0);
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col * (0.78 + heat * 1.35), alpha);
+}
+`;
+
 const PULSE_VERT = /* glsl */ `
 varying vec2 vUv;
 void main() {
@@ -459,6 +607,60 @@ function wrapAxis(v: number, half: number): number {
   return x - half;
 }
 
+function makeLatheShell(
+  segsU: number,
+  segsV: number,
+  sample: (t: number) => { radius: number; z: number }
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  for (let v = 0; v <= segsV; v++) {
+    const t = v / segsV;
+    const { radius, z } = sample(t);
+    for (let u = 0; u <= segsU; u++) {
+      const a = (u / segsU) * Math.PI * 2;
+      positions.push(Math.cos(a) * radius, Math.sin(a) * radius, z);
+      uvs.push(u / segsU, t);
+    }
+  }
+  const stride = segsU + 1;
+  for (let v = 0; v < segsV; v++) {
+    for (let u = 0; u < segsU; u++) {
+      const i = v * stride + u;
+      indices.push(i, i + stride, i + 1, i + 1, i + stride, i + stride + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function makeBowShockGeometry(): THREE.BufferGeometry {
+  return makeLatheShell(56, 36, (t) => {
+    const nose = Math.min(1, t / 0.22);
+    const skirt = Math.max(0, (t - 0.22) / 0.78);
+    const radius =
+      t < 0.22
+        ? BOW_SHOCK_RADIUS * 0.42 * Math.sin(nose * Math.PI * 0.5)
+        : BOW_SHOCK_RADIUS * (0.42 + 0.58 * Math.pow(skirt, 0.72));
+    const z = BOW_SHOCK_LEAD - t * BOW_SHOCK_LENGTH;
+    return { radius: Math.max(0.04, radius), z };
+  });
+}
+
+function makeWakeGeometry(): THREE.BufferGeometry {
+  return makeLatheShell(40, 28, (t) => {
+    const flare = Math.sin(Math.min(1, t * 1.15) * Math.PI);
+    const radius = 1.55 + t * 3.4 + flare * 1.85;
+    const taper = 1 - Math.pow(t, 1.65) * 0.62;
+    return { radius: radius * taper, z: -t };
+  });
+}
+
 function disposeTree(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -561,6 +763,22 @@ export class SpaceVfxRenderer {
   private equatorTickMat: THREE.LineBasicMaterial;
   private groundWash: THREE.Mesh;
   private groundWashMat: THREE.MeshBasicMaterial;
+  private reentryGroup: THREE.Group;
+  private bowShock: THREE.Mesh;
+  private bowShockUniforms: Record<string, THREE.IUniform>;
+  private plasmaWake: THREE.Mesh;
+  private plasmaWakeCore: THREE.Mesh;
+  private wakeUniforms: Record<string, THREE.IUniform>;
+  private wakeCoreUniforms: Record<string, THREE.IUniform>;
+  private reentryLight: THREE.PointLight;
+  private reentrySparks: THREE.LineSegments;
+  private reentrySparkGeom: THREE.BufferGeometry;
+  private reentrySparkPositions: Float32Array;
+  private reentrySparkColors: Float32Array;
+  private reentrySparkPhase: Float32Array;
+  private reentrySparkSeed: Float32Array;
+  private reentryFlow = new THREE.Vector3(0, 0, -1);
+  private tmpVel = new THREE.Vector3();
 
   constructor() {
     this.group = new THREE.Group();
@@ -1018,6 +1236,110 @@ export class SpaceVfxRenderer {
     this.groundWash.frustumCulled = false;
     this.groundWash.visible = false;
     this.group.add(this.groundWash);
+
+    this.reentryGroup = new THREE.Group();
+    this.reentryGroup.name = 'ReentryPlasma';
+    this.reentryGroup.frustumCulled = false;
+    this.reentryGroup.visible = false;
+
+    this.bowShockUniforms = {
+      uTime: { value: 0 },
+      uHeat: { value: 0 },
+    };
+    this.bowShock = new THREE.Mesh(
+      makeBowShockGeometry(),
+      new THREE.ShaderMaterial({
+        uniforms: this.bowShockUniforms,
+        vertexShader: BOW_SHOCK_VERT,
+        fragmentShader: BOW_SHOCK_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.bowShock.frustumCulled = false;
+    this.bowShock.renderOrder = 4;
+    this.reentryGroup.add(this.bowShock);
+
+    this.wakeUniforms = {
+      uTime: { value: 0 },
+      uHeat: { value: 0 },
+    };
+    this.wakeCoreUniforms = {
+      uTime: { value: 0 },
+      uHeat: { value: 0 },
+    };
+    const wakeMat = new THREE.ShaderMaterial({
+      uniforms: this.wakeUniforms,
+      vertexShader: WAKE_VERT,
+      fragmentShader: WAKE_FRAG,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    });
+    const wakeCoreMat = new THREE.ShaderMaterial({
+      uniforms: this.wakeCoreUniforms,
+      vertexShader: WAKE_VERT,
+      fragmentShader: WAKE_FRAG,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    });
+    this.plasmaWake = new THREE.Mesh(makeWakeGeometry(), wakeMat);
+    this.plasmaWake.frustumCulled = false;
+    this.plasmaWake.renderOrder = 3;
+    this.plasmaWakeCore = new THREE.Mesh(makeWakeGeometry(), wakeCoreMat);
+    this.plasmaWakeCore.frustumCulled = false;
+    this.plasmaWakeCore.renderOrder = 3;
+    this.reentryGroup.add(this.plasmaWake, this.plasmaWakeCore);
+
+    this.reentryLight = new THREE.PointLight(0xffb24a, 0, 72, 1.6);
+    this.reentryLight.castShadow = false;
+    this.reentryGroup.add(this.reentryLight);
+
+    this.reentrySparkPositions = new Float32Array(REENTRY_SPARK_COUNT * 2 * 3);
+    this.reentrySparkColors = new Float32Array(REENTRY_SPARK_COUNT * 2 * 3);
+    this.reentrySparkPhase = new Float32Array(REENTRY_SPARK_COUNT);
+    this.reentrySparkSeed = new Float32Array(REENTRY_SPARK_COUNT * 3);
+    for (let i = 0; i < REENTRY_SPARK_COUNT; i++) {
+      this.reentrySparkPhase[i] = Math.random();
+      this.reentrySparkSeed[i * 3] = Math.random() * Math.PI * 2;
+      this.reentrySparkSeed[i * 3 + 1] = 0.55 + Math.random() * 6.4;
+      this.reentrySparkSeed[i * 3 + 2] = Math.random();
+      const hot = Math.random();
+      const r = 1.45 + hot * 0.35;
+      const g = 0.72 + hot * 0.55;
+      const b = 0.28 + hot * 0.62;
+      const o = i * 6;
+      this.reentrySparkColors[o] = r;
+      this.reentrySparkColors[o + 1] = g;
+      this.reentrySparkColors[o + 2] = b;
+      this.reentrySparkColors[o + 3] = r * 1.15;
+      this.reentrySparkColors[o + 4] = g * 1.12;
+      this.reentrySparkColors[o + 5] = b * 1.05;
+    }
+    this.reentrySparkGeom = new THREE.BufferGeometry();
+    this.reentrySparkGeom.setAttribute('position', new THREE.BufferAttribute(this.reentrySparkPositions, 3));
+    this.reentrySparkGeom.setAttribute('color', new THREE.BufferAttribute(this.reentrySparkColors, 3));
+    this.reentrySparks = new THREE.LineSegments(
+      this.reentrySparkGeom,
+      new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+      })
+    );
+    this.reentrySparks.frustumCulled = false;
+    this.reentrySparks.renderOrder = 5;
+    this.reentrySparks.visible = false;
+    this.reentryGroup.add(this.reentrySparks);
+    this.group.add(this.reentryGroup);
   }
 
   setPlanet(planet: PlanetDef): void {
@@ -1076,6 +1398,7 @@ export class SpaceVfxRenderer {
     this.updateJump(ship, jump, cameraWorldPos, cameraMode, elapsedTime);
     this.updateDust(ship, cameraWorldPos, jump, dt);
     this.updatePlume(planet, ship, cameraWorldPos, jump, elapsedTime);
+    this.updateReentry(planet, ship, jump, cameraWorldPos, cameraMode, elapsedTime, dt);
   }
 
   dispose(): void {
@@ -1367,8 +1690,13 @@ export class SpaceVfxRenderer {
 
   private updateDust(ship: ShipState, cameraWorldPos: Vec3, jump: JumpState, dt: number): void {
     const jumping = jump.tunnelIntensity > 0.01;
-    this.dust.visible = !jumping;
-    if (jumping) return;
+    const engineBurning =
+      ship.throttle > 0.02 || ship.vtolThrottle > 0.02 || (ship.subEngineThrottle || 0) > 0.02;
+    // In vacuum space, show no white speed lines unless engines are actively burning
+    const inAir = ship.atmosphericDensity > 0.015 && ship.speed > 20;
+    const show = !jumping && (engineBurning || inAir);
+    this.dust.visible = show;
+    if (!show) return;
 
     const vx = ship.velocity.x;
     const vy = ship.velocity.y;
@@ -1379,9 +1707,12 @@ export class SpaceVfxRenderer {
     const dx = -vx * inv * stretch;
     const dy = -vy * inv * stretch;
     const dz = -vz * inv * stretch;
-    const atmo = THREE.MathUtils.clamp(ship.atmosphericDensity * 0.55, 0, 0.35);
+    const thrustFactor = engineBurning
+      ? THREE.MathUtils.clamp(Math.max(ship.throttle, ship.vtolThrottle, ship.subEngineThrottle || 0), 0.15, 1)
+      : 0;
+    const atmo = THREE.MathUtils.clamp(ship.atmosphericDensity * 0.45, 0, 0.28);
     const mat = this.dust.material as THREE.LineBasicMaterial;
-    mat.opacity = 0.16 + atmo + (speed > 25 ? 0.08 : 0);
+    mat.opacity = Math.max(thrustFactor * 0.22, atmo);
 
     for (let i = 0; i < DUST_COUNT; i++) {
       let wx = this.dustWorld[i * 3] - vx * dt;
@@ -1675,5 +2006,137 @@ export class SpaceVfxRenderer {
     const washScale = 1.6 + intensity * 4.6 + padBlend * 1.4;
     this.groundWash.scale.setScalar(washScale);
     this.groundWashMat.opacity = fade * (0.28 + intensity * 0.46);
+  }
+
+  private hideReentry(): void {
+    this.reentryGroup.visible = false;
+    this.reentrySparks.visible = false;
+    this.reentryLight.intensity = 0;
+    (this.reentrySparks.material as THREE.LineBasicMaterial).opacity = 0;
+  }
+
+  private updateReentry(
+    planet: PlanetDef,
+    ship: ShipState,
+    jump: JumpState,
+    cameraWorldPos: Vec3,
+    cameraMode: CameraMode,
+    elapsedTime: number,
+    dt: number
+  ): void {
+    const heat = THREE.MathUtils.clamp(ship.reentryHeat, 0, 1);
+    const active =
+      jump.tunnelIntensity <= 0.01 &&
+      planet.hasAtmosphere &&
+      heat > REENTRY_HEAT_ON &&
+      !ship.landed;
+    if (!active) {
+      this.hideReentry();
+      return;
+    }
+
+    const shipX = ship.position.x - cameraWorldPos.x;
+    const shipY = ship.position.y - cameraWorldPos.y;
+    const shipZ = ship.position.z - cameraWorldPos.z;
+    this.reentryGroup.position.set(shipX, shipY, shipZ);
+
+    this.tmpVel.set(ship.velocity.x, ship.velocity.y, ship.velocity.z);
+    const speed = this.tmpVel.length();
+    if (speed > 8) {
+      this.tmpVel.multiplyScalar(1 / speed);
+    } else {
+      this.tmpQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
+      this.tmpVel.set(0, 0, -1).applyQuaternion(this.tmpQuat);
+    }
+    if (!this.reentryGroup.visible || dt <= 1e-4) {
+      this.reentryFlow.copy(this.tmpVel);
+    } else {
+      const blend = 1 - Math.exp(-dt * 9.5);
+      this.reentryFlow.lerp(this.tmpVel, blend);
+    }
+    if (this.reentryFlow.lengthSq() < 1e-8) this.reentryFlow.copy(this.tmpVel);
+    this.reentryFlow.normalize();
+    this.reentryGroup.visible = true;
+
+    this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.reentryFlow);
+    this.bowShock.quaternion.copy(this.tmpQuat);
+    this.plasmaWake.quaternion.copy(this.tmpQuat);
+    this.plasmaWakeCore.quaternion.copy(this.tmpQuat);
+
+    const shockScale = 0.78 + heat * 0.62;
+    this.bowShock.scale.setScalar(shockScale);
+    this.bowShockUniforms.uTime.value = elapsedTime;
+    this.bowShockUniforms.uHeat.value = heat;
+
+    const wakeLen = 40 + heat * 45;
+    const wakeRad = 0.82 + heat * 0.55;
+    this.plasmaWake.scale.set(wakeRad, wakeRad, wakeLen);
+    this.plasmaWakeCore.scale.set(wakeRad * 0.48, wakeRad * 0.48, wakeLen * 0.78);
+    this.wakeUniforms.uTime.value = elapsedTime;
+    this.wakeUniforms.uHeat.value = heat;
+    this.wakeCoreUniforms.uTime.value = elapsedTime;
+    this.wakeCoreUniforms.uHeat.value = Math.min(1, heat * 1.18);
+
+    this.reentryLight.position.set(
+      this.reentryFlow.x * (3.4 + heat * 1.6),
+      this.reentryFlow.y * (3.4 + heat * 1.6),
+      this.reentryFlow.z * (3.4 + heat * 1.6)
+    );
+    this.reentryLight.intensity = 28 * heat;
+    this.reentryLight.distance = 48 + heat * 36;
+
+    const sparkOn = heat > REENTRY_SPARK_ON;
+    this.reentrySparks.visible = sparkOn;
+    const sparkMat = this.reentrySparks.material as THREE.LineBasicMaterial;
+    if (!sparkOn) {
+      sparkMat.opacity = 0;
+      return;
+    }
+
+    sparkMat.opacity = THREE.MathUtils.clamp(0.35 + heat * 0.7, 0.35, 1);
+    this.tmpRight.set(this.reentryFlow.y, -this.reentryFlow.x, 0);
+    if (this.tmpRight.lengthSq() < 1e-6) this.tmpRight.set(1, 0, 0);
+    this.tmpRight.normalize();
+    this.tmpUp.crossVectors(this.reentryFlow, this.tmpRight).normalize();
+    this.tmpRight.crossVectors(this.tmpUp, this.reentryFlow).normalize();
+
+    const cockpitBoost = cameraMode === 'COCKPIT' ? 1.35 : 1;
+    const travelSpeed = 1.55 + heat * 2.4;
+    const span = 16 + heat * 22;
+    const streak = (1.8 + heat * 4.6) * cockpitBoost;
+
+    for (let i = 0; i < REENTRY_SPARK_COUNT; i++) {
+      const phase = (this.reentrySparkPhase[i] + elapsedTime * travelSpeed * (0.72 + this.reentrySparkSeed[i * 3 + 2] * 0.7)) % 1;
+      const ang = this.reentrySparkSeed[i * 3] + elapsedTime * (2.4 + heat * 3.8) + i * 0.11;
+      const radial = this.reentrySparkSeed[i * 3 + 1] * (0.72 + heat * 0.55) * cockpitBoost;
+      const along = 7.5 - phase * span;
+      const wobble = Math.sin(elapsedTime * 14.0 + i) * 0.18 * heat;
+      const ox = this.tmpRight.x * Math.cos(ang) * radial + this.tmpUp.x * Math.sin(ang) * radial;
+      const oy = this.tmpRight.y * Math.cos(ang) * radial + this.tmpUp.y * Math.sin(ang) * radial;
+      const oz = this.tmpRight.z * Math.cos(ang) * radial + this.tmpUp.z * Math.sin(ang) * radial;
+      const px = ox + this.reentryFlow.x * (along + wobble);
+      const py = oy + this.reentryFlow.y * (along + wobble);
+      const pz = oz + this.reentryFlow.z * (along + wobble);
+      const qx = px - this.reentryFlow.x * streak;
+      const qy = py - this.reentryFlow.y * streak;
+      const qz = pz - this.reentryFlow.z * streak;
+      const o = i * 6;
+      this.reentrySparkPositions[o] = px;
+      this.reentrySparkPositions[o + 1] = py;
+      this.reentrySparkPositions[o + 2] = pz;
+      this.reentrySparkPositions[o + 3] = qx;
+      this.reentrySparkPositions[o + 4] = qy;
+      this.reentrySparkPositions[o + 5] = qz;
+      const fade = (1 - phase) * (0.55 + heat * 0.7);
+      const hot = 0.85 + this.reentrySparkSeed[i * 3 + 2] * 0.55;
+      this.reentrySparkColors[o] = (1.35 + hot * 0.4) * fade;
+      this.reentrySparkColors[o + 1] = (0.62 + hot * 0.55) * fade;
+      this.reentrySparkColors[o + 2] = (0.22 + hot * 0.55) * fade;
+      this.reentrySparkColors[o + 3] = (1.55 + hot * 0.35) * fade;
+      this.reentrySparkColors[o + 4] = (1.05 + hot * 0.4) * fade;
+      this.reentrySparkColors[o + 5] = (0.55 + hot * 0.5) * fade;
+    }
+    (this.reentrySparkGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    (this.reentrySparkGeom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
   }
 }

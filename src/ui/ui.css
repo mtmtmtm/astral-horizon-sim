@@ -510,6 +510,16 @@
 .ah-gauge--fuel {
   --bar: var(--emerald);
 }
+/* Reverse braking: the bar heats up toward amber, like the exhaust */
+.ah-gauge--sub[data-retro='true'] {
+  --bar: linear-gradient(to top, var(--ice), var(--amber) 65%);
+}
+.ah-gauge--sub[data-retro='true'] :is(.ah-label, .ah-value) {
+  color: var(--amber);
+}
+.ah-gauge--sub[data-retro='true'] .ah-gauge-track {
+  box-shadow: 0 0 10px rgba(255, 186, 73, 0.5);
+}
 .ah-gauge--vertical {
   flex-direction: column;
   gap: 0.35em;
@@ -961,6 +971,12 @@
   padding: 0.6em 0.9em;
   background: rgba(5, 12, 22, 0.94);
 }
+/* Two entries per row keep the open help above the thumb controls */
+@media (min-width: 660px) {
+  .ah-hud[data-layout='landscape'] .ah-legend-panel {
+    grid-template-columns: repeat(4, auto);
+  }
+}
 
 .ah-hud:not([data-layout='wide']) .ah-deck {
   bottom: max(8px, var(--safe-bottom));
@@ -1071,8 +1087,8 @@
     height: 25px;
   }
 }
-/* The throttle slider and the VTOL button already show these */
-.ah-hud[data-touch='true']:not([data-layout='wide']) :is(.ah-gauge--main, .ah-gauge--vtol) {
+/* The throttle slider and the VTOL and BRAKE buttons already show these */
+.ah-hud[data-touch='true']:not([data-layout='wide']) :is(.ah-gauge--main, .ah-gauge--sub) {
   display: none;
 }
 
@@ -1245,6 +1261,41 @@
 }
 .ah-touch-desc {
   height: 44px;
+}
+.ah-touch-brake {
+  height: 44px;
+  border-color: rgba(255, 186, 73, 0.55);
+  color: var(--amber);
+  /* Breaks after the arrow where the column is too narrow for one line */
+  white-space: normal;
+}
+.ah-touch-brake[data-held='true'] {
+  color: #1d1002;
+  background: linear-gradient(100deg, var(--ice), var(--amber) 60%);
+  box-shadow:
+    0 0 0 1px rgba(255, 226, 170, 0.7),
+    0 0 22px rgba(255, 186, 73, 0.65);
+}
+/* On short screens the column is taller than the throttle and grows upward */
+.ah-touch-vtol > .ah-touch-btn {
+  flex: none;
+}
+/* The smallest phones: every pixel beside the deck counts */
+@media (max-width: 340px) {
+  .ah-touch {
+    --stick: 96px;
+  }
+  .ah-touch-cluster--left {
+    left: max(4px, var(--safe-left));
+  }
+  .ah-touch-cluster--right {
+    right: max(4px, var(--safe-right));
+    gap: 4px;
+  }
+  .ah-touch-vtol {
+    width: 46px;
+    font-size: 10px;
+  }
 }
 
 .ah-touch-throttle {

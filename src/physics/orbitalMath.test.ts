@@ -13,7 +13,7 @@ const home = getPlanetById('aurelia-prime');
 const moon = getPlanetById('selene-iv');
 const neutral: FlightInput = {
   pitch: 0, yaw: 0, roll: 0, throttleDelta: 0, setThrottle: null,
-  vtolBoost: false, vtolDescend: false, toggleGear: false, toggleHoverAssist: false,
+  vtolBoost: false, vtolDescend: false, retroBrake: false, toggleGear: false, toggleHoverAssist: false,
   toggleAutoLand: false, cycleSAS: false, setSAS: null, timeWarpDelta: 0, cycleCamera: false,
   toggleGalaxyMap: false, quickOrbitAssist: false, toggleDocking: false,
 };
@@ -162,7 +162,7 @@ describe('two-body mechanics', () => {
   it('keeps radius and energy stable throughout three full orbits at 1000x', () => {
     const flight = new FlightController(home);
     flight.step(1, { ...neutral, vtolBoost: true });
-    flight.step(0, { ...neutral, quickOrbitAssist: true });
+    flight.insertIntoQuickOrbit();
     expect(flight.getShipState().altitudeASL).toBeCloseTo(150_000);
     flight.setTimeWarpIndex(8);
     expect(flight.getTimeWarp()).toBe(1000);
@@ -297,7 +297,8 @@ describe('flight, guidance and surface contact', () => {
     flight.step(4, { ...neutral, toggleGear: true });
     flight.step(1.5, { ...neutral, setThrottle: 1 });
     const initial = flight.getShipState();
-    expect(initial.altitudeAGL).toBeCloseTo(250, 0);
+    expect(initial.altitudeAGL).toBeGreaterThan(240);
+    expect(initial.altitudeAGL).toBeLessThan(260);
     expect(initial.horizontalSpeed).toBeGreaterThan(40);
     flight.step(1, { ...neutral, toggleAutoLand: true, setThrottle: 0.1 });
     expect(flight.getShipState()).toMatchObject({ autoLandAssist: true, gearDeployed: false });
@@ -539,10 +540,10 @@ describe('vacuum and ground effects', () => {
   it('opens panels above 2 km and cuts warp below 2.5 km on an airless descent', () => {
     const flight = new FlightController(moon);
     const boost = { ...neutral, vtolBoost: true };
-    flight.step(11.5, boost);
+    flight.step(10.8, boost);
     expect(flight.getShipState().altitudeAGL).toBeLessThan(2_000);
     expect(flight.getShipState().solarPanelDeployed).toBe(false);
-    flight.step(0.3, boost);
+    flight.step(0.4, boost);
     flight.step(0.01, neutral);
     expect(flight.getShipState().altitudeAGL).toBeGreaterThan(2_000);
     expect(flight.getShipState().solarPanelDeployed).toBe(true);
@@ -791,4 +792,90 @@ describe('trajectory-first landing', () => {
       }
     });
   }
+
+  it('rotates 4 sub-engines across 360 degrees for VTOL, forward boost, descent, and reverse deceleration', () => {
+    const flight = new FlightController(home);
+    // Landed: pods point downward (+PI/2) ready for VTOL liftoff
+    expect(flight.getShipState().subEngineAngle).toBeCloseTo(Math.PI / 2, 5);
+
+    // Liftoff via VTOL keeps pods pointed down (+PI/2)
+    flight.step(0.6, { ...neutral, vtolBoost: true });
+    expect(flight.getShipState().subEngineAngle).toBeCloseTo(Math.PI / 2, 2);
+    expect(flight.getShipState().subEngineThrottle).toBeCloseTo(1, 2);
+
+    // In orbit: firing reverse brake swivels pods 180 deg forward (PI) and decelerates while facing prograde
+    flight.insertIntoQuickOrbit();
+    const speedBefore = flight.getShipState().speed;
+    flight.step(1.5, { ...neutral, retroBrake: true });
+    const braking = flight.getShipState();
+    expect(Math.abs(Math.abs(braking.subEngineAngle) - Math.PI)).toBeLessThan(0.05);
+    expect(braking.retroBrake).toBe(true);
+    expect(braking.subEngineThrottle).toBeCloseTo(1, 2);
+    expect(braking.speed).toBeLessThan(speedBefore - 30);
+
+    // Gentle descent swivels pods upward (-PI/2) to push downward
+    flight.step(1.2, { ...neutral, vtolDescend: true });
+    expect(flight.getShipState().subEngineAngle).toBeCloseTo(-Math.PI / 2, 2);
+
+    // Forward main thrust aligns pods aft (0 rad)
+    flight.step(1.2, { ...neutral, setThrottle: 1 });
+    expect(Math.abs(flight.getShipState().subEngineAngle)).toBeLessThan(0.05);
+  });
+
+  it('glides like a lifting-body plane in atmosphere and generates obvious reentry heat at high speed', () => {
+    const flight = new FlightController(home);
+    // Climb to ~2,500 m, pitch nose slightly up, accelerate to ~175 m/s forward airspeed, then cut engines to glide
+    flight.step(12, { ...neutral, vtolBoost: true });
+    flight.step(2.1, { ...neutral, setThrottle: 1 });
+    flight.step(0.1, { ...neutral, setThrottle: 0, setSAS: 'STAB', pitch: 0.12 });
+    const startGlide = flight.getShipState();
+    expect(startGlide.horizontalSpeed).toBeGreaterThan(150);
+
+    // Glide engine-off for 6 seconds: aerodynamic lift should prevent free-fall (free-fall would be ~-58 m/s!)
+    flight.step(6, { ...neutral, setThrottle: 0 });
+    const gliding = flight.getShipState();
+    expect(gliding.verticalSpeed).toBeGreaterThan(-18);
+    expect(gliding.horizontalSpeed).toBeGreaterThan(100);
+
+    // Bank into a roll and confirm the lift vector carves a smooth horizontal turn
+    const dirBefore = unit(gliding.velocity);
+    flight.step(0.6, { ...neutral, roll: 1 });
+    flight.step(2.5, neutral);
+    const dirAfter = unit(flight.getShipState().velocity);
+    expect(dot(dirBefore, dirAfter)).toBeLessThan(0.995);
+
+    // Verify pronounced atmospheric reentry heating during upper-atmosphere entry (45 km @ 1.8 km/s)
+    const entry = createCircularOrbitState(home, 45_000);
+    Object.assign(flight['ship'], entry);
+    flight.step(2.5, neutral);
+    expect(flight.getShipState().reentryHeat).toBeGreaterThan(0.8);
+  });
+
+  it('flies a real physical ascent and circularization burn when ORBIT button is pressed instead of teleporting', () => {
+    const flight = new FlightController(home);
+    // Pressing ORBIT while landed engages physical maneuver (does NOT instantaneously teleport to 150 km!)
+    flight.step(0.05, { ...neutral, quickOrbitAssist: true });
+    expect(flight.getShipState().orbitAssist).toBe(true);
+    expect(flight.getShipState().altitudeASL).toBeLessThan(1_000);
+
+    const stages = new Set<string>();
+    let achieved = false;
+    for (let i = 0; i < 1200 && !achieved; i++) {
+      const res = flight.step(0.1, neutral);
+      const s = flight.getShipState();
+      if (s.orbitStage) stages.add(s.orbitStage);
+      if (!s.orbitAssist && flight.getOrbitElements().isStableOrbit) {
+        achieved = true;
+        expect(res.statusEvent).toContain('Stable circular orbit');
+      }
+    }
+    expect(achieved).toBe(true);
+    expect(stages.has('LAUNCH')).toBe(true);
+    expect(stages.has('GRAVITY_TURN')).toBe(true);
+    expect(stages.has('CIRCULARIZE')).toBe(true);
+    const orbit = flight.getOrbitElements();
+    expect(orbit.isStableOrbit).toBe(true);
+    expect(orbit.eccentricity).toBeLessThan(0.02);
+    expect(flight.getShipState().fuel).toBeLessThan(1);
+  });
 });

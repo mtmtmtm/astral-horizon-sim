@@ -9,6 +9,8 @@ export interface TouchFlightState {
   setThrottle: number | null;
   vtolBoost: boolean;
   vtolDescend: boolean;
+  /** Swivels the sub-engines forward to decelerate */
+  retroBrake: boolean;
 }
 
 export interface TouchControlsCallbacks {
@@ -33,7 +35,7 @@ function shapeAxis(v: number): number {
   return Math.sign(v) * Math.min(1, (magnitude - DEADZONE) / (1 - DEADZONE));
 }
 
-/** On-screen flight controls: attitude stick and roll left, throttle and VTOL right. */
+/** On-screen flight controls: attitude stick and roll left, throttle, VTOL and reverse brake right. */
 export class TouchControls {
   readonly element: HTMLElement;
   private readonly listeners = new AbortController();
@@ -51,6 +53,7 @@ export class TouchControls {
   private rollRight!: () => boolean;
   private boost!: () => boolean;
   private descend!: () => boolean;
+  private brake!: () => boolean;
   private slider!: HTMLElement;
   private track!: HTMLElement;
   private readout!: HTMLElement;
@@ -108,6 +111,7 @@ export class TouchControls {
       setThrottle: this.pendingThrottle,
       vtolBoost: this.boost(),
       vtolDescend: this.descend(),
+      retroBrake: this.brake(),
     };
     this.pendingThrottle = null;
     return state;
@@ -163,6 +167,8 @@ export class TouchControls {
     const cluster = el('div', 'ah-touch-cluster ah-touch-cluster--right', this.element);
 
     const vtol = el('div', 'ah-touch-vtol', cluster);
+    // U+FE0E keeps iOS from drawing the arrow as an emoji
+    this.brake = this.holdButton(vtol, 'ah-touch-brake', '◀\uFE0E BRAKE', 'Reverse brake: hold to decelerate');
     this.boost = this.holdButton(vtol, 'ah-touch-lift', '▲', 'Vertical lift: hold to rise');
     const lift = vtol.lastElementChild as HTMLElement;
     el('span', '', lift, 'VTOL');

@@ -1,8 +1,8 @@
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type {
-  FlightInput, JumpState, LandingStage, NpcShipState, OrbitElements, OrbitPathSample, PlanetDef, Quat, SASMode,
-  ShipState, SpaceStationState, Vec3,
+  FlightInput, JumpState, LandingStage, NpcShipState, OrbitElements, OrbitPathSample, OrbitStage,
+  PlanetDef, Quat, SASMode, ShipState, SpaceStationState, Vec3,
 } from '../core/types.ts';
 import { getPlanetById } from '../data/galaxy.ts';
 import {
@@ -45,9 +45,10 @@ const density = (p: PlanetDef, altitude: number) => p.hasAtmosphere && altitude 
 function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolean): ShipState {
   return {
     ...(landed ? createLandedState(planet) : traffic.captureState()),
-    angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0, fuel: 1,
+    angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0,
+    subEngineAngle: landed ? Math.PI / 2 : 0, subEngineThrottle: 0, retroBrake: false, fuel: 1,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, hoverAssist: false, autoLandAssist: false,
-    landingStage: null, dockingAssist: false, dockingPhase: 'FREE',
+    landingStage: null, orbitAssist: false, orbitStage: null, dockingAssist: false, dockingPhase: 'FREE',
     solarPanelDeployed: false, solarPanelProgress: 0, solarPanelAngle: 0, takeoffSmokeIntensity: 0,
     sasMode: landed ? 'SURFACE_LEVEL' : 'STAB', landed,
     altitudeASL: 0, altitudeAGL: 0, verticalSpeed: 0, horizontalSpeed: 0, speed: 0,
@@ -130,6 +131,131 @@ function updateAttitude(
       ...scale(s.angularVelocity, Math.sin(halfAngle) / rate), w: Math.cos(halfAngle),
     });
   }
+}
+
+interface OrbitGuidance {
+  stage: OrbitStage;
+  targetOrientation: Quat;
+  throttle: number;
+  vtolBoost: boolean;
+  done: boolean;
+}
+
+/**
+ * Real physical orbital insertion & circularization maneuver computer:
+ * 1. LAUNCH: Fire VTOL + pitched main drive off the surface, retracting gear > 45 m.
+ * 2. GRAVITY_TURN: Progressive pitch-over burn until apoapsis reaches target orbit altitude.
+ * 3. COAST_AP: Engines off, coasting prograde to apoapsis.
+ * 4. CIRCULARIZE: Physical delta-v burn along (v_circular - v) until stable circular orbit is achieved.
+ */
+function orbitGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: number): OrbitGuidance {
+  const altASL = r - planet.radius;
+  const groundRadius = samplePlanetTerrain(planet, radial).collisionRadius;
+  const agl = Math.max(0, r - groundRadius - clearance(s));
+  const vVert = dot(s.velocity, radial);
+  const drift = add(s.velocity, scale(radial, -vVert));
+  const vHoriz = length(drift);
+  const nose = rotate(s.orientation, FORWARD);
+
+  const defaultAlt = Math.max(
+    planet.atmosphereHeight + 35_000,
+    planet.radius * P.CAPTURE_ORBIT_ALT_FACTOR
+  );
+  const orbit = computeOrbitElements(s.position, s.velocity, planet);
+
+  // Preserve launch azimuth / current orbital plane
+  let east: Vec3;
+  if (vHoriz > 12) {
+    east = unit(drift);
+  } else {
+    const noseHoriz = add(nose, scale(radial, -dot(nose, radial)));
+    const fallbackEast = cross(UP, radial);
+    east = length(noseHoriz) > 0.15
+      ? unit(noseHoriz)
+      : length(fallbackEast) > 1e-6 ? unit(fallbackEast) : FORWARD;
+  }
+
+  // Stage 4: Circularization burn (when already above atmosphere & near/above target altitude, or once past coast)
+  const readyToCircularize =
+    s.orbitStage === 'CIRCULARIZE' ||
+    (!s.landed && altASL >= defaultAlt * 0.88 && altASL > planet.atmosphereHeight) ||
+    (s.orbitStage === 'COAST_AP' && (vVert <= 8 || altASL >= defaultAlt * 0.91));
+
+  if (readyToCircularize && altASL > (planet.hasAtmosphere ? planet.atmosphereHeight : 1_500)) {
+    s.gearDeployed = false;
+    const vCirc = scale(east, Math.sqrt(planet.mu / r));
+    const dv = difference(vCirc, s.velocity);
+    const dvMag = length(dv);
+    if (dvMag <= 3.0 && orbit.isStableOrbit) {
+      return {
+        stage: 'CIRCULARIZE',
+        targetOrientation: facing(east, radial),
+        throttle: 0,
+        vtolBoost: false,
+        done: true,
+      };
+    }
+    const aim = unit(dv);
+    const target = Math.abs(dot(aim, radial)) > 0.99
+      ? multiply(align(nose, aim), s.orientation)
+      : facing(aim, radial);
+    const aligned = dot(nose, aim) > 0.86;
+    return {
+      stage: 'CIRCULARIZE',
+      targetOrientation: target,
+      throttle: aligned ? clamp(dvMag / 35, 0.14, 1) : 0,
+      vtolBoost: false,
+      done: false,
+    };
+  }
+
+  // Stage 1: Liftoff & initial vertical clearance
+  if (s.landed || agl < 900) {
+    if (agl > 45) s.gearDeployed = false;
+    const pitchRad = s.landed ? 0.55 : 1.15; // ~32° on pad -> ~66° climbing
+    const aim = unit(add(scale(east, Math.cos(pitchRad)), scale(radial, Math.sin(pitchRad))));
+    const mainReady = !s.landed && dot(nose, radial) > 0.45;
+    return {
+      stage: 'LAUNCH',
+      targetOrientation: facing(aim, radial),
+      throttle: mainReady ? 1 : 0,
+      vtolBoost: true,
+      done: false,
+    };
+  }
+
+  s.gearDeployed = false;
+
+  // Stage 3: Coast prograde up to apoapsis once AP has reached target orbit
+  if (orbit.isBound && orbit.apoapsisAltitude >= defaultAlt * 0.99 && altASL < defaultAlt * 0.91 && vVert > 4) {
+    const prograde = length(s.velocity) > 1 ? unit(s.velocity) : east;
+    const target = Math.abs(dot(prograde, radial)) > 0.99
+      ? multiply(align(nose, prograde), s.orientation)
+      : facing(prograde, radial);
+    return {
+      stage: 'COAST_AP',
+      targetOrientation: target,
+      throttle: 0,
+      vtolBoost: false,
+      done: false,
+    };
+  }
+
+  // Stage 2: Gravity turn ascent burn
+  const apFrac = orbit.isBound ? clamp(orbit.apoapsisAltitude / defaultAlt) : 1;
+  const altFrac = clamp(altASL / (defaultAlt * 0.65));
+  const progress = Math.max(apFrac * 0.85, altFrac);
+  const pitchRad = clamp((1 - progress) * 1.05, 0.04, 1.12);
+  const aim = unit(add(scale(east, Math.cos(pitchRad)), scale(radial, Math.sin(pitchRad))));
+  const aligned = dot(nose, aim) > 0.72;
+  const apMargin = orbit.isBound ? clamp((defaultAlt - orbit.apoapsisAltitude) / 18_000, 0.22, 1) : 0;
+  return {
+    stage: 'GRAVITY_TURN',
+    targetOrientation: facing(aim, radial),
+    throttle: aligned ? apMargin : 0,
+    vtolBoost: false,
+    done: false,
+  };
 }
 
 interface LandingGuidance {
@@ -282,20 +408,41 @@ function dockingGuidance(s: ShipState, station: StationPose, planet: PlanetDef, 
   return { thrust, target: facing(aim, outward) };
 }
 
+/** Shortest signed angle difference from `a` to `b` in [-PI, PI]. */
+function shortestAngleDelta(a: number, b: number): number {
+  let d = (b - a) % (2 * Math.PI);
+  if (d > Math.PI) d -= 2 * Math.PI;
+  if (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
+
+/**
+ * Computes propulsion from the aft main fusion drive plus the 4 outboard
+ * 360-degree pitch-gimbaled sub-engine nacelles (VTOL lift, reverse braking,
+ * ventral descent push, and forward boost assist).
+ */
 function propulsion(
-  s: ShipState, planet: PlanetDef, input: FlightInput, radial: Vec3, r: number, guidance?: LandingGuidance | null,
+  s: ShipState, planet: PlanetDef, input: FlightInput, radial: Vec3, r: number, dt: number,
+  guidance?: LandingGuidance | null,
 ) {
   if (s.fuel <= 0) {
-    s.throttle = s.vtolThrottle = 0;
+    s.throttle = s.vtolThrottle = s.subEngineThrottle = 0;
+    s.retroBrake = false;
     return zero();
   }
-  const main = scale(rotate(s.orientation, FORWARD), s.throttle * S.MAIN_ENGINE_ACCEL);
+  const forward = rotate(s.orientation, FORWARD);
   const up = rotate(s.orientation, UP);
+  const main = scale(forward, s.throttle * S.MAIN_ENGINE_ACCEL);
+
   let lift = input.vtolBoost ? S.VTOL_ACCEL : 0;
   let brake = zero();
+  let desiredAngle = s.landed ? Math.PI / 2 : 0;
+  let desiredSubThrust = 0;
+  let retroActive = false;
 
   const useAutoVtol = guidance && guidance.vtolTargetSpeed !== null;
   const useHover = !s.autoLandAssist && s.hoverAssist && !s.landed && r < planet.radius * 1.5;
+
   if (useAutoVtol || useHover) {
     const targetSpeed = useAutoVtol
       ? guidance.vtolTargetSpeed!
@@ -311,17 +458,110 @@ function propulsion(
       const demand = add(scale(drift, -2.5), scale(lateralLift, -1));
       brake = scale(demand, Math.min(1, S.LATERAL_BRAKE_ACCEL / (length(demand) || 1)));
     }
+    // Vector the 4 rotating pods slightly forward/back into the combined VTOL + lateral brake direction
+    const fwdBrake = dot(brake, forward);
+    desiredAngle = Math.atan2(Math.max(lift, 0.5), fwdBrake);
+    desiredSubThrust = Math.min(S.VTOL_ACCEL, Math.hypot(lift, fwdBrake));
+  } else if (input.retroBrake && !s.landed && !s.autoLandAssist) {
+    // Rotate all 4 sub-engines 180 degrees forward (-Z nozzles) for full reverse deceleration
+    retroActive = true;
+    desiredAngle = Math.PI;
+    desiredSubThrust = S.VTOL_ACCEL;
+    lift = 0;
+  } else if (input.vtolBoost) {
+    desiredAngle = Math.PI / 2;
+    desiredSubThrust = S.VTOL_ACCEL;
+  } else if (input.vtolDescend && !s.landed && !s.autoLandAssist) {
+    // Rotate all 4 sub-engines 270 deg (-PI/2, nozzles upward) to push downward gently
+    desiredAngle = -Math.PI / 2;
+    desiredSubThrust = S.VTOL_ACCEL * 0.55;
+  } else if (s.throttle > 0.05) {
+    // Align 4 sub-engines aft (0 rad) to visibly augment forward thrust
+    desiredAngle = 0;
+    desiredSubThrust = s.throttle * S.VTOL_ACCEL * 0.35;
+  } else if (s.landed) {
+    desiredAngle = Math.PI / 2;
+  } else {
+    desiredAngle = 0;
   }
+
+  // Smoothly slew the 4 rotating sub-engine nacelles through the shortest 360-degree path
+  const maxTurn = S.SUB_ENGINE_SLEW_RATE * dt;
+  const deltaAngle = shortestAngleDelta(s.subEngineAngle, desiredAngle);
+  s.subEngineAngle += clamp(deltaAngle, -maxTurn, maxTurn);
+  if (s.subEngineAngle > Math.PI) s.subEngineAngle -= 2 * Math.PI;
+  if (s.subEngineAngle < -Math.PI) s.subEngineAngle += 2 * Math.PI;
+
+  s.retroBrake = retroActive;
+  s.subEngineThrottle = clamp(desiredSubThrust / S.VTOL_ACCEL);
   s.vtolThrottle = lift / S.VTOL_ACCEL;
-  return add(add(main, scale(up, lift)), brake);
+
+  // Apply real reverse or downward vector thrust from the 4 rotating sub-engines
+  let subForce = zero();
+  if (retroActive) {
+    // Deliver full deceleration once pods have swung past 90 degrees toward forward
+    const alignRetro = clamp((Math.cos(shortestAngleDelta(s.subEngineAngle, Math.PI)) + 0.25) / 1.25);
+    subForce = scale(forward, -desiredSubThrust * alignRetro);
+  } else if (input.vtolDescend && !useAutoVtol && !useHover && !input.vtolBoost && !s.landed && !s.autoLandAssist) {
+    const alignDown = clamp((Math.cos(shortestAngleDelta(s.subEngineAngle, -Math.PI / 2)) + 0.25) / 1.25);
+    subForce = scale(up, -desiredSubThrust * alignDown);
+  }
+
+  return add(add(add(main, scale(up, lift)), brake), subForce);
 }
 
-function aerodynamicForce(velocity: Vec3, rho: number, nose: Vec3): Vec3 {
+const RIGHT = { x: 1, y: 0, z: 0 };
+
+/**
+ * Lifting-body aerodynamics for atmospheric plane-like flight & gliding.
+ * - Generates realistic dorsal lift at forward airspeed (~8.5:1 glide ratio at ~160 m/s)
+ *   so banking turns carve cleanly and engine-off gliding works naturally.
+ * - Produces lateral keel damping to suppress sideways skidding in turns.
+ * - Falls back smoothly to pure drag when flying retrograde (e.g. de-orbit braking).
+ */
+function aerodynamicForce(velocity: Vec3, rho: number, orientation: Quat): Vec3 {
   if (rho <= 0) return zero();
   const speed = length(velocity);
-  const crossFlow = add(velocity, scale(nose, -dot(velocity, nose)));
-  const stability = 0.25 * clamp((speed - 20) / 80);
-  return scale(add(velocity, scale(crossFlow, stability)), -S.DRAG_COEFF * rho * speed);
+  if (speed < 1e-4) return zero();
+
+  const forward = rotate(orientation, FORWARD);
+  const up = rotate(orientation, UP);
+  const right = rotate(orientation, RIGHT);
+
+  const vFwd = dot(velocity, forward);
+  const vUp = dot(velocity, up);
+  const vSide = dot(velocity, right);
+
+  // Base parasitic drag opposing motion
+  let force = scale(velocity, -S.DRAG_COEFF * rho * speed);
+
+  // Lifting-body plane lift + banking keel stability when moving nose-forward in atmosphere
+  if (vFwd > 12) {
+    const qFwd = 0.5 * rho * vFwd * vFwd;
+    // Angle of attack: positive when air hits belly (vUp < 0, nose pitched above velocity)
+    const aoa = Math.atan2(-vUp, Math.max(12, vFwd));
+    // Smooth airfoil/lifting-body Cl curve: mild positive camber + lift slope, stalls cleanly past ~30 deg
+    const stallFade = 1 - 0.55 * clamp((Math.abs(aoa) - 0.45) / 0.65);
+    const cL = (0.24 + 2.75 * Math.sin(2 * clamp(aoa, -0.75, 0.75))) * stallFade;
+    const liftMag = clamp(qFwd * 0.00105 * cL, -26, 36);
+
+    // Lift acts perpendicular to the relative wind in the pitch plane (mostly along ship dorsal UP)
+    const liftDir = unit(add(up, scale(forward, -Math.sin(clamp(aoa, -0.4, 0.4)) * 0.35)));
+    force = add(force, scale(liftDir, liftMag));
+
+    // Induced drag proportional to lift^2, plus lateral keel stabilization so banked turns carve cleanly
+    const inducedDrag = (0.000012 * cL * cL) * qFwd;
+    force = add(force, scale(unit(velocity), -Math.min(18, inducedDrag)));
+    const keelAccel = clamp(-0.00038 * rho * speed * vSide, -24, 24);
+    force = add(force, scale(right, keelAccel));
+  } else {
+    // Retrograde / high-AOA reentry: blunt-body cross-flow drag
+    const crossFlow = add(velocity, scale(forward, -vFwd));
+    const stability = 0.25 * clamp((speed - 20) / 80);
+    force = add(force, scale(crossFlow, -S.DRAG_COEFF * rho * speed * stability));
+  }
+
+  return force;
 }
 
 function padDistance(planet: PlanetDef, position: Vec3) {
@@ -409,6 +649,9 @@ export class FlightController {
       this.warpIndex = 0;
       this.ship.throttle = this.ship.vtolThrottle = 0;
       this.ship.autoLandAssist = false;
+      this.ship.landingStage = null;
+      this.ship.orbitAssist = false;
+      this.ship.orbitStage = null;
       this.jump = { ...idleJump(), phase: 'CHARGING', targetPlanetId };
       this.refreshTelemetry();
     }
@@ -554,7 +797,8 @@ export class FlightController {
       } else if (!override) {
         s.dockingAssist = true;
         s.dockingPhase = 'RENDEZVOUS';
-        s.autoLandAssist = s.hoverAssist = s.gearDeployed = false;
+        s.autoLandAssist = s.orbitAssist = s.hoverAssist = s.gearDeployed = false;
+        s.landingStage = s.orbitStage = null;
         s.throttle = s.vtolThrottle = 0;
         s.sasMode = 'STAB';
         this.warpIndex = 0;
@@ -603,18 +847,36 @@ export class FlightController {
     if (!Number.isFinite(dt) || dt < 0) return result;
     if (this.jump.phase !== 'IDLE') {
       this.advanceJump(dt, result);
-    } else if (input.quickOrbitAssist && this.ship.dockingPhase !== 'DOCKED') {
-      this.insertIntoQuickOrbit();
-      result.statusEvent = 'Circular orbit established';
     } else {
       const s = this.ship;
+      if (input.quickOrbitAssist && s.dockingPhase !== 'DOCKED') {
+        s.orbitAssist = !s.orbitAssist;
+        if (s.orbitAssist) {
+          s.autoLandAssist = false;
+          s.landingStage = null;
+          s.dockingAssist = false;
+          s.dockingPhase = 'FREE';
+          s.hoverAssist = false;
+          s.orbitStage = null;
+          s.sasMode = 'STAB';
+          s.throttle = 0;
+          this.warpIndex = 0;
+          result.statusEvent = s.landed
+            ? 'Orbital ascent maneuver engaged'
+            : 'Orbital insertion burn engaged';
+        } else {
+          s.orbitStage = null;
+          s.throttle = 0;
+          result.statusEvent = 'Orbit maneuver cancelled';
+        }
+      }
       this.dockingControls(input, result);
       if (s.dockingPhase === 'FREE') {
         if (input.toggleGear && !s.landed) s.gearDeployed = !s.gearDeployed;
         if (input.toggleHoverAssist) s.hoverAssist = !s.hoverAssist;
         if (input.cycleSAS) s.sasMode = SAS_MODES[(SAS_MODES.indexOf(s.sasMode) + 1) % SAS_MODES.length];
         if (input.setSAS) s.sasMode = input.setSAS;
-        s.throttle = s.autoLandAssist
+        s.throttle = s.autoLandAssist || s.orbitAssist
           ? s.throttle
           : clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
       }
@@ -624,6 +886,8 @@ export class FlightController {
         else {
           s.autoLandAssist = !s.autoLandAssist;
           if (s.autoLandAssist) {
+            s.orbitAssist = false;
+            s.orbitStage = null;
             s.hoverAssist = false;
             s.sasMode = 'STAB';
             s.throttle = 0;
@@ -638,27 +902,37 @@ export class FlightController {
           }
         }
       }
-      const pilotLandOverride =
+      const pilotOverride =
         input.vtolBoost ||
+        input.retroBrake ||
         (input.setThrottle !== null && input.setThrottle > 0.15) ||
         input.throttleDelta > 0.15;
-      if (s.autoLandAssist && pilotLandOverride) {
+      if (s.autoLandAssist && pilotOverride) {
         s.autoLandAssist = false;
         s.landingStage = null;
         s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
         result.statusEvent = 'Auto-land disengaged by pilot';
       }
-      this.setTimeWarpIndex(input.vtolBoost ? 0 : this.warpIndex + input.timeWarpDelta);
+      const pilotOrbitOverride =
+        pilotOverride || Math.abs(input.pitch) > 0.35 || Math.abs(input.yaw) > 0.35;
+      if (s.orbitAssist && pilotOrbitOverride) {
+        s.orbitAssist = false;
+        s.orbitStage = null;
+        s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
+        result.statusEvent = 'Orbit maneuver disengaged by pilot';
+      }
+      this.setTimeWarpIndex(input.vtolBoost || input.retroBrake ? 0 : this.warpIndex + input.timeWarpDelta);
       // Consume wall time at the current warp so entry into unsafe airspace
       // immediately slows even a long frame down to real time.
       let remaining = dt;
       while (remaining > 1e-12) {
         const warp = this.getTimeWarp();
-        const coast = warp > 5 && !s.throttle && !s.vtolThrottle && !s.atmosphericDensity;
-        // Compress only the unpowered part of long automatic descents. Keep
-        // the full physics cadence in air and return to real time on ignition.
-        const pace = s.autoLandAssist && s.landingStage === 'TRAJECTORY' && s.altitudeAGL > WARP_MIN_AGL
-          ? LANDING_COAST_RATE : warp;
+        const coast = warp > 5 && !s.throttle && !s.vtolThrottle && !s.subEngineThrottle && !s.atmosphericDensity;
+        // Compress only the unpowered vacuum coast of long automatic descents or ascents.
+        const autoCoast =
+          (s.autoLandAssist && s.landingStage === 'TRAJECTORY' && s.altitudeAGL > WARP_MIN_AGL) ||
+          (s.orbitAssist && s.orbitStage === 'COAST_AP' && !s.atmosphericDensity && s.altitudeAGL > WARP_MIN_AGL);
+        const pace = autoCoast ? LANDING_COAST_RATE : warp;
         let h = Math.min(coast ? COAST_SUBSTEP : P.MAX_SUBSTEP, remaining * pace);
         if (coast) {
           // Resolve the last part of a fast approach at normal precision so
@@ -690,6 +964,21 @@ export class FlightController {
       const drift = add(s.velocity, scale(radial, -dot(s.velocity, radial)));
       if (length(drift) > 2) this.landingHeading = unit(drift);
     }
+    const orbitGuid = s.orbitAssist ? orbitGuidance(s, p, radial, r) : null;
+    if (orbitGuid) {
+      if (orbitGuid.done) {
+        s.orbitAssist = false;
+        s.orbitStage = null;
+        s.throttle = 0;
+        s.sasMode = 'STAB';
+        result.statusEvent = 'Stable circular orbit achieved!';
+      } else {
+        s.orbitStage = orbitGuid.stage;
+        s.throttle = orbitGuid.throttle;
+      }
+    } else {
+      s.orbitStage = null;
+    }
     const guidance = s.autoLandAssist
       ? landingGuidance(s, p, radial, r, this.landingHeading)
       : null;
@@ -702,24 +991,43 @@ export class FlightController {
     }
     s.gearProgress = clamp(s.gearProgress + (s.gearDeployed ? 1 : -1) * dt * 1.5);
     const docking = s.dockingAssist ? dockingGuidance(s, this.traffic.station(), p, radial) : null;
-    const autoTarget = docking?.target ?? guidance?.targetOrientation ?? undefined;
+    const autoTarget =
+      docking?.target ??
+      orbitGuid?.targetOrientation ??
+      guidance?.targetOrientation ??
+      undefined;
     updateAttitude(
       s,
       radial,
       dt,
-      docking || guidance?.targetOrientation ? undefined : input,
+      docking || orbitGuid || guidance?.targetOrientation ? undefined : input,
       guidance?.level ?? (s.landed ? s.surfaceNormal : radial),
       autoTarget
     );
-    const thrust = docking?.thrust ?? propulsion(s, p, input, radial, r, guidance);
+    const effectiveInput =
+      orbitGuid && orbitGuid.vtolBoost ? { ...input, vtolBoost: true } : input;
+    const thrust = docking?.thrust ?? propulsion(s, p, effectiveInput, radial, r, dt, guidance);
+    if (docking) {
+      // Smoothly aim the 4 sub-engines during orbital docking approach/braking
+      const localFwd = dot(docking.thrust, rotate(s.orientation, FORWARD));
+      const localUp = dot(docking.thrust, rotate(s.orientation, UP));
+      const dockAngle = length(docking.thrust) > 0.2 ? Math.atan2(localUp, localFwd) : 0;
+      const dAng = shortestAngleDelta(s.subEngineAngle, dockAngle);
+      s.subEngineAngle += clamp(dAng, -S.SUB_ENGINE_SLEW_RATE * dt, S.SUB_ENGINE_SLEW_RATE * dt);
+      s.subEngineThrottle = clamp(length(docking.thrust) / (S.MAIN_ENGINE_ACCEL * 1.4));
+      s.retroBrake = localFwd < -2;
+    }
     const lifting = dot(thrust, radial) > g;
     const rho = density(p, r - p.radius);
     const speed = length(s.velocity);
-    const heat = clamp(rho * speed ** 3 / 3.2e8);
-    s.reentryHeat += (heat - s.reentryHeat) * (1 - Math.exp(-dt * 1.5));
+    // Pronounced atmospheric reentry heating across upper/mid entry speeds (> 220 m/s)
+    const heat = rho > 0 && speed > 220
+      ? clamp((rho ** 0.72) * ((speed - 220) ** 2.35) / 2.6e6)
+      : 0;
+    s.reentryHeat += (heat - s.reentryHeat) * (1 - Math.exp(-dt * 2.2));
     if (s.landed && !lifting) return;
     s.landed = false;
-    s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + s.vtolThrottle) * dt);
+    s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + Math.max(s.vtolThrottle, s.subEngineThrottle * 0.6)) * dt);
 
     const altitude = this.drift(dt, thrust, rho);
     if ((p.hasAtmosphere && altitude < p.atmosphereHeight) || s.vtolThrottle > 0) this.warpIndex = 0;
@@ -738,15 +1046,14 @@ export class FlightController {
   private drift(dt: number, thrust: Vec3, rho: number) {
     const s = this.ship;
     const p = this.planet;
-    const nose = rotate(s.orientation, FORWARD);
-    const force = add(thrust, aerodynamicForce(s.velocity, rho, nose));
+    const force = add(thrust, aerodynamicForce(s.velocity, rho, s.orientation));
     const accel = add(gravity(s.position, p.mu), force);
     const half = add(s.velocity, scale(accel, dt / 2));
     s.position = add(s.position, scale(half, dt));
     const altitude = length(s.position) - p.radius;
     const endDensity = density(p, altitude);
     const predicted = add(half, scale(accel, dt / 2));
-    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, nose));
+    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, s.orientation));
     s.velocity = add(half, scale(add(gravity(s.position, p.mu), endForce), dt / 2));
     s.gForce = length(endForce) / 9.81;
     return altitude;
@@ -778,8 +1085,11 @@ export class FlightController {
       this.touchdownBurst = 1;
       s.autoLandAssist = false;
       s.landingStage = null;
+      s.orbitAssist = false;
+      s.orbitStage = null;
       s.fuel = 1;
-      s.throttle = s.vtolThrottle = 0;
+      s.throttle = s.vtolThrottle = s.subEngineThrottle = 0;
+      s.retroBrake = false;
       s.sasMode = 'SURFACE_LEVEL';
       s.lastTouchdownSpeed = result.touchdownSpeed = impact;
       s.landingScore = landingScore(impact, padDistance(this.planet, s.position), surface.slopeDeg);

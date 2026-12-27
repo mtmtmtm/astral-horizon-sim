@@ -26,7 +26,7 @@ const HELD_KEYS = new Set([
   'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
   'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
-  'Space', 'AltLeft', 'KeyV',
+  'Space', 'AltLeft', 'KeyV', 'KeyB',
 ]);
 
 /** One-shot controls, reported on exactly one frame per press. */
@@ -127,6 +127,7 @@ export class InputManager {
       setThrottle: null,
       vtolBoost: down('Space'),
       vtolDescend: down('AltLeft', 'KeyV'),
+      retroBrake: down('KeyB'),
       toggleGear: false,
       toggleHoverAssist: false,
       toggleAutoLand: false,

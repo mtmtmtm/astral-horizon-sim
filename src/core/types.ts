@@ -113,6 +113,8 @@ export type DockingPhase = 'FREE' | 'RENDEZVOUS' | 'APPROACH' | 'DOCKED';
 
 export type LandingStage = 'DEORBIT' | 'TRAJECTORY' | 'BRAKING' | 'FINAL_VERTICAL';
 
+export type OrbitStage = 'LAUNCH' | 'GRAVITY_TURN' | 'COAST_AP' | 'CIRCULARIZE';
+
 export type NpcShipVariant = 'freighter' | 'courier' | 'corvette' | 'shuttle';
 
 export interface SpaceStationState {
@@ -171,6 +173,16 @@ export interface ShipState {
   /** Control & propulsion state */
   throttle: number; // 0..1 main engine throttle
   vtolThrottle: number; // 0..1 vertical/VTOL thruster output
+  /**
+   * 4 outboard 360-degree vectoring sub-engines (pitch gimbal around local X axis):
+   * - 0          = nozzles aft (+Z), pushing ship forward
+   * - +PI/2      = nozzles down (-Y), VTOL upward lift
+   * - PI / -PI   = nozzles forward (-Z), reverse deceleration brake
+   * - -PI/2      = nozzles up (+Y), ventral downward push
+   */
+  subEngineAngle: number; // Continuous 360-degree gimbal angle (radians)
+  subEngineThrottle: number; // 0..1 combined output of the 4 rotating sub-engines
+  retroBrake: boolean; // True while actively firing reverse deceleration thrust
   rcsThrust: Vec3; // -1..1 pitch/yaw/roll visual feedback
   fuel: number; // 0..1 normalized propellant (auto-refuels when landed or docked)
   gearDeployed: boolean;
@@ -178,6 +190,8 @@ export interface ShipState {
   hoverAssist: boolean;
   autoLandAssist: boolean; // Precision trajectory-to-vertical landing computer
   landingStage: LandingStage | null;
+  orbitAssist: boolean; // Physical orbital ascent & circularization maneuver computer
+  orbitStage: OrbitStage | null;
   dockingAssist: boolean; // Automated orbital rendezvous & station docking computer
   dockingPhase: DockingPhase;
   sasMode: SASMode;
@@ -260,6 +274,7 @@ export interface FlightInput {
   setThrottle: number | null; // Instant throttle set (Z -> 1, X -> 0)
   vtolBoost: boolean; // Spacebar: vertical liftoff / hover thrust
   vtolDescend: boolean; // V/Alt optional gentle descent thrust
+  retroBrake: boolean; // B / Touch BRAKE: rotate 4 sub-engines 180 deg forward to decelerate
   toggleGear: boolean;
   toggleHoverAssist: boolean;
   toggleAutoLand: boolean; // L: toggle powered precision landing computer

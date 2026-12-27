@@ -410,6 +410,7 @@ export class GameEngine {
       setThrottle: base.setThrottle ?? touch.setThrottle,
       vtolBoost: base.vtolBoost || touch.vtolBoost,
       vtolDescend: base.vtolDescend || touch.vtolDescend,
+      retroBrake: base.retroBrake || touch.retroBrake,
       setSAS: this.pendingSAS ?? base.setSAS,
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
