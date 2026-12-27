@@ -149,7 +149,9 @@ interface LandingGuidance {
  * 4. FINAL_VERTICAL: Below ~105 m AGL, pitch upright to surface normal, deploy gear,
  *    cancel remaining lateral drift, and perform a vertical VTOL touchdown & flare.
  */
-function landingGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: number): LandingGuidance {
+function landingGuidance(
+  s: ShipState, planet: PlanetDef, radial: Vec3, r: number, headingHint: Vec3 | null,
+): LandingGuidance {
   const groundRadius = samplePlanetTerrain(planet, radial).collisionRadius;
   const agl = Math.max(0, r - groundRadius - S.GEAR_HEIGHT);
   // The landing clock also checks clearance between rendered frames.
@@ -173,12 +175,16 @@ function landingGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: numbe
         vHoriz > 0.5 ? scale(unit(drift), -tilt) : zero()
       )
     );
+    // Swing the nose forward along the descent heading instead of descending backward from retrograde braking.
+    const desiredFwd = headingHint ?? (vHoriz > 0.5 ? unit(drift) : rotate(s.orientation, FORWARD));
+    const fwdProj = add(desiredFwd, scale(up, -dot(desiredFwd, up)));
+    const targetOrientation = length(fwdProj) > 1e-4 ? facing(unit(fwdProj), up) : null;
     // Smooth vertical descent slowing into a 2.0 m/s flare right before touchdown
     const descent = Math.min(clamp(agl * 0.16, 2, 18), 2 + 0.28 * Math.max(0, agl - 15));
     const vtolTargetSpeed = vHoriz > 12 ? -Math.min(2.2, descent * 0.35) : -descent;
     return {
       stage: 'FINAL_VERTICAL',
-      targetOrientation: null,
+      targetOrientation,
       level: up,
       throttle: 0,
       vtolTargetSpeed,
@@ -337,6 +343,7 @@ export class FlightController {
   private traffic: OrbitalTraffic;
   private clearingPort = false;
   private touchdownBurst = 0;
+  private landingHeading: Vec3 | null = null;
   private ship: ShipState;
   private jump = idleJump();
   private warpIndex = 0;
@@ -621,9 +628,11 @@ export class FlightController {
             s.sasMode = 'STAB';
             s.throttle = 0;
             s.landingStage = null;
+            this.landingHeading = null;
             result.statusEvent = 'Auto-land engaged — Trajectory descent';
           } else {
             s.landingStage = null;
+            this.landingHeading = null;
             s.throttle = 0;
             result.statusEvent = 'Auto-land disengaged';
           }
@@ -677,12 +686,19 @@ export class FlightController {
     const r = length(s.position);
     const radial = scale(s.position, 1 / r);
     const g = p.mu / (r * r);
-    const guidance = s.autoLandAssist ? landingGuidance(s, p, radial, r) : null;
+    if (s.autoLandAssist && s.landingStage !== 'FINAL_VERTICAL') {
+      const drift = add(s.velocity, scale(radial, -dot(s.velocity, radial)));
+      if (length(drift) > 2) this.landingHeading = unit(drift);
+    }
+    const guidance = s.autoLandAssist
+      ? landingGuidance(s, p, radial, r, this.landingHeading)
+      : null;
     if (guidance) {
       s.landingStage = guidance.stage;
       s.throttle = guidance.throttle;
     } else {
       s.landingStage = null;
+      this.landingHeading = null;
     }
     s.gearProgress = clamp(s.gearProgress + (s.gearDeployed ? 1 : -1) * dt * 1.5);
     const docking = s.dockingAssist ? dockingGuidance(s, this.traffic.station(), p, radial) : null;

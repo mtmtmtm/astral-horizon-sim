@@ -737,12 +737,17 @@ describe('trajectory-first landing', () => {
       let maxCoastThrust = 0;
       let minCoastAlignment = 1;
       let brakingThrottle = 0;
+      let approachHeading: Vec3 | null = null;
       let touchdown = Infinity;
       let time = 0;
       for (let i = 1; i <= 1_100; i++) {
         const res = flight.step(0.1, neutral);
         const s = flight.getShipState();
         maxHeat = Math.max(maxHeat, s.reentryHeat);
+        if (s.landingStage === 'BRAKING' && s.horizontalSpeed > 5) {
+          const rad = unit(s.position);
+          approachHeading = unit(add(s.velocity, scale(rad, -dot(s.velocity, rad))));
+        }
         if (s.landingStage && stages.at(-1) !== s.landingStage) {
           stages.push(s.landingStage);
           if (s.landingStage === 'TRAJECTORY') {
@@ -781,6 +786,9 @@ describe('trajectory-first landing', () => {
       expect(touchdown).toBeCloseTo(2, 2);
       const landed = flight.getShipState();
       expect(dot(rotate(landed.orientation, UP), landed.surfaceNormal)).toBeCloseTo(1, 9);
+      if (approachHeading) {
+        expect(dot(rotate(landed.orientation, FORWARD), approachHeading)).toBeGreaterThan(0.9);
+      }
     });
   }
 });
