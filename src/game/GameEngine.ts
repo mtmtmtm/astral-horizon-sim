@@ -63,9 +63,18 @@ export class GameEngine {
   private chaseYaw = 0.34;
   private chasePitch = 0.24;
   private chaseDistance = 28;
+  private cockpitYaw = 0;
+  private cockpitPitch = 0;
+  private cockpitFov = BASE_FOV;
   private orbitalYaw = 0.65;
   private orbitalPitch = 0.38;
   private orbitalDistance = 5200;
+
+  // Ship-relative smoothed chase offset (immune to high-speed orbital/time-warp lag!)
+  private readonly smoothedChaseOffset = new THREE.Vector3();
+  private readonly cockpitMount = new THREE.Group();
+  private readonly tmpCockpitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpCockpitQuat = new THREE.Quaternion();
 
   // Tactile camera shake impulses (takeoff blast, landing touchdown, docking clamp, warp)
   private shakeImpulse = 0;
@@ -196,7 +205,9 @@ export class GameEngine {
 
     this.shipRenderer = new ShipRenderer();
     this.scene.add(this.shipRenderer.group);
-    this.camera.add(this.shipRenderer.cockpitGroup);
+    // Mount cockpit in scene space oriented to ship attitude so cockpit freelook turns the pilot's head
+    this.cockpitMount.add(this.shipRenderer.cockpitGroup);
+    this.scene.add(this.cockpitMount);
 
     this.stationRenderer = new StationAndNpcRenderer();
     this.scene.add(this.stationRenderer.group);
@@ -340,6 +351,12 @@ export class GameEngine {
   private cycleCamera(): void {
     const idx = CAMERA_MODES.indexOf(this.cameraMode);
     this.cameraMode = CAMERA_MODES[(idx + 1) % CAMERA_MODES.length];
+    this.cameraInitialized = false;
+    if (this.cameraMode === 'COCKPIT') {
+      this.cockpitYaw = 0;
+      this.cockpitPitch = 0;
+      this.cockpitFov = BASE_FOV;
+    }
     this.showStatus(`Camera: ${this.cameraMode}`, 2.2);
   }
 
@@ -446,8 +463,26 @@ export class GameEngine {
         if (orbitDelta.zoomDelta !== 0) {
           this.chaseDistance = THREE.MathUtils.clamp(
             this.chaseDistance * Math.pow(1.14, orbitDelta.zoomDelta),
-            14,
-            260
+            12,
+            600
+          );
+        }
+      } else if (this.cameraMode === 'COCKPIT') {
+        this.cockpitYaw = THREE.MathUtils.clamp(
+          this.cockpitYaw - orbitDelta.dx * 0.0045,
+          -1.25,
+          1.25
+        );
+        this.cockpitPitch = THREE.MathUtils.clamp(
+          this.cockpitPitch - orbitDelta.dy * 0.004,
+          -0.75,
+          0.85
+        );
+        if (orbitDelta.zoomDelta !== 0) {
+          this.cockpitFov = THREE.MathUtils.clamp(
+            this.cockpitFov + orbitDelta.zoomDelta * 3.5,
+            34,
+            84
           );
         }
       } else if (this.cameraMode === 'ORBITAL') {
@@ -460,8 +495,8 @@ export class GameEngine {
         if (orbitDelta.zoomDelta !== 0) {
           this.orbitalDistance = THREE.MathUtils.clamp(
             this.orbitalDistance * Math.pow(1.16, orbitDelta.zoomDelta),
-            planet.radius * 0.45,
-            planet.radius * 8.5
+            planet.radius * 1.12,
+            planet.radius * 12.0
           );
         }
       }
@@ -491,7 +526,11 @@ export class GameEngine {
         ship.position.y + this.tmpForward.y * 1.9 + this.tmpUp.y * 1.15;
       this.cameraWorldPos.z =
         ship.position.z + this.tmpForward.z * 1.9 + this.tmpUp.z * 1.15;
-      this.camera.quaternion.copy(this.tmpQuat);
+      this.cockpitMount.position.set(0, 0, 0);
+      this.cockpitMount.quaternion.copy(this.tmpQuat);
+      this.tmpCockpitEuler.set(this.cockpitPitch, this.cockpitYaw, 0, 'YXZ');
+      this.tmpCockpitQuat.setFromEuler(this.tmpCockpitEuler);
+      this.camera.quaternion.copy(this.tmpQuat).multiply(this.tmpCockpitQuat);
       this.cameraInitialized = true;
     } else if (this.cameraMode === 'ORBITAL') {
       const cosP = Math.cos(this.orbitalPitch);
@@ -503,7 +542,7 @@ export class GameEngine {
       const desiredY = this.orbitalDistance * sinP;
       const desiredZ = this.orbitalDistance * cosP * cosY;
 
-      const blend = this.cameraInitialized ? 1 - Math.exp(-8 * dt) : 1;
+      const blend = this.cameraInitialized ? 1 - Math.exp(-12 * dt) : 1;
       this.cameraWorldPos.x += (desiredX - this.cameraWorldPos.x) * blend;
       this.cameraWorldPos.y += (desiredY - this.cameraWorldPos.y) * blend;
       this.cameraWorldPos.z += (desiredZ - this.cameraWorldPos.z) * blend;
@@ -576,30 +615,33 @@ export class GameEngine {
         .addScaledVector(basisRight, dist * cosP * sinY)
         .addScaledVector(basisUp, dist * sinP + 2.6 + this.landingCamBlend * 2.2);
 
-      const desiredX = ship.position.x + this.tmpOffset.x;
-      const desiredY = ship.position.y + this.tmpOffset.y;
-      const desiredZ = ship.position.z + this.tmpOffset.z;
-
-      const blend = this.cameraInitialized ? 1 - Math.exp(-10 * dt) : 1;
-      this.cameraWorldPos.x += (desiredX - this.cameraWorldPos.x) * blend;
-      this.cameraWorldPos.y += (desiredY - this.cameraWorldPos.y) * blend;
-      this.cameraWorldPos.z += (desiredZ - this.cameraWorldPos.z) * blend;
+      // Smooth the ship-relative offset (never world-space cameraWorldPos), so orbiting
+      // and zooming remain crisp with zero velocity lag even at 2+ km/s and 1000x warp!
+      if (!this.cameraInitialized) {
+        this.smoothedChaseOffset.copy(this.tmpOffset);
+      } else {
+        const blend = 1 - Math.exp(-14 * dt);
+        this.smoothedChaseOffset.lerp(this.tmpOffset, blend);
+      }
+      this.cameraWorldPos.x = ship.position.x + this.smoothedChaseOffset.x;
+      this.cameraWorldPos.y = ship.position.y + this.smoothedChaseOffset.y;
+      this.cameraWorldPos.z = ship.position.z + this.smoothedChaseOffset.z;
       this.cameraInitialized = true;
 
       const lookDrop = this.landingCamBlend * 3.8;
       const lookAhead = 3.5 + this.dockedCamBlend * 14;
       const lookX =
-        ship.position.x + this.tmpForward.x * lookAhead - basisUp.x * lookDrop - this.cameraWorldPos.x;
+        this.tmpForward.x * lookAhead - basisUp.x * lookDrop - this.smoothedChaseOffset.x;
       const lookY =
-        ship.position.y + this.tmpForward.y * lookAhead - basisUp.y * lookDrop - this.cameraWorldPos.y;
+        this.tmpForward.y * lookAhead - basisUp.y * lookDrop - this.smoothedChaseOffset.y;
       const lookZ =
-        ship.position.z + this.tmpForward.z * lookAhead - basisUp.z * lookDrop - this.cameraWorldPos.z;
+        this.tmpForward.z * lookAhead - basisUp.z * lookDrop - this.smoothedChaseOffset.z;
       this.tmpTarget.set(lookX, lookY, lookZ);
       this.tmpLookMat.lookAt(new THREE.Vector3(0, 0, 0), this.tmpTarget, basisUp);
       this.tmpCamQuat.setFromRotationMatrix(this.tmpLookMat);
       this.camera.quaternion.slerp(
         this.tmpCamQuat,
-        Math.min(1, 1 - Math.exp(-14 * dt))
+        Math.min(1, 1 - Math.exp(-18 * dt))
       );
     }
 
@@ -655,8 +697,9 @@ export class GameEngine {
     }
 
     // Dynamic hyperspace FOV stretch & HDR bloom boost (ramps smoothly across 3s warp charge!)
+    const baseFov = this.cameraMode === 'COCKPIT' ? this.cockpitFov : BASE_FOV;
     const chargeFov = jump.phase === 'CHARGING' ? jump.phaseProgress * 6 : 0;
-    const targetFov = BASE_FOV + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
+    const targetFov = baseFov + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();

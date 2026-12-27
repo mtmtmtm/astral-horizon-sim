@@ -51,6 +51,22 @@ function isTextEntry(target: EventTarget | null): boolean {
   );
 }
 
+/** True when a pointer event starts on an interactive UI control that owns its own clicks/drags. */
+function isInteractiveUiTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return (
+    target.closest(
+      'button, a, input, textarea, select, [role="button"], .ah-touch-btn, .ah-stick, .ah-throttle, .ah-atlas, .ah-legend-panel'
+    ) !== null
+  );
+}
+
+/** True when a wheel event is over a scrollable UI overlay (Galaxy Atlas or open controls legend). */
+function isScrollableUiTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return target.closest('.ah-atlas, .ah-legend-panel') !== null;
+}
+
 export class InputManager {
   private readonly listeners = new AbortController();
   private readonly held = new Set<string>();
@@ -60,8 +76,8 @@ export class InputManager {
   private edges: string[] = [];
   private modalOpen = false;
 
-  /** Last position of every finger / button press on the canvas */
-  private readonly pointers = new Map<number, { x: number; y: number }>();
+  /** Active pointers currently dragging/pinching the camera view. */
+  private readonly pointers = new Map<number, { x: number; y: number; type: string }>();
   private orbitDx = 0;
   private orbitDy = 0;
   private zoomDelta = 0;
@@ -94,21 +110,23 @@ export class InputManager {
     );
 
     canvas.style.touchAction = 'none';
-    canvas.addEventListener('pointerdown', this.onPointerDown, { signal });
-    canvas.addEventListener('pointermove', this.onPointerMove, { signal });
-    canvas.addEventListener('pointerup', this.onPointerEnd, { signal });
-    canvas.addEventListener('pointercancel', this.onPointerEnd, { signal });
-    canvas.addEventListener('lostpointercapture', this.onPointerEnd, { signal });
-    canvas.addEventListener('wheel', this.onWheel, { signal, passive: false });
+    // Listen on window for drag/wheel so dragging over non-interactive HUD overlays or
+    // releasing outside the canvas never drops events or leaves stale pointers behind.
+    window.addEventListener('pointerdown', this.onPointerDown, { signal });
+    window.addEventListener('pointermove', this.onPointerMove, { signal });
+    window.addEventListener('pointerup', this.onPointerEnd, { signal });
+    window.addEventListener('pointercancel', this.onPointerEnd, { signal });
+    window.addEventListener('wheel', this.onWheel, { signal, passive: false });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
   }
 
   consumeFrameInput(isModalOpen: boolean): FlightInput {
     this.modalOpen = isModalOpen;
     if (isModalOpen) {
-      // A key held while the map opens must not resume thrust when it closes.
+      // A key or pointer held while the map opens must not stay stuck when it closes.
       this.held.clear();
       this.tapped.clear();
+      this.pointers.clear();
     }
 
     const down = (...codes: string[]): boolean =>
@@ -265,14 +283,24 @@ export class InputManager {
   };
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    this.canvas.setPointerCapture(e.pointerId);
+    if (this.modalOpen || isInteractiveUiTarget(e.target)) return;
+    // Clear any stale mouse pointer so a missed mouseup can never lock out orbiting
+    if (e.pointerType === 'mouse') {
+      for (const [id, p] of this.pointers) {
+        if (p.type === 'mouse') this.pointers.delete(id);
+      }
+    }
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
   };
 
-  /** One finger orbits, two pinch; more fingers are ignored. */
+  /** One pointer/finger orbits, two fingers pinch; more fingers are ignored. */
   private readonly onPointerMove = (e: PointerEvent): void => {
     const pointer = this.pointers.get(e.pointerId);
     if (!pointer) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      this.pointers.delete(e.pointerId);
+      return;
+    }
     const { x, y } = pointer;
     const before = this.pinchDistance();
     // Always tracked, so adding or lifting a finger never makes the camera jump
@@ -297,6 +325,7 @@ export class InputManager {
   }
 
   private readonly onWheel = (e: WheelEvent): void => {
+    if (this.modalOpen || isScrollableUiTarget(e.target)) return;
     e.preventDefault();
     const unit =
       e.deltaMode === WheelEvent.DOM_DELTA_LINE
@@ -304,6 +333,8 @@ export class InputManager {
         : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
           ? PIXELS_PER_NOTCH
           : 1;
-    this.zoomDelta += (e.deltaY * unit) / PIXELS_PER_NOTCH;
+    // Laptop trackpad pinch-zoom emits wheel events with ctrlKey=true and small pixel deltas
+    const pinchBoost = e.ctrlKey ? 4.0 : 1.0;
+    this.zoomDelta += (e.deltaY * unit * pinchBoost) / PIXELS_PER_NOTCH;
   };
 }
