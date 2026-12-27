@@ -2,6 +2,7 @@ import './ui.css';
 import { PHYSICS_CONSTANTS, SHIP_CONSTANTS } from '../core/constants.ts';
 import type {
   CameraMode,
+  DockingPhase,
   FlightPhase,
   GameSnapshot,
   JumpPhase,
@@ -34,6 +35,7 @@ export interface HudActions {
   onToggleGear: () => void;
   onToggleHover: () => void;
   onToggleAutoLand?: () => void;
+  onToggleDocking?: () => void;
   onSetTimeWarpDelta: (delta: number) => void;
   onQuickOrbit: () => void;
   onResetSurface: () => void;
@@ -66,6 +68,7 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['V or Alt', 'Vertical descent'],
   ['G / H', 'Gear / hover assist'],
   ['L', 'Auto-Land Assist'],
+  ['K', 'Station Docking / Undock'],
   ['1–9', 'SAS modes (incl. Normal/Radial)'],
   ['T', 'Next SAS mode'],
   [', / .', 'Time warp'],
@@ -82,17 +85,34 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['VTOL LIFT', 'Hold for vertical thrust'],
   ['DESC', 'Hold for vertical descent'],
   ['LAND', 'Auto-Land Assist'],
+  ['DOCK', 'Station Docking / Undock'],
   ['NRM / RAD', 'SAS: orbit normal / radial'],
   ['Drag view', 'Orbit camera'],
   ['Pinch view', 'Zoom camera'],
 ];
 
-const JUMP_TIMELINE: ReadonlyArray<{ phase: JumpPhase; duration: number; label: string }> = [
-  { phase: 'CHARGING', duration: PHYSICS_CONSTANTS.JUMP_CHARGE_DURATION, label: 'Charging jump drive' },
-  { phase: 'JUMPING', duration: PHYSICS_CONSTANTS.JUMP_TUNNEL_DURATION, label: 'In transit' },
-  { phase: 'ARRIVING', duration: PHYSICS_CONSTANTS.JUMP_ARRIVE_DURATION, label: 'Arriving' },
-];
-const JUMP_TOTAL = JUMP_TIMELINE.reduce((sum, step) => sum + step.duration, 0);
+const { JUMP_CHARGE_DURATION, JUMP_TUNNEL_DURATION, JUMP_ARRIVE_DURATION } = PHYSICS_CONSTANTS;
+const JUMP_TRIP = JUMP_TUNNEL_DURATION + JUMP_ARRIVE_DURATION;
+
+/**
+ * The charge counts down on its own, so the pilot sees when the jump starts;
+ * transit and arrival then share a second countdown to the destination.
+ */
+const JUMP_STEPS: Record<
+  Exclude<JumpPhase, 'IDLE'>,
+  { label: string; start: number; duration: number; total: number }
+> = {
+  CHARGING: { label: 'CHARGING WARP DRIVE', start: 0, duration: JUMP_CHARGE_DURATION, total: JUMP_CHARGE_DURATION },
+  JUMPING: { label: 'In transit', start: 0, duration: JUMP_TUNNEL_DURATION, total: JUMP_TRIP },
+  ARRIVING: { label: 'Arriving', start: JUMP_TUNNEL_DURATION, duration: JUMP_ARRIVE_DURATION, total: JUMP_TRIP },
+};
+
+const DOCKING_BADGES: Record<DockingPhase, [text: string, tone: string]> = {
+  FREE: ['IN RANGE', 'info'],
+  RENDEZVOUS: ['RENDEZVOUS', 'info'],
+  APPROACH: ['APPROACH', 'warn'],
+  DOCKED: ['DOCKED', 'ready'],
+};
 
 /** Text refreshes at 15 Hz: digits changing every frame are unreadable. */
 const TEXT_INTERVAL_MS = 66;
@@ -145,9 +165,9 @@ class Readout {
   }
 }
 
-/** One safety reading of the landing approach bar. */
+/** One reading of the landing approach or station docking bar. */
 class Pill {
-  private readonly root: HTMLElement;
+  readonly root: HTMLElement;
   private readonly value: HTMLElement;
 
   constructor(parent: Element, label: string, title: string, unit = '') {
@@ -225,7 +245,6 @@ export class HudManager {
   private bannerText!: HTMLElement;
   private bannerCount!: HTMLElement;
   private bannerBar!: HTMLElement;
-  private bannerFill!: HTMLElement;
 
   private approach!: HTMLElement;
   private approachAgl!: Pill;
@@ -234,6 +253,14 @@ export class HudManager {
   private approachSlope!: Pill;
   private approachBurn!: Pill;
   private approachPad!: Pill;
+
+  private docking!: HTMLElement;
+  private dockingName!: HTMLElement;
+  private dockingBadge!: HTMLElement;
+  private dockingDistance!: Pill;
+  private dockingSpeed!: Pill;
+  private dockingAlign!: Pill;
+  private dockingTraffic!: Pill;
 
   private summaryAlt!: Readout;
   private summarySpeed!: Readout;
@@ -266,6 +293,9 @@ export class HudManager {
   private gearButton!: HTMLElement;
   private hoverButton!: HTMLElement;
   private landButton!: HTMLButtonElement;
+  private dockButton!: HTMLButtonElement;
+  private solar!: HTMLElement;
+  private solarState!: HTMLElement;
 
   private reticle!: HTMLElement;
   private reticleHorizon!: HTMLElement;
@@ -300,8 +330,8 @@ export class HudManager {
     setData(this.root, 'covered', String(snapshot.galaxyMapOpen));
     if (snapshot.galaxyMapOpen) return;
 
-    const { ship, planet } = snapshot;
-    this.navball.render(ship, planet);
+    const { ship, planet, station } = snapshot;
+    this.navball.render(ship, planet, station);
     this.main.setLevel(ship.throttle);
     this.vtol.setLevel(ship.vtolThrottle);
     this.fuel.setLevel(ship.fuel);
@@ -317,6 +347,7 @@ export class HudManager {
     this.updateDeck(snapshot);
     this.updateBanner(snapshot);
     this.updateApproach(snapshot);
+    this.updateDocking(snapshot);
   }
 
   dispose(): void {
@@ -384,7 +415,7 @@ export class HudManager {
     return node;
   }
 
-  /** Top centre column: the message banner, then the landing approach bar. */
+  /** Top centre column: the message banner, then the landing or the docking bar. */
   private buildNotices(): void {
     const notices = el('div', 'ah-notices', this.root);
     this.banner = el('div', 'ah-panel ah-banner', notices);
@@ -395,7 +426,7 @@ export class HudManager {
     this.bannerText.setAttribute('role', 'status');
     this.bannerCount = el('span', 'ah-value', line);
     this.bannerBar = el('div', 'ah-banner-bar', this.banner);
-    this.bannerFill = el('i', '', this.bannerBar);
+    el('i', '', this.bannerBar);
     this.bannerBar.hidden = true;
 
     this.approach = el('section', 'ah-panel ah-approach', notices);
@@ -407,6 +438,23 @@ export class HudManager {
     this.approachSlope = new Pill(this.approach, 'SLOPE', 'Slope of the ground below: land on 18° or less');
     this.approachBurn = new Pill(this.approach, 'BURN', 'Height at which full lift must start to stop in time');
     this.approachPad = new Pill(this.approach, 'PAD', 'Distance to Launchpad Alpha');
+
+    this.docking = el('section', 'ah-panel ah-approach ah-docking', notices);
+    this.docking.setAttribute('aria-label', 'Station docking');
+    this.docking.hidden = true;
+    const head = el('div', 'ah-docking-head', this.docking);
+    this.dockingName = el('strong', '', head);
+    this.dockingBadge = el('span', 'ah-badge', head);
+    this.dockingDistance = new Pill(this.docking, 'DIST', 'Distance to the space station');
+    this.dockingSpeed = new Pill(
+      this.docking,
+      'REL V',
+      `Speed relative to the station: dock below ${SHIP_CONSTANTS.DOCK_CAPTURE_SPEED} m/s`,
+      'm/s'
+    );
+    this.dockingAlign = new Pill(this.docking, 'ALIGN', 'Alignment with the docking port');
+    this.dockingTraffic = new Pill(this.docking, 'TRAFFIC', 'Other ships flying around this world');
+    this.dockingTraffic.root.classList.add('ah-docking-traffic');
   }
 
   /** Stands in for the telemetry panel on small screens while it is folded. */
@@ -460,7 +508,12 @@ export class HudManager {
     deck.appendChild(this.navball.element);
 
     const controls = el('div', 'ah-deck-controls', deck);
-    el('span', 'ah-label', controls, 'SAS MODE');
+    const head = el('div', 'ah-deck-head', controls);
+    el('span', 'ah-label', head, 'SAS MODE');
+    this.solar = el('div', 'ah-solar', head);
+    this.solar.title = 'Solar array: extends by itself in vacuum';
+    el('span', '', this.solar, 'SOLAR');
+    this.solarState = el('b', '', this.solar);
     const sas = el('div', 'ah-sas', controls);
     for (const { mode, label, title } of SAS_OPTIONS) {
       this.sasButtons.set(
@@ -473,6 +526,8 @@ export class HudManager {
     this.hoverButton = this.keyButton(toggles, 'HOVER', 'H', 'Hover assist', () => this.actions.onToggleHover());
     this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-Land Assist', () => this.actions.onToggleAutoLand?.());
     this.landButton.classList.add('ah-btn--land');
+    this.dockButton = this.keyButton(toggles, 'DOCK', 'K', 'Station docking or undock', () => this.actions.onToggleDocking?.());
+    this.dockButton.classList.add('ah-btn--dock');
   }
 
   private buildLegend(): void {
@@ -641,11 +696,27 @@ export class HudManager {
     // An engaged computer can always be switched off
     this.landButton.disabled =
       !ship.autoLandAssist && (!planet.landable || ship.landed || jump.phase !== 'IDLE');
+
+    const { dockingPhase } = ship;
+    const free = dockingPhase === 'FREE';
+    const docked = dockingPhase === 'DOCKED';
+    const inAtmosphere = planet.hasAtmosphere && ship.altitudeASL < planet.atmosphereHeight;
+    setText(
+      this.dockButton.firstElementChild as HTMLElement,
+      free ? 'DOCK' : docked ? 'UNDOCK' : 'DOCKING'
+    );
+    setData(this.dockButton, 'phase', free ? 'free' : docked ? 'docked' : 'docking');
+    setPressed(this.dockButton, !free);
+    // As with landing, a manoeuvre under way can always be cancelled
+    this.dockButton.disabled = jump.phase !== 'IDLE' || (free && (ship.landed || inAtmosphere));
+
+    setText(this.solarState, ship.solarPanelDeployed ? 'EXTENDED' : 'STOWED');
+    setData(this.solar, 'deployed', String(ship.solarPanelDeployed));
   }
 
   private updateBanner(snapshot: GameSnapshot): void {
     const { jump, ship, statusMessage } = snapshot;
-    const step = JUMP_TIMELINE.find((s) => s.phase === jump.phase);
+    const step = jump.phase === 'IDLE' ? null : JUMP_STEPS[jump.phase];
     let text: string;
     let tone: string;
     if (step) {
@@ -704,16 +775,42 @@ export class HudManager {
     else this.approachPad.set(formatDistance(pad));
   }
 
+  /** Takes the place of the landing bar, never joins it. */
+  private updateDocking({ ship, station, npcShips, jump }: GameSnapshot): void {
+    const visible =
+      jump.phase === 'IDLE' &&
+      this.approach.hidden &&
+      (ship.dockingPhase !== 'FREE' || (!ship.landed && station.distanceToShip < DOCKING_RANGE_M));
+    setHidden(this.docking, !visible);
+    if (!visible) return;
+
+    const [badge, tone] = DOCKING_BADGES[ship.dockingPhase];
+    setText(this.dockingName, station.name.toUpperCase());
+    setText(this.dockingBadge, badge);
+    setData(this.dockingBadge, 'tone', tone);
+
+    const docked = ship.dockingPhase === 'DOCKED';
+    const speed = station.relativeSpeed;
+    const limit = SHIP_CONSTANTS.DOCK_CAPTURE_SPEED;
+    this.dockingDistance.set(formatDistance(station.distanceToShip));
+    // Far out, closing fast is how it should be
+    const near = station.distanceToShip < 150;
+    this.dockingSpeed.set(formatNumber(speed, 1), speed <= limit ? 'good' : near ? 'warn' : '');
+    const align = docked ? 1 : clamp01(station.alignment);
+    this.dockingAlign.set(`${Math.round(align * 100)}%`, align >= 0.9 ? 'good' : near ? 'warn' : '');
+    this.dockingTraffic.show(npcShips.length > 0);
+    this.dockingTraffic.set(String(npcShips.length));
+  }
+
   private updateJumpBar({ jump }: GameSnapshot): void {
-    const index = JUMP_TIMELINE.findIndex((s) => s.phase === jump.phase);
-    setHidden(this.bannerBar, index < 0);
-    setHidden(this.bannerCount, index < 0);
-    if (index < 0) return;
-    const elapsed =
-      JUMP_TIMELINE.slice(0, index).reduce((sum, s) => sum + s.duration, 0) +
-      JUMP_TIMELINE[index].duration * clamp01(jump.phaseProgress);
-    this.bannerFill.style.transform = `scaleX(${(elapsed / JUMP_TOTAL).toFixed(3)})`;
-    setText(this.bannerCount, `${(JUMP_TOTAL - elapsed).toFixed(1)}s`);
+    const step = jump.phase === 'IDLE' ? null : JUMP_STEPS[jump.phase];
+    setHidden(this.bannerBar, !step);
+    setHidden(this.bannerCount, !step);
+    setData(this.banner, 'charging', String(jump.phase === 'CHARGING'));
+    if (!step) return;
+    const elapsed = step.start + step.duration * clamp01(jump.phaseProgress);
+    this.banner.style.setProperty('--level', (elapsed / step.total).toFixed(3));
+    setText(this.bannerCount, `${(step.total - elapsed).toFixed(1)}s`);
   }
 
   private updateReticle({ cameraMode, ship, planet }: GameSnapshot): void {
@@ -729,6 +826,8 @@ export class HudManager {
 
 /** Below this height the landing approach bar shows even without auto-land. */
 const APPROACH_AGL_M = 340;
+/** Within this distance the docking bar shows even without the docking computer. */
+const DOCKING_RANGE_M = 650;
 
 function limitTone(value: number, caution: number, danger: number): Tone {
   return value > danger ? 'bad' : value >= caution ? 'warn' : 'good';
@@ -756,6 +855,9 @@ interface ControlWords {
   gear: string;
   autoLand: string;
   outOfFuel: string;
+  /** What to do next while docked */
+  docked: string;
+  cancelDocking: string;
 }
 
 const KEY_WORDS: ControlWords = {
@@ -765,6 +867,8 @@ const KEY_WORDS: ControlWords = {
   gear: 'Lower gear with G',
   autoLand: 'press L',
   outOfFuel: 'Press O for a quick orbit or use LANDPAD RESET',
+  docked: 'Tap UNDOCK [K] to depart, or MAP [M] to Space Jump',
+  cancelDocking: 'press K',
 };
 
 const TOUCH_WORDS: ControlWords = {
@@ -774,14 +878,21 @@ const TOUCH_WORDS: ControlWords = {
   gear: 'Tap GEAR',
   autoLand: 'tap LAND',
   outOfFuel: 'Tap ORBIT for a quick orbit or RESET to return to the pad',
+  docked: 'Tap UNDOCK to depart, or MAP to Space Jump',
+  cancelDocking: 'tap DOCKING',
 };
 
 /** Contextual guidance for the current flight state, most urgent first. */
 function flightPrompt(
-  { ship, orbit, planet, jump }: GameSnapshot,
+  { ship, orbit, planet, jump, station }: GameSnapshot,
   touch: boolean
 ): [text: string, tone: string] {
-  const { lift, throttle, map, gear, autoLand, outOfFuel } = touch ? TOUCH_WORDS : KEY_WORDS;
+  const { lift, throttle, map, gear, autoLand, outOfFuel, docked, cancelDocking } = touch
+    ? TOUCH_WORDS
+    : KEY_WORDS;
+  if (ship.dockingPhase === 'DOCKED') {
+    return [`Docked at ${station.name} — Propellant ${Math.round(clamp01(ship.fuel) * 100)}%. ${docked}`, 'ready'];
+  }
   if (ship.landed) {
     if (ship.landingScore) {
       return [
@@ -800,6 +911,15 @@ function flightPrompt(
   if (ship.autoLandAssist) {
     return [
       'Auto-Land Computer active — killing drift & descending to surface (throttle/lift to override)',
+      'ready',
+    ];
+  }
+
+  if (ship.dockingAssist && ship.dockingPhase !== 'FREE') {
+    return [
+      ship.dockingPhase === 'APPROACH'
+        ? `Docking Computer on final approach to ${station.name} — ${cancelDocking} to cancel`
+        : `Docking Computer flying to ${station.name} — ${cancelDocking} to cancel`,
       'ready',
     ];
   }

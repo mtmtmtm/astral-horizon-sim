@@ -1,5 +1,5 @@
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
-import type { PlanetDef, ShipState, Vec3 } from '../core/types.ts';
+import type { PlanetDef, ShipState, SpaceStationState, Vec3 } from '../core/types.ts';
 import { computeAttitude, cross, normalize, toViewFrame, type Attitude } from './attitude.ts';
 
 type MarkerKind =
@@ -9,7 +9,8 @@ type MarkerKind =
   | 'antiNormal'
   | 'radialOut'
   | 'radialIn'
-  | 'pad';
+  | 'pad'
+  | 'station';
 
 const MARKER_COLORS: Record<MarkerKind, string> = {
   prograde: '#4be89a',
@@ -19,6 +20,7 @@ const MARKER_COLORS: Record<MarkerKind, string> = {
   radialOut: '#4de2ff',
   radialIn: '#4de2ff',
   pad: '#d6fbff',
+  station: '#3dffc8',
 };
 
 const DEG = Math.PI / 180;
@@ -69,7 +71,7 @@ export class NavballCanvas {
     this.element.style.height = `${px}px`;
   }
 
-  render(ship: ShipState, planet: PlanetDef): void {
+  render(ship: ShipState, planet: PlanetDef, station?: SpaceStationState): void {
     // Checked per frame because devicePixelRatio changes with zoom and monitor.
     const pixels = Math.round(this.displaySize * (window.devicePixelRatio || 1));
     if (pixels !== this.pixelSize) {
@@ -94,7 +96,7 @@ export class NavballCanvas {
     this.drawHemispheres(attitude);
     this.drawGrid(attitude);
     this.drawShading();
-    this.drawMarkers(ship, planet, attitude);
+    this.drawMarkers(ship, planet, attitude, station);
     ctx.restore();
 
     this.drawBezel(attitude);
@@ -233,7 +235,12 @@ export class NavballCanvas {
   }
 
   /** Later markers cover earlier ones, so the velocity vector is drawn last. */
-  private drawMarkers(ship: ShipState, planet: PlanetDef, a: Attitude): void {
+  private drawMarkers(
+    ship: ShipState,
+    planet: PlanetDef,
+    a: Attitude,
+    station: SpaceStationState | undefined
+  ): void {
     this.drawMarker('radialIn', negate(a.up));
     this.drawMarker('radialOut', a.up);
 
@@ -259,6 +266,20 @@ export class NavballCanvas {
         z: pad.z - position.z,
       });
       if (toPad) this.drawMarker('pad', toViewFrame(toPad, ship.orientation));
+    }
+
+    if (
+      station &&
+      !ship.landed &&
+      (ship.altitudeASL > planet.atmosphereHeight * 0.6 || ship.dockingPhase !== 'FREE')
+    ) {
+      const port = station.dockPortPosition;
+      const toPort = normalize({
+        x: port.x - position.x,
+        y: port.y - position.y,
+        z: port.z - position.z,
+      });
+      if (toPort) this.drawMarker('station', toViewFrame(toPort, ship.orientation));
     }
 
     const heading = normalize(velocity);
@@ -326,22 +347,26 @@ export class NavballCanvas {
         // Large enough to frame the prograde marker when flying at the pad
         polygon(9, [270, 0, 90, 180]);
         break;
+      case 'station':
+        polygon(9.4, [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5]);
+        for (const deg of [0, 90, 180, 270]) ray(deg * DEG, 8.7, 5.2);
+        break;
     }
     // Dark halo keeps markers readable on both hemispheres
     ctx.strokeStyle = 'rgba(2, 8, 18, 0.7)';
     ctx.lineWidth = 3.6;
     ctx.stroke();
-    if (kind === 'pad') {
-      ctx.fillStyle = 'rgba(77, 226, 255, 0.28)';
+    if (kind === 'pad' || kind === 'station') {
+      ctx.fillStyle = kind === 'pad' ? 'rgba(77, 226, 255, 0.28)' : 'rgba(61, 255, 200, 0.2)';
       ctx.fill();
-      ctx.shadowColor = '#4de2ff';
+      ctx.shadowColor = kind === 'pad' ? '#4de2ff' : MARKER_COLORS.station;
       ctx.shadowBlur = 6;
     }
     ctx.strokeStyle = MARKER_COLORS[kind];
     ctx.lineWidth = 1.7;
     ctx.stroke();
 
-    if (kind === 'prograde' || kind === 'radialOut' || kind === 'normal' || kind === 'pad') {
+    if (kind !== 'retrograde' && kind !== 'antiNormal' && kind !== 'radialIn') {
       ctx.beginPath();
       ctx.arc(0, 0, 1.3, 0, Math.PI * 2);
       ctx.fillStyle = MARKER_COLORS[kind];

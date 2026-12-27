@@ -13,11 +13,14 @@ const STREAK_COUNT = 650;
 const DUST_COUNT = 260;
 const DUST_BOX = 90;
 const DUST_HALF = DUST_BOX * 0.5;
-const PLUME_COUNT = 56;
+const PLUME_COUNT = 104;
+const SPARK_COUNT = 48;
 const WARP_RING_COUNT = 5;
+const CHARGE_FILAMENT_COUNT = 96;
+const CHARGE_RING_COUNT = 4;
 const SUN_DISTANCE = 45000;
 const LANDING_AID_AGL = 280;
-const PAD_STEAM_DIST = 65;
+const PAD_STEAM_DIST = 70;
 const PAD_STEAM_AGL = 65;
 const DUST_PLUME_AGL = 55;
 
@@ -215,22 +218,53 @@ varying float vAlpha;
 void main() {
   vAlpha = aAlpha;
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-  gl_PointSize = clamp(aSize * uScale / max(0.4, -mvPosition.z), 2.0, 64.0);
+  gl_PointSize = clamp(aSize * uScale / max(0.4, -mvPosition.z), 3.0, 420.0);
   gl_Position = projectionMatrix * mvPosition;
 }
 `;
 
 const PLUME_FRAG = /* glsl */ `
 uniform vec3 uColor;
+uniform sampler2D uMap;
+varying float vAlpha;
+void main() {
+  vec4 tex = texture2D(uMap, gl_PointCoord);
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+  float puff = exp(-r * r * 1.85) * (0.42 + 0.58 * tex.a);
+  float a = puff * vAlpha * tex.a;
+  if (a < 0.01) discard;
+  vec3 col = uColor * (0.78 + 0.34 * tex.r);
+  gl_FragColor = vec4(col, a);
+}
+`;
+
+const SPARK_VERT = /* glsl */ `
+attribute float aSize;
+attribute float aAlpha;
+uniform float uScale;
+varying float vAlpha;
+void main() {
+  vAlpha = aAlpha;
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = clamp(aSize * uScale / max(0.4, -mvPosition.z), 1.5, 48.0);
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const SPARK_FRAG = /* glsl */ `
 varying float vAlpha;
 void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
   float r = length(p);
   if (r > 1.0) discard;
-  float puff = exp(-r * r * 2.4) * (0.55 + 0.45 * (1.0 - r));
-  float a = puff * vAlpha;
-  if (a < 0.012) discard;
-  gl_FragColor = vec4(uColor, a);
+  float core = exp(-r * r * 9.5);
+  float halo = exp(-r * r * 3.1) * 0.45;
+  float a = (core + halo) * vAlpha;
+  if (a < 0.02) discard;
+  vec3 col = mix(vec3(1.35, 0.72, 0.28), vec3(1.45, 1.28, 0.92), core);
+  gl_FragColor = vec4(col, a);
 }
 `;
 
@@ -338,6 +372,55 @@ function makeAtmoEntryTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function makeSmokeTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 256);
+    const blobs: Array<[number, number, number, number]> = [
+      [128, 128, 92, 0.72],
+      [96, 118, 58, 0.42],
+      [158, 112, 54, 0.4],
+      [118, 156, 62, 0.46],
+      [150, 150, 50, 0.38],
+      [110, 100, 44, 0.34],
+      [142, 92, 40, 0.3],
+    ];
+    for (const [x, y, r, a] of blobs) {
+      const g = ctx.createRadialGradient(x, y, r * 0.08, x, y, r);
+      g.addColorStop(0, `rgba(255,255,255,${a})`);
+      g.addColorStop(0.45, `rgba(236,236,236,${a * 0.55})`);
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const img = ctx.getImageData(0, 0, 256, 256);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const n = 0.82 + Math.random() * 0.18;
+      img.data[i] = Math.min(255, img.data[i] * n);
+      img.data[i + 1] = Math.min(255, img.data[i + 1] * n);
+      img.data[i + 2] = Math.min(255, img.data[i + 2] * n);
+      img.data[i + 3] = Math.min(255, img.data[i + 3] * (0.78 + Math.random() * 0.22));
+    }
+    ctx.putImageData(img, 0, 0);
+    const fade = ctx.createRadialGradient(128, 128, 70, 128, 128, 126);
+    fade.addColorStop(0, 'rgba(0,0,0,0)');
+    fade.addColorStop(1, 'rgba(0,0,0,1)');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, 256, 256);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  tex.premultiplyAlpha = false;
+  return tex;
+}
+
 function makeGlowMaterial(color: number, opacity: number): THREE.MeshBasicMaterial {
   return new THREE.MeshBasicMaterial({
     color,
@@ -417,6 +500,13 @@ export class SpaceVfxRenderer {
   private warpCore: THREE.Mesh;
   private warpUniforms: Record<string, THREE.IUniform>;
   private warpRings: THREE.Mesh[];
+  private chargeFilaments: THREE.LineSegments;
+  private chargeGeom: THREE.BufferGeometry;
+  private chargePositions: Float32Array;
+  private chargeColors: Float32Array;
+  private chargeDirs: Float32Array;
+  private chargePhase: Float32Array;
+  private chargeRings: THREE.Mesh[];
   private dust: THREE.LineSegments;
   private dustGeom: THREE.BufferGeometry;
   private dustPositions: Float32Array;
@@ -427,6 +517,13 @@ export class SpaceVfxRenderer {
   private plumeSizes: Float32Array;
   private plumeAlphas: Float32Array;
   private plumeUniforms: Record<string, THREE.IUniform>;
+  private plumeMap: THREE.CanvasTexture;
+  private sparks: THREE.Points;
+  private sparkGeom: THREE.BufferGeometry;
+  private sparkPositions: Float32Array;
+  private sparkSizes: Float32Array;
+  private sparkAlphas: Float32Array;
+  private sparkUniforms: Record<string, THREE.IUniform>;
   private lastElapsed = 0;
   private tmpForward = new THREE.Vector3();
   private tmpRight = new THREE.Vector3();
@@ -648,6 +745,66 @@ export class SpaceVfxRenderer {
       this.group.add(ring);
     }
 
+    this.chargePositions = new Float32Array(CHARGE_FILAMENT_COUNT * 2 * 3);
+    this.chargeColors = new Float32Array(CHARGE_FILAMENT_COUNT * 2 * 3);
+    this.chargeDirs = new Float32Array(CHARGE_FILAMENT_COUNT * 3);
+    this.chargePhase = new Float32Array(CHARGE_FILAMENT_COUNT);
+    for (let i = 0; i < CHARGE_FILAMENT_COUNT; i++) {
+      const u = Math.random();
+      const v = Math.random();
+      const theta = u * Math.PI * 2;
+      const phi = Math.acos(2 * v - 1);
+      this.chargeDirs[i * 3] = Math.sin(phi) * Math.cos(theta);
+      this.chargeDirs[i * 3 + 1] = Math.sin(phi) * Math.sin(theta);
+      this.chargeDirs[i * 3 + 2] = Math.cos(phi);
+      this.chargePhase[i] = Math.random();
+      const violet = i % 3 === 0;
+      const r = violet ? 0.72 : 0.38;
+      const g = violet ? 0.48 : 0.95;
+      const b = violet ? 1.25 : 1.35;
+      const o = i * 6;
+      this.chargeColors[o] = r;
+      this.chargeColors[o + 1] = g;
+      this.chargeColors[o + 2] = b;
+      this.chargeColors[o + 3] = r * 1.25;
+      this.chargeColors[o + 4] = g * 1.15;
+      this.chargeColors[o + 5] = b * 1.2;
+    }
+    this.chargeGeom = new THREE.BufferGeometry();
+    this.chargeGeom.setAttribute('position', new THREE.BufferAttribute(this.chargePositions, 3));
+    this.chargeGeom.setAttribute('color', new THREE.BufferAttribute(this.chargeColors, 3));
+    this.chargeFilaments = new THREE.LineSegments(
+      this.chargeGeom,
+      new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.chargeFilaments.frustumCulled = false;
+    this.chargeFilaments.visible = false;
+    this.group.add(this.chargeFilaments);
+
+    this.chargeRings = [];
+    for (let i = 0; i < CHARGE_RING_COUNT; i++) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(1, 0.045, 8, 56),
+        new THREE.MeshBasicMaterial({
+          color: i % 2 === 0 ? 0x7af0ff : 0xc4a8ff,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      ring.frustumCulled = false;
+      ring.visible = false;
+      this.chargeRings.push(ring);
+      this.group.add(ring);
+    }
+
     this.dustWorld = new Float32Array(DUST_COUNT * 3);
     this.dustPositions = new Float32Array(DUST_COUNT * 2 * 3);
     for (let i = 0; i < DUST_COUNT; i++) {
@@ -677,9 +834,11 @@ export class SpaceVfxRenderer {
     this.plumeGeom.setAttribute('position', new THREE.BufferAttribute(this.plumePositions, 3));
     this.plumeGeom.setAttribute('aSize', new THREE.BufferAttribute(this.plumeSizes, 1));
     this.plumeGeom.setAttribute('aAlpha', new THREE.BufferAttribute(this.plumeAlphas, 1));
+    this.plumeMap = makeSmokeTexture();
     this.plumeUniforms = {
       uColor: { value: new THREE.Color(0.72, 0.62, 0.48) },
       uScale: { value: 420 },
+      uMap: { value: this.plumeMap },
     };
     this.plume = new THREE.Points(
       this.plumeGeom,
@@ -695,6 +854,29 @@ export class SpaceVfxRenderer {
     this.plume.frustumCulled = false;
     this.plume.visible = false;
     this.group.add(this.plume);
+
+    this.sparkPositions = new Float32Array(SPARK_COUNT * 3);
+    this.sparkSizes = new Float32Array(SPARK_COUNT);
+    this.sparkAlphas = new Float32Array(SPARK_COUNT);
+    this.sparkGeom = new THREE.BufferGeometry();
+    this.sparkGeom.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3));
+    this.sparkGeom.setAttribute('aSize', new THREE.BufferAttribute(this.sparkSizes, 1));
+    this.sparkGeom.setAttribute('aAlpha', new THREE.BufferAttribute(this.sparkAlphas, 1));
+    this.sparkUniforms = { uScale: { value: 420 } };
+    this.sparks = new THREE.Points(
+      this.sparkGeom,
+      new THREE.ShaderMaterial({
+        uniforms: this.sparkUniforms,
+        vertexShader: SPARK_VERT,
+        fragmentShader: SPARK_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.sparks.frustumCulled = false;
+    this.sparks.visible = false;
+    this.group.add(this.sparks);
 
     this.landingRingMat = makeGlowMaterial(RETICLE_CYAN, 0.92);
     this.landingInnerMat = makeGlowMaterial(RETICLE_CYAN, 0.78);
@@ -868,6 +1050,7 @@ export class SpaceVfxRenderer {
     this.starUniforms.uTime.value = elapsedTime;
     this.starUniforms.uScale.value = scale * (110000 / 820);
     this.plumeUniforms.uScale.value = scale;
+    this.sparkUniforms.uScale.value = scale;
     this.nebulaUniforms.uTime.value = elapsedTime;
     this.stars.rotation.y = elapsedTime * 0.002;
     this.nebula.rotation.y = elapsedTime * 0.0012;
@@ -895,6 +1078,7 @@ export class SpaceVfxRenderer {
 
   dispose(): void {
     disposeTree(this.group);
+    this.plumeMap.dispose();
     this.group.clear();
   }
 
@@ -1032,15 +1216,18 @@ export class SpaceVfxRenderer {
     elapsedTime: number
   ): void {
     const intensity = THREE.MathUtils.clamp(jump.tunnelIntensity, 0, 1);
-    const active = intensity > 0.01;
-    this.streaks.visible = active;
-    this.warpCore.visible = active;
-    for (const ring of this.warpRings) ring.visible = active;
+    const charging = jump.phase === 'CHARGING';
+    const tunneling = jump.phase === 'JUMPING' || jump.phase === 'ARRIVING';
+    const tunnelActive = tunneling && intensity > 0.01;
+    this.streaks.visible = tunnelActive;
+    this.warpCore.visible = tunnelActive;
+    for (const ring of this.warpRings) ring.visible = tunnelActive;
+    this.chargeFilaments.visible = charging;
+    for (const ring of this.chargeRings) ring.visible = charging;
     const streakMat = this.streaks.material as THREE.LineBasicMaterial;
     streakMat.opacity = intensity * 0.95;
     this.warpUniforms.uIntensity.value = intensity;
     this.warpUniforms.uTime.value = elapsedTime;
-    if (!active) return;
 
     this.tmpQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
     this.tmpForward.set(0, 0, -1).applyQuaternion(this.tmpQuat);
@@ -1050,6 +1237,14 @@ export class SpaceVfxRenderer {
     const originX = cameraMode === 'COCKPIT' ? 0 : ship.position.x - cameraWorldPos.x;
     const originY = cameraMode === 'COCKPIT' ? 0 : ship.position.y - cameraWorldPos.y;
     const originZ = cameraMode === 'COCKPIT' ? 0 : ship.position.z - cameraWorldPos.z;
+
+    if (charging) {
+      this.updateWarpCharge(originX, originY, originZ, jump.phaseProgress, elapsedTime);
+    } else {
+      (this.chargeFilaments.material as THREE.LineBasicMaterial).opacity = 0;
+    }
+
+    if (!tunnelActive) return;
 
     const speed = 22 + intensity * 110;
     const length = 5 + intensity * 46;
@@ -1103,6 +1298,68 @@ export class SpaceVfxRenderer {
       ring.scale.set(radius, radius, radius);
       const mat = ring.material as THREE.MeshBasicMaterial;
       mat.opacity = intensity * (0.28 + 0.45 * (1.0 - Math.abs(travel - 0.5) * 1.4));
+    }
+  }
+
+  private updateWarpCharge(
+    originX: number,
+    originY: number,
+    originZ: number,
+    phaseProgress: number,
+    elapsedTime: number
+  ): void {
+    const p = THREE.MathUtils.clamp(phaseProgress, 0, 1);
+    const pull = p * p * (3 - 2 * p);
+    const aftX = originX - this.tmpForward.x * 4.6;
+    const aftY = originY - this.tmpForward.y * 4.6;
+    const aftZ = originZ - this.tmpForward.z * 4.6;
+    const filamentMat = this.chargeFilaments.material as THREE.LineBasicMaterial;
+    filamentMat.opacity = 0.28 + pull * 0.7;
+
+    for (let i = 0; i < CHARGE_FILAMENT_COUNT; i++) {
+      const dx = this.chargeDirs[i * 3];
+      const dy = this.chargeDirs[i * 3 + 1];
+      const dz = this.chargeDirs[i * 3 + 2];
+      const swirl = elapsedTime * (1.6 + pull * 3.4) + this.chargePhase[i] * Math.PI * 2;
+      const cs = Math.cos(swirl);
+      const sn = Math.sin(swirl);
+      const rx = dx * cs - dy * sn;
+      const ry = dx * sn + dy * cs;
+      const rz = dz;
+      const outer = 35 * (1 - pull * 0.82) + 4 * (1 - pull);
+      const inner = 1.4 + (1 - pull) * 3.2;
+      const travel = (this.chargePhase[i] + elapsedTime * (0.55 + pull * 1.4)) % 1;
+      const radius = THREE.MathUtils.lerp(outer, inner, travel * (0.35 + pull * 0.65));
+      const px =
+        originX + this.tmpRight.x * rx * radius + this.tmpUp.x * ry * radius + this.tmpForward.x * rz * radius * 0.72;
+      const py =
+        originY + this.tmpRight.y * rx * radius + this.tmpUp.y * ry * radius + this.tmpForward.y * rz * radius * 0.72;
+      const pz =
+        originZ + this.tmpRight.z * rx * radius + this.tmpUp.z * ry * radius + this.tmpForward.z * rz * radius * 0.72;
+      const qx = THREE.MathUtils.lerp(px, aftX, 0.28 + pull * 0.55);
+      const qy = THREE.MathUtils.lerp(py, aftY, 0.28 + pull * 0.55);
+      const qz = THREE.MathUtils.lerp(pz, aftZ, 0.28 + pull * 0.55);
+      const o = i * 6;
+      this.chargePositions[o] = px;
+      this.chargePositions[o + 1] = py;
+      this.chargePositions[o + 2] = pz;
+      this.chargePositions[o + 3] = qx;
+      this.chargePositions[o + 4] = qy;
+      this.chargePositions[o + 5] = qz;
+    }
+    (this.chargeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+
+    this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.tmpForward);
+    for (let i = 0; i < CHARGE_RING_COUNT; i++) {
+      const ring = this.chargeRings[i];
+      const peak = Math.pow(p, 1.35);
+      const pulse = 0.78 + 0.22 * Math.sin(elapsedTime * (6.5 + peak * 8) + i * 1.3);
+      const radius = (4.2 + i * 1.8 + peak * (10 + i * 3.4)) * pulse;
+      ring.position.set(originX, originY, originZ);
+      ring.quaternion.copy(this.tmpQuat);
+      ring.scale.set(radius, radius, radius);
+      const mat = ring.material as THREE.MeshBasicMaterial;
+      mat.opacity = (0.12 + peak * 0.78) * (0.55 + 0.45 * pulse) * (1 - i * 0.12);
     }
   }
 
@@ -1321,16 +1578,15 @@ export class SpaceVfxRenderer {
     jump: JumpState,
     elapsedTime: number
   ): void {
+    const smoke = THREE.MathUtils.clamp(ship.takeoffSmokeIntensity, 0, 1);
     const thrusting = ship.vtolThrottle > 0.06 || ship.throttle > 0.15;
-    const padSteam =
-      planet.landable &&
-      ship.distanceToPad < PAD_STEAM_DIST &&
-      ship.altitudeAGL < PAD_STEAM_AGL &&
-      (ship.throttle > 0.15 || ship.vtolThrottle > 0.15);
-    const dustWash = planet.landable && ship.altitudeAGL < DUST_PLUME_AGL && thrusting;
-    const active = jump.tunnelIntensity <= 0.01 && (padSteam || dustWash);
+    const nearGround = planet.landable && ship.altitudeAGL < Math.max(PAD_STEAM_AGL, DUST_PLUME_AGL);
+    const thrustDrive = nearGround && thrusting ? Math.max(ship.vtolThrottle, ship.throttle * 0.72) : 0;
+    const intensity = Math.max(smoke, thrustDrive);
+    const active = jump.tunnelIntensity <= 0.01 && planet.landable && intensity > 0.035;
     this.plume.visible = active;
     this.groundWash.visible = active;
+    this.sparks.visible = active && intensity > 0.25;
     if (!active) return;
 
     const sample = samplePlanetTerrain(planet, ship.position);
@@ -1345,57 +1601,77 @@ export class SpaceVfxRenderer {
     const gx = this.tmpNormal.x * groundR - cameraWorldPos.x;
     const gy = this.tmpNormal.y * groundR - cameraWorldPos.y;
     const gz = this.tmpNormal.z * groundR - cameraWorldPos.z;
-    const thrust = Math.max(ship.vtolThrottle, ship.throttle * 0.7);
-    const fadeSpan = padSteam ? PAD_STEAM_AGL : DUST_PLUME_AGL;
-    const fade = 1 - THREE.MathUtils.clamp(ship.altitudeAGL / fadeSpan, 0, 1);
+    const fadeSpan = ship.distanceToPad < PAD_STEAM_DIST ? PAD_STEAM_AGL : DUST_PLUME_AGL;
+    const fade = Math.max(smoke, 1 - THREE.MathUtils.clamp(ship.altitudeAGL / fadeSpan, 0, 1));
+    const padBlend = 1 - THREE.MathUtils.clamp((ship.distanceToPad - 18) / (PAD_STEAM_DIST - 18), 0, 1);
+    const mid = planet.palette.mid;
+    const dustR = mid[0] * 0.78 + 0.22;
+    const dustG = mid[1] * 0.78 + 0.18;
+    const dustB = mid[2] * 0.78 + 0.14;
+    const steamR = 1.12;
+    const steamG = 1.08;
+    const steamB = 1.02;
+    this.plumeUniforms.uColor.value.setRGB(
+      THREE.MathUtils.lerp(dustR, steamR, padBlend),
+      THREE.MathUtils.lerp(dustG, steamG, padBlend),
+      THREE.MathUtils.lerp(dustB, steamB, padBlend)
+    );
+    this.groundWashMat.color.setRGB(
+      THREE.MathUtils.lerp(mid[0] * 0.7 + 0.35, 1.12, padBlend),
+      THREE.MathUtils.lerp(mid[1] * 0.7 + 0.28, 0.96, padBlend),
+      THREE.MathUtils.lerp(mid[2] * 0.7 + 0.18, 0.82, padBlend)
+    );
 
-    if (padSteam) {
-      this.plumeUniforms.uColor.value.setRGB(1.18, 0.96, 0.72);
-      this.groundWashMat.color.setRGB(1.15, 0.82, 0.48);
-    } else {
-      const mid = planet.palette.mid;
-      this.plumeUniforms.uColor.value.setRGB(
-        mid[0] * 0.78 + 0.22,
-        mid[1] * 0.78 + 0.18,
-        mid[2] * 0.78 + 0.14
-      );
-      this.groundWashMat.color.setRGB(
-        mid[0] * 0.7 + 0.35,
-        mid[1] * 0.7 + 0.28,
-        mid[2] * 0.7 + 0.18
-      );
-    }
-
-    const swirl = padSteam ? 1.15 : 0.85;
-    const expand = padSteam ? 22 + thrust * 34 : 11 + thrust * 16;
-    const lift = padSteam ? 3.4 + thrust * 5.2 : 2.1 + thrust * 3.2;
-    const sizeBoost = padSteam ? 2.4 : 1.0;
+    const swirl = 0.95 + intensity * 0.45;
+    const expand = 11 + intensity * 15;
 
     for (let i = 0; i < PLUME_COUNT; i++) {
-      const life = (elapsedTime * (0.62 + thrust * (padSteam ? 1.15 : 0.72)) + i / PLUME_COUNT) % 1;
+      const life = (elapsedTime * (0.48 + intensity * 0.95) + i / PLUME_COUNT) % 1;
       const ang =
         (i / PLUME_COUNT) * Math.PI * 2 +
         elapsedTime * swirl +
-        Math.sin(elapsedTime * 2.4 + i * 0.7) * (padSteam ? 0.55 : 0.85);
-      const radius = (padSteam ? 2.4 : 1.5) + life * expand * (padSteam ? 0.55 + life * 0.9 : 1);
-      const height = life * lift * (1 - life * 0.35);
+        Math.sin(elapsedTime * 2.1 + i * 0.63) * 0.7;
+      const diameter = THREE.MathUtils.lerp(4, 26, life) * (0.72 + intensity * 0.38);
+      const radius = diameter * 0.5 * (0.35 + life * 0.9);
+      const curl = life * life * (2.4 + intensity * 3.6) * (radius / Math.max(1, expand));
+      const height = life * (1.6 + intensity * 3.4) * (1 - life * 0.22) + curl;
       const tx = this.tmpTangent.x * Math.cos(ang) + this.tmpBitangent.x * Math.sin(ang);
       const ty = this.tmpTangent.y * Math.cos(ang) + this.tmpBitangent.y * Math.sin(ang);
       const tz = this.tmpTangent.z * Math.cos(ang) + this.tmpBitangent.z * Math.sin(ang);
       this.plumePositions[i * 3] = gx + tx * radius + this.tmpNormal.x * height;
       this.plumePositions[i * 3 + 1] = gy + ty * radius + this.tmpNormal.y * height;
       this.plumePositions[i * 3 + 2] = gz + tz * radius + this.tmpNormal.z * height;
-      this.plumeSizes[i] = (1.5 + life * 5.4) * sizeBoost * (padSteam ? 1 + life * 0.8 : 1);
-      this.plumeAlphas[i] = (1 - life) * fade * (padSteam ? 0.34 + thrust * 0.5 : 0.2 + thrust * 0.36);
+      this.plumeSizes[i] = diameter * (0.85 + life * 0.35);
+      this.plumeAlphas[i] = (1 - life) * (1 - life * 0.25) * fade * (0.28 + intensity * 0.58);
     }
     (this.plumeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aAlpha') as THREE.BufferAttribute).needsUpdate = true;
 
+    if (intensity > 0.25) {
+      for (let i = 0; i < SPARK_COUNT; i++) {
+        const life = (elapsedTime * (1.8 + intensity * 2.4) + i / SPARK_COUNT) % 1;
+        const ang = (i / SPARK_COUNT) * Math.PI * 2 + elapsedTime * 3.4 + i * 0.37;
+        const radius = 0.4 + life * (2.2 + intensity * 4.8);
+        const height = 0.35 + life * (1.8 + intensity * 2.6) * (1 - life);
+        const tx = this.tmpTangent.x * Math.cos(ang) + this.tmpBitangent.x * Math.sin(ang);
+        const ty = this.tmpTangent.y * Math.cos(ang) + this.tmpBitangent.y * Math.sin(ang);
+        const tz = this.tmpTangent.z * Math.cos(ang) + this.tmpBitangent.z * Math.sin(ang);
+        this.sparkPositions[i * 3] = gx + tx * radius + this.tmpNormal.x * height;
+        this.sparkPositions[i * 3 + 1] = gy + ty * radius + this.tmpNormal.y * height;
+        this.sparkPositions[i * 3 + 2] = gz + tz * radius + this.tmpNormal.z * height;
+        this.sparkSizes[i] = (0.55 + (1 - life) * 1.4) * (0.8 + intensity);
+        this.sparkAlphas[i] = (1 - life) * fade * (0.45 + intensity * 0.5);
+      }
+      (this.sparkGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      (this.sparkGeom.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
+      (this.sparkGeom.getAttribute('aAlpha') as THREE.BufferAttribute).needsUpdate = true;
+    }
+
     this.groundWash.position.set(gx, gy, gz);
     this.orientFlush(this.groundWash, this.tmpNormal.x, this.tmpNormal.y, this.tmpNormal.z);
-    const washScale = (padSteam ? 2.4 : 1.35) + thrust * (padSteam ? 3.8 : 2.2);
+    const washScale = 1.6 + intensity * 4.6 + padBlend * 1.4;
     this.groundWash.scale.setScalar(washScale);
-    this.groundWashMat.opacity = fade * (padSteam ? 0.42 + thrust * 0.38 : 0.22 + thrust * 0.28);
+    this.groundWashMat.opacity = fade * (0.28 + intensity * 0.46);
   }
 }

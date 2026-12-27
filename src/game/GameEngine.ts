@@ -18,6 +18,7 @@ import { FlightController } from '../physics/flightController.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
 import { ShipRenderer } from '../render/ShipRenderer.ts';
 import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
+import { StationAndNpcRenderer } from '../render/StationAndNpcRenderer.ts';
 import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
 import { HudManager } from '../ui/HudManager.ts';
 import { InputManager } from '../ui/InputManager.ts';
@@ -41,6 +42,7 @@ export class GameEngine {
   private readonly flight: FlightController;
   private readonly planetRenderer: PlanetRenderer;
   private readonly shipRenderer: ShipRenderer;
+  private readonly stationRenderer: StationAndNpcRenderer;
   private readonly vfxRenderer: SpaceVfxRenderer;
   private readonly sound: SoundEngine;
   private readonly input: InputManager;
@@ -65,8 +67,13 @@ export class GameEngine {
   private orbitalPitch = 0.38;
   private orbitalDistance = 5200;
 
-  // Tactile camera impulse shake (decays smoothly on touchdown / warp / thrust)
+  // Tactile camera shake impulses (takeoff blast, landing touchdown, docking clamp, warp)
   private shakeImpulse = 0;
+  private landingImpactJolt = 0;
+
+  // Smoothed camera framing factors
+  private landingCamBlend = 0;
+  private dockedCamBlend = 0;
 
   // Smoothed camera world state
   private readonly cameraWorldPos: Vec3 = { x: 0, y: 0, z: 0 };
@@ -81,11 +88,9 @@ export class GameEngine {
   private pendingToggleGear = false;
   private pendingToggleHover = false;
   private pendingToggleAutoLand = false;
+  private pendingToggleDocking = false;
   private pendingTimeWarpDelta = 0;
   private pendingQuickOrbit = false;
-
-  // Smoothed landing-approach camera framing factor (0 = cruise, 1 = final approach)
-  private landingCamBlend = 0;
 
   // Reusable Three.js scratch vectors
   private readonly tmpQuat = new THREE.Quaternion();
@@ -193,6 +198,9 @@ export class GameEngine {
     this.scene.add(this.shipRenderer.group);
     this.camera.add(this.shipRenderer.cockpitGroup);
 
+    this.stationRenderer = new StationAndNpcRenderer();
+    this.scene.add(this.stationRenderer.group);
+
     this.vfxRenderer = new SpaceVfxRenderer();
     this.vfxRenderer.setPlanet(homeworld);
     this.scene.add(this.vfxRenderer.group);
@@ -223,6 +231,9 @@ export class GameEngine {
       },
       onToggleAutoLand: () => {
         this.pendingToggleAutoLand = true;
+      },
+      onToggleDocking: () => {
+        this.pendingToggleDocking = true;
       },
       onSetTimeWarpDelta: (delta) => {
         this.pendingTimeWarpDelta += delta;
@@ -283,6 +294,7 @@ export class GameEngine {
     this.galaxyMap.dispose();
     this.planetRenderer.dispose();
     this.shipRenderer.dispose();
+    this.stationRenderer.dispose();
     this.vfxRenderer.dispose();
     this.sound.dispose();
     this.composer?.dispose();
@@ -359,7 +371,7 @@ export class GameEngine {
       const target = getPlanetById(planetId);
       this.setGalaxyMapOpen(false);
       this.shakeImpulse = Math.max(this.shakeImpulse, 0.35);
-      this.showStatus(`Spooling Jump Drive → ${target.name}`, 4.5);
+      this.showStatus(`Charging Warp Drive (3.0s) → ${target.name}`, 3.5);
     } else if (res.reason) {
       this.showStatus(res.reason, 3.8);
     }
@@ -375,6 +387,8 @@ export class GameEngine {
       ship: this.flight.getShipState(),
       orbit: this.flight.getOrbitElements(),
       jump: this.flight.getJumpState(),
+      station: this.flight.getStationState(),
+      npcShips: this.flight.getNpcShips(),
       cameraMode: this.cameraMode,
       timeWarp: this.flight.getTimeWarp(),
       galaxyMapOpen: this.galaxyMapOpen,
@@ -400,6 +414,7 @@ export class GameEngine {
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
       toggleAutoLand: base.toggleAutoLand || this.pendingToggleAutoLand,
+      toggleDocking: base.toggleDocking || this.pendingToggleDocking,
       timeWarpDelta: base.timeWarpDelta + this.pendingTimeWarpDelta,
       quickOrbitAssist: base.quickOrbitAssist || this.pendingQuickOrbit,
     };
@@ -407,6 +422,7 @@ export class GameEngine {
     this.pendingToggleGear = false;
     this.pendingToggleHover = false;
     this.pendingToggleAutoLand = false;
+    this.pendingToggleDocking = false;
     this.pendingTimeWarpDelta = 0;
     this.pendingQuickOrbit = false;
     return merged;
@@ -468,7 +484,6 @@ export class GameEngine {
     );
 
     if (this.cameraMode === 'COCKPIT') {
-      // First-person starship command bridge seat
       this.cameraWorldPos.x =
         ship.position.x + this.tmpForward.x * 1.9 + this.tmpUp.x * 1.15;
       this.cameraWorldPos.y =
@@ -478,7 +493,6 @@ export class GameEngine {
       this.camera.quaternion.copy(this.tmpQuat);
       this.cameraInitialized = true;
     } else if (this.cameraMode === 'ORBITAL') {
-      // Planet-centered orbital overview showing the entire trajectory ring
       const cosP = Math.cos(this.orbitalPitch);
       const sinP = Math.sin(this.orbitalPitch);
       const sinY = Math.sin(this.orbitalYaw);
@@ -506,9 +520,8 @@ export class GameEngine {
       );
       this.camera.quaternion.setFromRotationMatrix(this.tmpLookMat);
     } else {
-      // CHASE camera: anchored behind the starship, respecting planet up near ground
       const groundBlend =
-        jump.tunnelIntensity > 0.05
+        jump.tunnelIntensity > 0.05 || ship.dockingPhase !== 'FREE'
           ? 0
           : THREE.MathUtils.clamp(1 - ship.altitudeAGL / 450, 0, 1);
 
@@ -535,8 +548,11 @@ export class GameEngine {
       const targetLandCam = descendingNearGround ? 1 : 0;
       this.landingCamBlend += (targetLandCam - this.landingCamBlend) * Math.min(1, 2.5 * dt);
 
+      const targetDockCam = ship.dockingPhase === 'DOCKED' ? 1 : ship.dockingPhase === 'APPROACH' ? 0.55 : 0;
+      this.dockedCamBlend += (targetDockCam - this.dockedCamBlend) * Math.min(1, 2.2 * dt);
+
       const effectivePitch = THREE.MathUtils.clamp(
-        this.chasePitch + this.landingCamBlend * 0.22,
+        this.chasePitch + this.landingCamBlend * 0.22 + this.dockedCamBlend * 0.08,
         -1.25,
         1.25
       );
@@ -546,7 +562,11 @@ export class GameEngine {
       const cosY = Math.cos(this.chaseYaw);
 
       const jumpPullback = jump.tunnelIntensity * 9;
-      const dist = this.chaseDistance + jumpPullback + this.landingCamBlend * 6;
+      const dist =
+        this.chaseDistance +
+        jumpPullback +
+        this.landingCamBlend * 6 +
+        this.dockedCamBlend * 18;
 
       this.tmpOffset
         .set(0, 0, 0)
@@ -564,14 +584,14 @@ export class GameEngine {
       this.cameraWorldPos.z += (desiredZ - this.cameraWorldPos.z) * blend;
       this.cameraInitialized = true;
 
-      // Look slightly downward toward ground reticle during final approach
       const lookDrop = this.landingCamBlend * 3.8;
+      const lookAhead = 3.5 + this.dockedCamBlend * 14;
       const lookX =
-        ship.position.x + this.tmpForward.x * 3.5 - basisUp.x * lookDrop - this.cameraWorldPos.x;
+        ship.position.x + this.tmpForward.x * lookAhead - basisUp.x * lookDrop - this.cameraWorldPos.x;
       const lookY =
-        ship.position.y + this.tmpForward.y * 3.5 - basisUp.y * lookDrop - this.cameraWorldPos.y;
+        ship.position.y + this.tmpForward.y * lookAhead - basisUp.y * lookDrop - this.cameraWorldPos.y;
       const lookZ =
-        ship.position.z + this.tmpForward.z * 3.5 - basisUp.z * lookDrop - this.cameraWorldPos.z;
+        ship.position.z + this.tmpForward.z * lookAhead - basisUp.z * lookDrop - this.cameraWorldPos.z;
       this.tmpTarget.set(lookX, lookY, lookZ);
       this.tmpLookMat.lookAt(new THREE.Vector3(0, 0, 0), this.tmpTarget, basisUp);
       this.tmpCamQuat.setFromRotationMatrix(this.tmpLookMat);
@@ -581,38 +601,71 @@ export class GameEngine {
       );
     }
 
-    // Subtle tactile camera micro-shake on thrust, reentry heat, jump, or touchdown
-    this.shakeImpulse = Math.max(0, this.shakeImpulse - dt * 1.8);
+    // Pronounced camera shake for takeoff ground-blast, landing wash/touchdown, reentry & 3s warp charge
+    this.shakeImpulse = Math.max(0, this.shakeImpulse - dt * 1.9);
+    this.landingImpactJolt = Math.max(0, this.landingImpactJolt - dt * 2.8);
+
+    // Floating-origin invariant: camera sits near (0,0,0), with tiny translational micro-jolt on shake
+    this.camera.position.set(0, 0, 0);
+
     if (this.cameraMode !== 'ORBITAL') {
-      const continuousShake =
-        ship.reentryHeat * 0.008 +
-        jump.tunnelIntensity * 0.006 +
-        (ship.throttle * 0.0014 + ship.vtolThrottle * 0.0012);
-      const shakeMag = continuousShake + this.shakeImpulse * 0.014;
-      if (shakeMag > 0.0002) {
+      const smokeShake = (ship.takeoffSmokeIntensity || 0) * 0.0115;
+      const chargeShake =
+        jump.phase === 'CHARGING'
+          ? jump.phaseProgress * jump.phaseProgress * 0.011
+          : jump.tunnelIntensity * 0.007;
+      const flightShake =
+        ship.reentryHeat * 0.009 +
+        ship.throttle * 0.0018 +
+        ship.vtolThrottle * 0.0016;
+      const rotShake =
+        smokeShake +
+        chargeShake +
+        flightShake +
+        this.shakeImpulse * 0.018 +
+        this.landingImpactJolt * 0.028;
+
+      if (rotShake > 0.0002) {
         const t = this.elapsedTime;
+        const lowFreq = Math.sin(t * 21.7) * 0.55 + Math.cos(t * 31.3) * 0.45;
+        const hiFreq = Math.sin(t * 53.9) * 0.6 + Math.cos(t * 67.1) * 0.4;
+        const impactDrop = -Math.sin(this.landingImpactJolt * Math.PI) * this.landingImpactJolt * 0.035;
         this.tmpShakeEuler.set(
-          Math.sin(t * 43.1) * shakeMag,
-          Math.cos(t * 37.7) * shakeMag,
-          Math.sin(t * 29.3) * shakeMag * 0.65
+          (lowFreq * 0.65 + hiFreq * 0.35) * rotShake + impactDrop,
+          (Math.cos(t * 37.7) * 0.6 + Math.sin(t * 59.3) * 0.4) * rotShake,
+          (Math.sin(t * 27.3) * 0.7 + Math.cos(t * 47.9) * 0.3) * rotShake * 0.75
         );
         this.tmpShakeQuat.setFromEuler(this.tmpShakeEuler);
         this.camera.quaternion.multiply(this.tmpShakeQuat);
+
+        // Subtle positional camera jolt during heavy takeoff smoke blast & landing touchdown
+        const posMag =
+          (this.cameraMode === 'COCKPIT' ? 0.045 : 0.24) *
+          (smokeShake * 38 + this.landingImpactJolt * 1.4 + this.shakeImpulse * 0.6);
+        if (posMag > 0.001) {
+          this.camera.position.set(
+            Math.sin(t * 44.3) * posMag,
+            (Math.cos(t * 39.1) - this.landingImpactJolt * 0.85) * posMag,
+            Math.sin(t * 33.7) * posMag * 0.5
+          );
+        }
       }
     }
 
-    // Floating-origin invariant: Three.js camera always sits at origin
-    this.camera.position.set(0, 0, 0);
-
-    // Dynamic hyperspace FOV stretch & HDR bloom boost
-    const targetFov = BASE_FOV + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
+    // Dynamic hyperspace FOV stretch & HDR bloom boost (ramps smoothly across 3s warp charge!)
+    const chargeFov = jump.phase === 'CHARGING' ? jump.phaseProgress * 6 : 0;
+    const targetFov = BASE_FOV + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();
     }
     if (this.bloomPass) {
+      const chargeBloom = jump.phase === 'CHARGING' ? jump.phaseProgress * 0.28 : 0;
       this.bloomPass.strength =
-        BASE_BLOOM_STRENGTH + jump.tunnelIntensity * 0.35 + ship.reentryHeat * 0.18;
+        BASE_BLOOM_STRENGTH +
+        chargeBloom +
+        jump.tunnelIntensity * 0.35 +
+        ship.reentryHeat * 0.18;
     }
   }
 
@@ -636,29 +689,59 @@ export class GameEngine {
 
     const input = this.mergeInputs(rawInput);
 
-    // Track gear & auto-land toggles for audio cues
+    // Track state transitions for audio & tactile camera shake cues
     const prevState = this.flight.getShipState();
     const prevGear = prevState.gearDeployed;
     const prevAutoLand = prevState.autoLandAssist;
+    const prevDockingPhase = prevState.dockingPhase;
+    const prevSolar = prevState.solarPanelDeployed;
+    const prevLanded = prevState.landed;
 
-    // 2. Step orbital & flight physics
+    // 2. Step orbital, station, NPC & flight physics
     const stepRes = this.flight.step(dt, input);
     const ship = this.flight.getShipState();
     const planet = this.flight.getPlanet();
     const jump = this.flight.getJumpState();
+    const station = this.flight.getStationState();
+    const npcShips = this.flight.getNpcShips();
 
-    // Sync touch throttle slider indicator with physics state (e.g. auto-cut on landing)
+    // Sync touch throttle slider indicator with physics state (e.g. auto-cut on landing/docking)
     this.touchControls.syncThrottle(ship.throttle);
 
+    if (prevLanded && !ship.landed) {
+      // Visceral liftoff rumble burst right as the ship breaks pad contact!
+      this.shakeImpulse = Math.max(this.shakeImpulse, 0.72);
+    }
     if (ship.gearDeployed !== prevGear) {
       this.sound.playGearToggle(ship.gearDeployed);
     }
     if (ship.autoLandAssist !== prevAutoLand && !stepRes.justLanded) {
       this.sound.playAssistToggle(ship.autoLandAssist);
     }
+    if (ship.solarPanelDeployed !== prevSolar && jump.phase === 'IDLE') {
+      this.sound.playSolarToggle(ship.solarPanelDeployed);
+      if (!stepRes.statusEvent) {
+        this.showStatus(
+          ship.solarPanelDeployed
+            ? 'Vacuum space — Rotating solar array extending'
+            : 'Retracting rotating solar array',
+          2.6
+        );
+      }
+    }
+    if (ship.dockingPhase !== prevDockingPhase) {
+      if (ship.dockingPhase === 'DOCKED') {
+        this.sound.playDockingEvent(true);
+        this.shakeImpulse = Math.max(this.shakeImpulse, 0.32);
+      } else if (prevDockingPhase === 'DOCKED') {
+        this.sound.playDockingEvent(false);
+        this.shakeImpulse = Math.max(this.shakeImpulse, 0.22);
+      }
+    }
     if (stepRes.justLanded) {
       this.sound.playTouchdown(stepRes.touchdownSpeed, ship.landingScore);
-      this.shakeImpulse = Math.min(1, 0.25 + stepRes.touchdownSpeed / 12);
+      this.landingImpactJolt = Math.min(1.25, 0.45 + stepRes.touchdownSpeed / 9);
+      this.shakeImpulse = Math.min(1.1, 0.35 + stepRes.touchdownSpeed / 10);
     }
     if (stepRes.statusEvent) {
       this.showStatus(stepRes.statusEvent, 4.2);
@@ -671,17 +754,17 @@ export class GameEngine {
       this.vfxRenderer.setPlanet(arrived);
       this.orbitalDistance = arrived.radius * 2.35;
       this.cameraInitialized = false;
-      this.shakeImpulse = 0.45;
+      this.shakeImpulse = 0.55;
       this.showStatus(
         `Arrived in capture orbit around ${arrived.name} (${arrived.designation})`,
         5.0
       );
     }
 
-    // 4. Update camera (floating origin)
+    // 4. Update camera (floating origin + takeoff/landing shake + docked framing)
     this.updateCamera(dt);
 
-    // 5. Update 3D Renderers (passing jump state so the starship jump ring spins & flares!)
+    // 5. Update 3D Renderers
     const orbitPath = this.flight.getOrbitPath(180);
     this.planetRenderer.update(ship.position, this.cameraWorldPos, this.elapsedTime, dt);
     this.shipRenderer.update(
@@ -690,6 +773,13 @@ export class GameEngine {
       this.cameraMode,
       this.elapsedTime,
       jump
+    );
+    this.stationRenderer.update(
+      station,
+      npcShips,
+      ship,
+      this.cameraWorldPos,
+      this.elapsedTime
     );
     this.vfxRenderer.update(
       planet,

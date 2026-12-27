@@ -1,7 +1,8 @@
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type {
-  FlightInput, JumpState, OrbitElements, OrbitPathSample, PlanetDef, Quat, SASMode, ShipState, Vec3,
+  FlightInput, JumpState, NpcShipState, OrbitElements, OrbitPathSample, PlanetDef, Quat, SASMode,
+  ShipState, SpaceStationState, Vec3,
 } from '../core/types.ts';
 import { getPlanetById } from '../data/galaxy.ts';
 import {
@@ -9,6 +10,7 @@ import {
   cross, dot, facing, FORWARD, gravity, length, multiply, rotate, sampleOrbitPath,
   sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
+import { OrbitalTraffic, type StationPose } from './orbitalTraffic.ts';
 
 interface StepResult {
   justLanded: boolean;
@@ -27,6 +29,9 @@ const PHASE_SECONDS = {
   ARRIVING: P.JUMP_ARRIVE_DURATION,
 };
 const zero = (): Vec3 => ({ x: 0, y: 0, z: 0 });
+const difference = (a: Vec3, b: Vec3) => add(a, scale(b, -1));
+const dockPoint = (station: StationPose, offset = 7.5) =>
+  add(station.dockPortPosition, scale(station.dockPortNormal, offset));
 const idleJump = (): JumpState => ({
   phase: 'IDLE', phaseProgress: 0, targetPlanetId: null, tunnelIntensity: 0, blockedReason: null,
 });
@@ -39,6 +44,8 @@ function initialState(planet: PlanetDef, landed: boolean): ShipState {
     ...(landed ? createLandedState(planet) : createCircularOrbitState(planet)),
     angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0, fuel: 1,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, hoverAssist: false, autoLandAssist: false,
+    dockingAssist: false, dockingPhase: 'FREE',
+    solarPanelDeployed: false, solarPanelProgress: 0, solarPanelAngle: 0, takeoffSmokeIntensity: 0,
     sasMode: landed ? 'SURFACE_LEVEL' : 'STAB', landed,
     altitudeASL: 0, altitudeAGL: 0, verticalSpeed: 0, horizontalSpeed: 0, speed: 0,
     atmosphericDensity: 0, dynamicPressure: 0, reentryHeat: 0, gForce: 0, twr: 0, orbitalDeltaV: 0,
@@ -79,7 +86,9 @@ function sasTarget(s: ShipState, radial: Vec3, level: Vec3): Quat | null {
   }
 }
 
-function updateAttitude(s: ShipState, radial: Vec3, dt: number, input?: FlightInput, level = radial) {
+function updateAttitude(
+  s: ShipState, radial: Vec3, dt: number, input?: FlightInput, level = radial, dockingTarget?: Quat,
+) {
   const manual = input && !s.autoLandAssist && (input.pitch || input.yaw || input.roll);
   // Manual steering while airborne releases auto-tracking SAS locks into STAB
   // so the ship holds the pilot's new attitude instead of snapping back.
@@ -93,8 +102,8 @@ function updateAttitude(s: ShipState, radial: Vec3, dt: number, input?: FlightIn
   let desired = zero();
   if (manual && !(s.sasMode === 'SURFACE_LEVEL' && !input.pitch && !input.roll)) {
     desired = scale({ x: input.pitch, y: input.yaw, z: input.roll }, S.MAX_ANGULAR_RATE);
-  } else if (input) {
-    const target = sasTarget(s, radial, level);
+  } else if (input || dockingTarget) {
+    const target = dockingTarget ?? sasTarget(s, radial, level);
     if (target) {
       const q = s.orientation;
       const error = multiply({ x: -q.x, y: -q.y, z: -q.z, w: q.w }, target);
@@ -104,7 +113,8 @@ function updateAttitude(s: ShipState, radial: Vec3, dt: number, input?: FlightIn
     }
     if (manual) desired.y = input.yaw * S.MAX_ANGULAR_RATE;
   }
-  const damping = !input ? 3 : !manual && !s.autoLandAssist && s.sasMode === 'OFF' && !s.landed ? 0.15 : 10;
+  const damping = !input && !dockingTarget ? 3
+    : !manual && !s.autoLandAssist && s.sasMode === 'OFF' && !s.landed ? 0.15 : 10;
   const change = add(desired, scale(s.angularVelocity, -1));
   const maxStep = S.RCS_ANGULAR_ACCEL * dt;
   const delta = scale(change, Math.min(1 - Math.exp(-damping * dt), maxStep / (length(change) || 1)));
@@ -133,6 +143,58 @@ function landingGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: numbe
   const descent = Math.min(clamp(agl * 0.16, 2, 26), 2 + 0.3 * Math.max(0, agl - 15));
   const targetSpeed = speed > 12 ? -Math.min(2, descent * 0.25) : -descent;
   return { up, targetSpeed };
+}
+
+/** Steer in the station's rotating frame, following the short arc above the atmosphere. */
+function dockingGuidance(s: ShipState, station: StationPose, planet: PlanetDef, radial: Vec3) {
+  const axis = station.dockPortNormal;
+  const outward = unit(station.position);
+  const r = length(s.position);
+  // Outside the station orbit, limit frame speed to orbital speed, even on escape trajectories.
+  const omega = scale(cross(outward, station.velocity), 1 / Math.max(r, station.orbitRadius));
+  const frameVelocity = cross(omega, s.position);
+  const relative = difference(s.velocity, frameVelocity);
+  const offset = difference(s.position, dockPoint(station));
+  const along = dot(offset, axis);
+  const distance = length(offset);
+  const maxThrust = S.MAIN_ENGINE_ACCEL * 1.4;
+  let desired: Vec3;
+  if (distance <= 130 && along >= 0) {
+    s.dockingPhase = 'APPROACH';
+    const lateral = difference(offset, scale(axis, along));
+    const closing = clamp(distance * 0.18, 2.2, 16);
+    desired = add(scale(axis, -Math.min(closing, Math.max(0, along - length(lateral) * 0.45))),
+      scale(lateral, -Math.min(1, 20 / (length(lateral) || 1))));
+  } else {
+    s.dockingPhase = 'RENDEZVOUS';
+    // Pass under the station spine when overtaking from astern.
+    const stage = dockPoint(station, 75);
+    const waypoint = add(stage, scale(outward, -85 * clamp(-along / 80) * clamp((600 - distance) / 300)));
+    const tangent = difference(waypoint, scale(radial, dot(waypoint, radial)));
+    const arc = r * Math.atan2(length(tangent), dot(waypoint, radial));
+    const direction = length(tangent) > 1e-8 ? unit(tangent) : axis;
+    const error = add(scale(direction, arc), scale(radial, length(waypoint) - r));
+    // Reserve acceleration for braking by limiting the centripetal force.
+    const alongTrack = dot(direction, frameVelocity);
+    const crossTrack = difference(frameVelocity, scale(direction, alongTrack));
+    const cruise = Math.sqrt(planet.mu / r + maxThrust * 0.7 * r - dot(crossTrack, crossTrack)) - alongTrack;
+    const speed = Math.min(cruise, Math.sqrt(2 * 24 * length(error)), length(error) * 1.5);
+    desired = scale(unit(error), speed);
+  }
+  // Compensate for the rotating frame, orbital curvature and gravity. Limit
+  // the actual applied thrust so approach and cancellation preserve momentum.
+  const drift = difference(relative, scale(radial, dot(radial, relative)));
+  const frame = cross(omega, add(s.velocity, relative));
+  const correction = scale(difference(desired, relative), 3);
+  const acceleration = add(add(frame, correction), scale(radial, -dot(drift, drift) / r));
+  let thrust = difference(acceleration, gravity(s.position, planet.mu));
+  thrust = scale(thrust, Math.min(1, maxThrust / (length(thrust) || 1)));
+  const height = r - planet.radius - planet.atmosphereHeight - 160;
+  const sink = -dot(s.velocity, radial);
+  if (sink > 0 && height < sink ** 2 / (2 * 24) + 5) thrust = scale(radial, maxThrust);
+  const aim = s.dockingPhase === 'APPROACH' ? scale(axis, -1) : unit(thrust);
+  s.throttle = length(thrust) / maxThrust;
+  return { thrust, target: facing(aim, outward) };
 }
 
 function propulsion(
@@ -189,17 +251,31 @@ function landingScore(impact: number, distance: number, slope: number) {
 
 export class FlightController {
   private planet: PlanetDef;
+  private traffic: OrbitalTraffic;
+  private clearingPort = false;
+  private touchdownBurst = 0;
   private ship: ShipState;
   private jump = idleJump();
   private warpIndex = 0;
 
   constructor(initialPlanet: PlanetDef) {
     this.planet = initialPlanet;
+    this.traffic = new OrbitalTraffic(initialPlanet);
     this.ship = initialState(initialPlanet, initialPlanet.landable);
     this.refreshTelemetry();
   }
 
   getPlanet(): PlanetDef { return this.planet; }
+  getStationState(): SpaceStationState {
+    const station = this.traffic.station();
+    const s = this.ship;
+    return {
+      ...station, distanceToShip: length(difference(s.position, station.position)),
+      relativeSpeed: length(difference(s.velocity, station.velocity)),
+      alignment: clamp(-dot(rotate(s.orientation, FORWARD), station.dockPortNormal)),
+    };
+  }
+  getNpcShips(): NpcShipState[] { return this.traffic.npcShips(); }
   getShipState(): ShipState {
     const s = this.ship;
     return {
@@ -221,7 +297,7 @@ export class FlightController {
     const s = this.ship;
     const unsafe = s.landed || s.autoLandAssist || s.altitudeAGL < 250 || s.throttle > 0 || s.vtolThrottle > 0
       || (this.planet.hasAtmosphere && s.altitudeASL < this.planet.atmosphereHeight)
-      || this.jump.phase !== 'IDLE';
+      || s.dockingAssist || s.dockingPhase === 'DOCKED' || this.jump.phase !== 'IDLE';
     this.warpIndex = unsafe || !Number.isFinite(index) ? 0
       : clamp(Math.trunc(index), 0, P.TIME_WARP_LEVELS.length - 1);
   }
@@ -237,6 +313,9 @@ export class FlightController {
   initiateJump(targetPlanetId: string) {
     const result = this.canInitiateJump(targetPlanetId);
     if (result.ok) {
+      if (this.ship.dockingPhase === 'DOCKED') this.undock();
+      this.ship.dockingAssist = false;
+      this.ship.dockingPhase = 'FREE';
       this.warpIndex = 0;
       this.ship.throttle = this.ship.vtolThrottle = 0;
       this.ship.autoLandAssist = false;
@@ -249,12 +328,13 @@ export class FlightController {
   insertIntoQuickOrbit(): void {
     const p = this.planet;
     const s = this.ship;
+    if (s.dockingPhase === 'DOCKED') return;
     const rSafe = p.radius + Math.max(
       p.atmosphereHeight + 280,
       p.radius * P.CAPTURE_ORBIT_ALT_FACTOR
     );
     const currentR = length(s.position);
-    const radial = currentR > 1e-6 ? scale(s.position, 1 / currentR) : unit(p.launchpadDir);
+    const radial = s.landed ? this.traffic.captureRadial() : unit(s.position);
     const keepAltitude = !s.landed && currentR >= rSafe;
     const targetR = keepAltitude ? currentR : rSafe;
 
@@ -263,7 +343,9 @@ export class FlightController {
     const nose = rotate(s.orientation, FORWARD);
     const noseHoriz = add(nose, scale(radial, -dot(nose, radial)));
     let tangent: Vec3;
-    if (length(vHoriz) > 2) {
+    if (s.landed) {
+      tangent = cross(UP, radial);
+    } else if (length(vHoriz) > 2) {
       tangent = unit(vHoriz);
     } else if (length(noseHoriz) > 0.1) {
       tangent = unit(noseHoriz);
@@ -286,6 +368,8 @@ export class FlightController {
     s.gearProgress = 0;
     s.hoverAssist = false;
     s.autoLandAssist = false;
+    s.dockingAssist = false;
+    s.dockingPhase = 'FREE';
     s.landed = false;
     s.sasMode = 'STAB';
     this.jump = idleJump();
@@ -299,6 +383,9 @@ export class FlightController {
 
   private reset(landed: boolean) {
     this.ship = initialState(this.planet, landed);
+    this.traffic = new OrbitalTraffic(this.planet);
+    this.clearingPort = false;
+    this.touchdownBurst = 0;
     this.jump = idleJump();
     this.warpIndex = 0;
     this.refreshTelemetry();
@@ -309,13 +396,19 @@ export class FlightController {
     while (dt > 0 && jump.phase !== 'IDLE') {
       const duration = PHASE_SECONDS[jump.phase];
       const elapsed = Math.min(dt, duration * (1 - jump.phaseProgress));
+      this.traffic.advance(elapsed);
       dt -= elapsed;
       jump.phaseProgress = Math.min(1, jump.phaseProgress + elapsed / duration);
       const t = jump.phaseProgress;
       const smooth = t * t * (3 - 2 * t);
       if (jump.phase === 'CHARGING') {
-        if (elapsed > 0) updateAttitude(this.ship, unit(this.ship.position), elapsed);
-        jump.tunnelIntensity = smooth * 0.35;
+        // Continue coasting while charging, especially during port separation.
+        for (let remaining = elapsed; remaining > 1e-12; remaining -= P.MAX_SUBSTEP) {
+          const h = Math.min(remaining, P.MAX_SUBSTEP);
+          updateAttitude(this.ship, unit(this.ship.position), h);
+          this.drift(h, zero(), density(this.planet, length(this.ship.position) - this.planet.radius));
+        }
+        jump.tunnelIntensity = smooth * 0.42;
       } else {
         jump.tunnelIntensity = jump.phase === 'JUMPING' ? 1 : 1 - smooth;
       }
@@ -326,6 +419,9 @@ export class FlightController {
         jump.tunnelIntensity = 1;
       } else if (jump.phase === 'JUMPING') {
         this.planet = getPlanetById(jump.targetPlanetId!);
+        this.traffic = new OrbitalTraffic(this.planet);
+        this.clearingPort = false;
+        this.touchdownBurst = 0;
         this.ship = initialState(this.planet, false);
         jump.phase = 'ARRIVING';
         result.justArrivedPlanet = this.planet;
@@ -337,6 +433,80 @@ export class FlightController {
     }
   }
 
+  private undock() {
+    const station = this.traffic.station();
+    const s = this.ship;
+    s.position = dockPoint(station, 10.5);
+    s.velocity = add(station.velocity, scale(station.dockPortNormal, 6.5));
+    s.dockingPhase = 'FREE';
+    s.dockingAssist = false;
+    s.sasMode = 'STAB';
+    // Separation starts inside the magnetic capture volume.
+    this.clearingPort = true;
+    return 'Undocked from ' + station.name;
+  }
+
+  private dockingControls(input: FlightInput, result: StepResult) {
+    const s = this.ship;
+    if (s.dockingPhase === 'DOCKED') {
+      if (input.toggleDocking) result.statusEvent = this.undock();
+      return;
+    }
+    const override = (input.setThrottle ?? 0) > 0.15 || input.throttleDelta > 0.15
+      || input.vtolBoost || Math.abs(input.pitch) > 0.3 || Math.abs(input.yaw) > 0.3;
+    if (s.dockingAssist && (input.toggleDocking || override || input.toggleAutoLand)) {
+      s.dockingAssist = false;
+      s.dockingPhase = 'FREE';
+      s.throttle = 0;
+      result.statusEvent = 'Docking maneuver cancelled';
+    } else if (input.toggleDocking) {
+      if (s.landed || (this.planet.hasAtmosphere && s.altitudeASL < this.planet.atmosphereHeight)) {
+        result.statusEvent = 'Reach orbit above atmosphere to engage Docking Maneuver';
+      } else if (!override) {
+        s.dockingAssist = true;
+        s.dockingPhase = 'RENDEZVOUS';
+        s.autoLandAssist = s.hoverAssist = s.gearDeployed = false;
+        s.throttle = s.vtolThrottle = 0;
+        s.sasMode = 'STAB';
+        this.warpIndex = 0;
+        result.statusEvent = 'Docking maneuver engaged → ' + this.traffic.station().name;
+      }
+    }
+  }
+
+  private updateCapture(result: StepResult) {
+    const s = this.ship;
+    if (s.landed) return;
+    // Most free-flight substeps are nowhere near the station's orbital shell.
+    if (Math.abs(length(s.position) - this.traffic.orbitRadius) > S.DOCK_CAPTURE_DIST + 2) {
+      this.clearingPort = false;
+      return;
+    }
+    const station = this.traffic.station();
+    const position = dockPoint(station);
+    const distance = length(difference(s.position, position));
+    if (distance > S.DOCK_CAPTURE_DIST) this.clearingPort = false;
+    if (s.dockingPhase !== 'DOCKED') {
+      const speed = length(difference(s.velocity, station.velocity));
+      const capture = s.dockingAssist
+        ? s.dockingPhase === 'APPROACH' && distance <= 10.5 && speed <= 5.5
+        : !this.clearingPort && distance <= S.DOCK_CAPTURE_DIST && speed <= S.DOCK_CAPTURE_SPEED;
+      if (!capture) return;
+      result.statusEvent = 'Docked at ' + station.name + ' — Propellant 100%';
+      this.warpIndex = 0;
+      s.dockingPhase = 'DOCKED';
+      s.dockingAssist = s.autoLandAssist = s.hoverAssist = s.gearDeployed = false;
+      s.angularVelocity = zero();
+      s.rcsThrust = zero();
+      s.sasMode = 'STAB';
+      s.gForce = s.throttle = s.vtolThrottle = 0;
+      s.fuel = 1;
+    }
+    s.position = position;
+    s.velocity = station.velocity;
+    s.orientation = facing(scale(station.dockPortNormal, -1), unit(station.position));
+  }
+
   step(dt: number, input: FlightInput): StepResult {
     const result: StepResult = {
       justLanded: false, touchdownSpeed: 0, justArrivedPlanet: null, statusEvent: null,
@@ -344,17 +514,20 @@ export class FlightController {
     if (!Number.isFinite(dt) || dt < 0) return result;
     if (this.jump.phase !== 'IDLE') {
       this.advanceJump(dt, result);
-    } else if (input.quickOrbitAssist) {
+    } else if (input.quickOrbitAssist && this.ship.dockingPhase !== 'DOCKED') {
       this.insertIntoQuickOrbit();
       result.statusEvent = 'Circular orbit established';
     } else {
       const s = this.ship;
-      if (input.toggleGear && !s.landed) s.gearDeployed = !s.gearDeployed;
-      if (input.toggleHoverAssist) s.hoverAssist = !s.hoverAssist;
-      if (input.cycleSAS) s.sasMode = SAS_MODES[(SAS_MODES.indexOf(s.sasMode) + 1) % SAS_MODES.length];
-      if (input.setSAS) s.sasMode = input.setSAS;
-      s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
-      if (input.toggleAutoLand) {
+      this.dockingControls(input, result);
+      if (s.dockingPhase === 'FREE') {
+        if (input.toggleGear && !s.landed) s.gearDeployed = !s.gearDeployed;
+        if (input.toggleHoverAssist) s.hoverAssist = !s.hoverAssist;
+        if (input.cycleSAS) s.sasMode = SAS_MODES[(SAS_MODES.indexOf(s.sasMode) + 1) % SAS_MODES.length];
+        if (input.setSAS) s.sasMode = input.setSAS;
+        s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
+      }
+      if (input.toggleAutoLand && s.dockingPhase === 'FREE') {
         if (!this.planet.landable) result.statusEvent = 'Auto-land unavailable on gas giants';
         else if (s.landed) result.statusEvent = 'Auto-land unavailable while landed';
         else {
@@ -377,11 +550,14 @@ export class FlightController {
       while (remaining > 1e-12) {
         const warp = this.getTimeWarp();
         const h = Math.min(P.MAX_SUBSTEP, remaining * warp);
-        this.integrate(h, input, result);
+        this.touchdownBurst = Math.max(0, this.touchdownBurst - h / 1.5);
+        if (s.dockingPhase !== 'DOCKED') this.integrate(h, input, result);
+        this.traffic.advance(h);
+        this.updateCapture(result);
         remaining -= h / warp;
       }
     }
-    this.refreshTelemetry();
+    this.refreshTelemetry(dt);
     return result;
   }
 
@@ -394,8 +570,10 @@ export class FlightController {
     const guidance = s.autoLandAssist ? landingGuidance(s, p, radial, r) : null;
     if (guidance && input.throttleDelta <= 0) s.throttle = Math.max(0, s.throttle - dt);
     s.gearProgress = clamp(s.gearProgress + (s.gearDeployed ? 1 : -1) * dt * 1.5);
-    updateAttitude(s, radial, dt, input, guidance?.up ?? (s.landed ? s.surfaceNormal : radial));
-    const thrust = propulsion(s, p, input, radial, r, guidance?.targetSpeed);
+    const docking = s.dockingAssist ? dockingGuidance(s, this.traffic.station(), p, radial) : null;
+    updateAttitude(s, radial, dt, docking ? undefined : input,
+      guidance?.up ?? (s.landed ? s.surfaceNormal : radial), docking?.target);
+    const thrust = docking?.thrust ?? propulsion(s, p, input, radial, r, guidance?.targetSpeed);
     const lifting = dot(thrust, radial) > g;
     const rho = density(p, r - p.radius);
     const speed = length(s.velocity);
@@ -405,8 +583,23 @@ export class FlightController {
     s.landed = false;
     s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + s.vtolThrottle) * dt);
 
-    // Velocity Verlet. Center both gravity kicks on the drift, with drag
-    // evaluated using the predicted end velocity for the second kick.
+    const altitude = this.drift(dt, thrust, rho);
+    if ((p.hasAtmosphere && altitude < p.atmosphereHeight) || s.vtolThrottle > 0) this.warpIndex = 0;
+    // Terrain noise is bounded well below twice its amplitude. Skip the
+    // expensive sampler in deep space, but check exact AGL near the warp limit.
+    const margin = this.warpIndex > 0 ? 250 : 0;
+    if (altitude > Math.max(p.terrainAmplitude * 2, p.seaLevel) + clearance(s) + margin) return;
+    const ground = samplePlanetTerrain(p, s.position).collisionRadius;
+    const agl = altitude + p.radius - ground - clearance(s);
+    if (agl < 250) this.warpIndex = 0;
+    if (agl <= 0) this.contact(ground, result);
+  }
+
+  // Velocity Verlet. Center both gravity kicks on the drift, with drag
+  // evaluated using the predicted end velocity for the second kick.
+  private drift(dt: number, thrust: Vec3, rho: number) {
+    const s = this.ship;
+    const p = this.planet;
     const nose = rotate(s.orientation, FORWARD);
     const force = add(thrust, aerodynamicForce(s.velocity, rho, nose));
     const accel = add(gravity(s.position, p.mu), force);
@@ -418,16 +611,7 @@ export class FlightController {
     const endForce = add(thrust, aerodynamicForce(predicted, endDensity, nose));
     s.velocity = add(half, scale(add(gravity(s.position, p.mu), endForce), dt / 2));
     s.gForce = length(endForce) / 9.81;
-
-    if ((p.hasAtmosphere && altitude < p.atmosphereHeight) || s.vtolThrottle > 0) this.warpIndex = 0;
-    // Terrain noise is bounded well below twice its amplitude. Skip the
-    // expensive sampler in deep space, but check exact AGL near the warp limit.
-    const margin = this.warpIndex > 0 ? 250 : 0;
-    if (altitude > Math.max(p.terrainAmplitude * 2, p.seaLevel) + clearance(s) + margin) return;
-    const ground = samplePlanetTerrain(p, s.position).collisionRadius;
-    const agl = altitude + p.radius - ground - clearance(s);
-    if (agl < 250) this.warpIndex = 0;
-    if (agl <= 0) this.contact(ground, result);
+    return altitude;
   }
 
   private contact(ground: number, result: StepResult) {
@@ -451,6 +635,9 @@ export class FlightController {
       s.rcsThrust = zero();
       s.velocity = zero();
       s.landed = true;
+      s.dockingAssist = false;
+      s.dockingPhase = 'FREE';
+      this.touchdownBurst = 1;
       s.autoLandAssist = false;
       s.fuel = 1;
       s.throttle = s.vtolThrottle = 0;
@@ -464,7 +651,7 @@ export class FlightController {
     }
   }
 
-  private refreshTelemetry() {
+  private refreshTelemetry(dt = 0) {
     const s = this.ship;
     const p = this.planet;
     const r = length(s.position);
@@ -479,6 +666,17 @@ export class FlightController {
     s.speed = length(s.velocity);
     s.horizontalSpeed = Math.sqrt(Math.max(0, dot(s.velocity, s.velocity) - s.verticalSpeed ** 2));
     s.atmosphericDensity = density(p, s.altitudeASL);
+    s.solarPanelDeployed = !s.landed && s.dockingPhase !== 'DOCKED' && s.atmosphericDensity < 0.005
+      && s.altitudeAGL > 120 && this.jump.phase === 'IDLE';
+    s.solarPanelProgress = clamp(s.solarPanelProgress + dt * (s.solarPanelDeployed ? 0.65 : -1.1));
+    if (s.solarPanelProgress > 0.02) {
+      s.solarPanelAngle = (s.solarPanelAngle + dt * 0.55 * s.solarPanelProgress) % (2 * Math.PI);
+    }
+    const exhaust = p.landable && s.altitudeAGL < 85
+      ? (1 - s.altitudeAGL / 85) * clamp(s.throttle * 1.15 + s.vtolThrottle * 1.1) : 0;
+    const smoke = clamp(exhaust + this.touchdownBurst * 0.85);
+    const rate = smoke > s.takeoffSmokeIntensity ? 9 : 2.8;
+    s.takeoffSmokeIntensity += (smoke - s.takeoffSmokeIntensity) * (1 - Math.exp(-dt * rate));
     s.dynamicPressure = 0.5 * s.atmosphericDensity * s.speed ** 2;
     s.twr = S.MAIN_ENGINE_ACCEL / Math.max(0.1, g);
     s.orbitalDeltaV = s.fuel / S.FUEL_BURN_RATE * S.MAIN_ENGINE_ACCEL;
@@ -486,6 +684,7 @@ export class FlightController {
       ? s.verticalSpeed ** 2 / (2 * (S.VTOL_ACCEL - g)) : 0;
     if (s.landed) s.gForce = g / 9.81;
     if (this.jump.phase !== 'IDLE') s.flightPhase = 'JUMPING';
+    else if (s.dockingPhase === 'DOCKED') s.flightPhase = 'ORBIT';
     else if (s.landed) s.flightPhase = 'LANDED';
     else if (p.hasAtmosphere && s.altitudeASL < p.atmosphereHeight) s.flightPhase = 'ATMOSPHERIC';
     else {

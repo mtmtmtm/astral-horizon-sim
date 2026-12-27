@@ -3,9 +3,10 @@ import type { JumpState, ShipState } from '../core/types.ts';
 
 /**
  * Pure WebAudio procedural synthesizer for Astral Horizon.
- * Generates engine thrusters, launchpad acoustic reflection rumble, VTOL lift,
+ * Generates engine thrusters, heavy launchpad ignition roar, VTOL lift,
  * atmospheric wind/Max-Q/reentry roar, radar altimeter descent pings,
- * space ambience, hyperspace warp sweep, and touchdown cues.
+ * 3-second warp drive charge crescendo, docking clamps, solar servo hum,
+ * space ambience, and touchdown chimes.
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -23,6 +24,7 @@ export class SoundEngine {
   private windFilter: BiquadFilterNode | null = null;
 
   private warpOsc: OscillatorNode | null = null;
+  private warpOsc2: OscillatorNode | null = null;
   private warpGain: GainNode | null = null;
 
   private ambientGain: GainNode | null = null;
@@ -148,18 +150,25 @@ export class SoundEngine {
     this.windFilter = windFilter;
     this.windGain = windGain;
 
-    // 4. Hyperspace Warp harmonic tone
+    // 4. Hyperspace Warp dual harmonic crescendo (for dramatic 3-second charge & tunnel)
     const warpOsc = ctx.createOscillator();
     warpOsc.type = 'triangle';
-    warpOsc.frequency.value = 90;
+    warpOsc.frequency.value = 72;
+    const warpOsc2 = ctx.createOscillator();
+    warpOsc2.type = 'sine';
+    warpOsc2.frequency.value = 144;
     const warpFilter = ctx.createBiquadFilter();
     warpFilter.type = 'lowpass';
-    warpFilter.frequency.value = 800;
+    warpFilter.frequency.value = 1100;
     const warpGain = ctx.createGain();
     warpGain.gain.value = 0;
-    warpOsc.connect(warpFilter).connect(warpGain).connect(master);
+    warpOsc.connect(warpFilter);
+    warpOsc2.connect(warpFilter);
+    warpFilter.connect(warpGain).connect(master);
     warpOsc.start();
+    warpOsc2.start();
     this.warpOsc = warpOsc;
+    this.warpOsc2 = warpOsc2;
     this.warpGain = warpGain;
 
     // 5. Subtle Space Ambience
@@ -187,19 +196,22 @@ export class SoundEngine {
 
     const mainT = ship.fuel > 0 ? ship.throttle : 0;
     const vtolT = ship.fuel > 0 ? ship.vtolThrottle : 0;
-    // Acoustic ground-effect reflection makes launchpad liftoff & low hover feel weighty
-    const groundBoost = ship.altitudeAGL < 55 ? 1 + (1 - ship.altitudeAGL / 55) * 0.45 : 1;
+    const smokeBoost = 1 + (ship.takeoffSmokeIntensity || 0) * 0.72;
 
     if (this.mainNoiseGain && this.mainFilter && this.mainSubGain && this.mainSubOsc) {
-      this.mainNoiseGain.gain.setTargetAtTime(Math.min(0.48, mainT * 0.34 * groundBoost), t, 0.06);
-      this.mainFilter.frequency.setTargetAtTime(160 + mainT * 620, t, 0.08);
-      this.mainSubGain.gain.setTargetAtTime(Math.min(0.28, (mainT * 0.16 + vtolT * 0.07) * groundBoost), t, 0.06);
-      this.mainSubOsc.frequency.setTargetAtTime(40 + mainT * 38, t, 0.08);
+      this.mainNoiseGain.gain.setTargetAtTime(Math.min(0.55, mainT * 0.34 * smokeBoost), t, 0.05);
+      this.mainFilter.frequency.setTargetAtTime(160 + mainT * 620 + (ship.takeoffSmokeIntensity || 0) * 140, t, 0.08);
+      this.mainSubGain.gain.setTargetAtTime(
+        Math.min(0.36, (mainT * 0.16 + vtolT * 0.09 + (ship.takeoffSmokeIntensity || 0) * 0.12) * smokeBoost),
+        t,
+        0.05
+      );
+      this.mainSubOsc.frequency.setTargetAtTime(38 + mainT * 38, t, 0.08);
     }
 
     if (this.vtolGain && this.vtolFilter) {
-      this.vtolGain.gain.setTargetAtTime(Math.min(0.36, vtolT * 0.24 * groundBoost), t, 0.05);
-      this.vtolFilter.frequency.setTargetAtTime(340 + vtolT * 480, t, 0.06);
+      this.vtolGain.gain.setTargetAtTime(Math.min(0.42, vtolT * 0.25 * smokeBoost), t, 0.05);
+      this.vtolFilter.frequency.setTargetAtTime(320 + vtolT * 480, t, 0.06);
     }
 
     if (this.windGain && this.windFilter) {
@@ -210,17 +222,23 @@ export class SoundEngine {
       this.windFilter.frequency.setTargetAtTime(200 + totalWind * 1020, t, 0.1);
     }
 
-    if (this.warpOsc && this.warpGain) {
+    if (this.warpOsc && this.warpOsc2 && this.warpGain) {
       if (jump.phase === 'CHARGING') {
+        // Dramatic 3-second exponential turbine spool & harmonic rise
         const p = jump.phaseProgress;
-        this.warpOsc.frequency.setTargetAtTime(85 + p * 340, t, 0.05);
-        this.warpGain.gain.setTargetAtTime(0.08 + p * 0.22, t, 0.05);
+        const expP = p * p;
+        const pulse = 1 + Math.sin(t * (10 + p * 36)) * 0.12;
+        this.warpOsc.frequency.setTargetAtTime(68 + expP * 380, t, 0.04);
+        this.warpOsc2.frequency.setTargetAtTime((136 + expP * 760) * 1.005, t, 0.04);
+        this.warpGain.gain.setTargetAtTime((0.06 + p * 0.26) * pulse, t, 0.05);
       } else if (jump.phase === 'JUMPING') {
         this.warpOsc.frequency.setTargetAtTime(140 + Math.sin(t * 14) * 18, t, 0.06);
+        this.warpOsc2.frequency.setTargetAtTime(280 + Math.cos(t * 11) * 24, t, 0.06);
         this.warpGain.gain.setTargetAtTime(0.28, t, 0.06);
       } else if (jump.phase === 'ARRIVING') {
         const p = jump.phaseProgress;
         this.warpOsc.frequency.setTargetAtTime(220 * (1 - p * 0.65), t, 0.08);
+        this.warpOsc2.frequency.setTargetAtTime(440 * (1 - p * 0.7), t, 0.08);
         this.warpGain.gain.setTargetAtTime(0.22 * (1 - p), t, 0.08);
       } else {
         this.warpGain.gain.setTargetAtTime(0, t, 0.12);
@@ -244,7 +262,7 @@ export class SoundEngine {
       ship.verticalSpeed < -1.2
     ) {
       const proximity = 1 - Math.min(1, ship.altitudeAGL / 120);
-      const interval = 0.85 - proximity * 0.67; // 0.85s at 120m -> 0.18s near touchdown
+      const interval = 0.85 - proximity * 0.67;
       if (t - this.lastRadarPingTime >= interval) {
         this.lastRadarPingTime = t;
         const fast = -ship.verticalSpeed > SHIP_CONSTANTS.SAFE_LANDING_SPEED;
@@ -264,21 +282,23 @@ export class SoundEngine {
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
-    const intensity = Math.min(1, Math.max(0.2, impactSpeed / 15));
+    const intensity = Math.min(1, Math.max(0.25, impactSpeed / 14));
     osc.frequency.setValueAtTime(108, t);
-    osc.frequency.exponentialRampToValueAtTime(30, t + 0.24);
-    gain.gain.setValueAtTime(intensity * 0.48, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc.frequency.exponentialRampToValueAtTime(28, t + 0.26);
+    gain.gain.setValueAtTime(intensity * 0.52, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
     osc.connect(gain).connect(this.masterGain);
     osc.start(t);
-    osc.stop(t + 0.3);
+    osc.stop(t + 0.32);
 
-    // Subtle harmonic confirmation chime for precision or starport pad landings
     if (
       landingScore === 'STARPORT PAD TOUCHDOWN' ||
       landingScore === 'PRECISION LANDING'
     ) {
-      const notes = landingScore === 'STARPORT PAD TOUCHDOWN' ? [523.25, 659.25, 783.99] : [523.25, 659.25];
+      const notes =
+        landingScore === 'STARPORT PAD TOUCHDOWN'
+          ? [523.25, 659.25, 783.99]
+          : [523.25, 659.25];
       notes.forEach((freq, idx) => {
         if (!this.ctx || !this.masterGain) return;
         const start = t + 0.09 + idx * 0.085;
@@ -293,6 +313,53 @@ export class SoundEngine {
         chime.stop(start + 0.3);
       });
     }
+  }
+
+  public playDockingEvent(docked: boolean): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    // Mechanical airlock clamp thump
+    const thump = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(docked ? 125 : 160, t);
+    thump.frequency.exponentialRampToValueAtTime(42, t + 0.16);
+    tg.gain.setValueAtTime(0.28, t);
+    tg.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    thump.connect(tg).connect(this.masterGain);
+    thump.start(t);
+    thump.stop(t + 0.2);
+
+    // Confirmation chord on docking, soft release tone on undocking
+    const notes = docked ? [440, 554.37, 659.25] : [554.37, 415.3];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const start = t + 0.1 + idx * 0.075;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.085, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.25);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(start);
+      osc.stop(start + 0.28);
+    });
+  }
+
+  public playSolarToggle(deployed: boolean): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(deployed ? 280 : 480, t);
+    osc.frequency.linearRampToValueAtTime(deployed ? 520 : 240, t + 0.26);
+    gain.gain.setValueAtTime(0.06, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.3);
   }
 
   public playGearToggle(deployed: boolean): void {
@@ -346,13 +413,13 @@ export class SoundEngine {
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(190, t);
-    osc.frequency.exponentialRampToValueAtTime(38, t + 0.55);
-    gain.gain.setValueAtTime(0.5, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
+    osc.frequency.setValueAtTime(210, t);
+    osc.frequency.exponentialRampToValueAtTime(34, t + 0.6);
+    gain.gain.setValueAtTime(0.55, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.65);
     osc.connect(gain).connect(this.masterGain);
     osc.start(t);
-    osc.stop(t + 0.65);
+    osc.stop(t + 0.68);
   }
 
   public dispose(): void {

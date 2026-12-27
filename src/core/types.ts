@@ -109,6 +109,36 @@ export type FlightPhase =
 
 export type JumpPhase = 'IDLE' | 'CHARGING' | 'JUMPING' | 'ARRIVING';
 
+export type DockingPhase = 'FREE' | 'RENDEZVOUS' | 'APPROACH' | 'DOCKED';
+
+export type NpcShipVariant = 'freighter' | 'courier' | 'corvette' | 'shuttle';
+
+export interface SpaceStationState {
+  name: string;
+  position: Vec3;
+  velocity: Vec3;
+  orientation: Quat;
+  /** World-space position of the illuminated docking port collar */
+  dockPortPosition: Vec3;
+  /** Outward unit vector extending away from the docking port along the approach axis */
+  dockPortNormal: Vec3;
+  orbitRadius: number;
+  distanceToShip: number;
+  relativeSpeed: number;
+  /** Cosine alignment [0..1] of ship approach toward docking port */
+  alignment: number;
+}
+
+export interface NpcShipState {
+  id: string;
+  callsign: string;
+  variant: NpcShipVariant;
+  position: Vec3;
+  velocity: Vec3;
+  orientation: Quat;
+  accentColor: [number, number, number];
+}
+
 export interface JumpState {
   phase: JumpPhase;
   targetPlanetId: string | null;
@@ -140,12 +170,22 @@ export interface ShipState {
   throttle: number; // 0..1 main engine throttle
   vtolThrottle: number; // 0..1 vertical/VTOL thruster output
   rcsThrust: Vec3; // -1..1 pitch/yaw/roll visual feedback
-  fuel: number; // 0..1 normalized propellant (auto-refuels when landed)
+  fuel: number; // 0..1 normalized propellant (auto-refuels when landed or docked)
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
   hoverAssist: boolean;
   autoLandAssist: boolean; // Precision powered-descent & landing computer
+  dockingAssist: boolean; // Automated orbital rendezvous & station docking computer
+  dockingPhase: DockingPhase;
   sasMode: SASMode;
+
+  /** Vacuum solar panel ring state (auto-extends & rotates in vacuum space) */
+  solarPanelDeployed: boolean;
+  solarPanelProgress: number; // 0..1 deployment animation
+  solarPanelAngle: number; // Continuous rotation angle around longitudinal axis (rad)
+
+  /** Ground-effect exhaust smoke & shake intensity for takeoff & landing (0..1) */
+  takeoffSmokeIntensity: number;
 
   /** Derived surface & environment telemetry */
   landed: boolean;
@@ -220,6 +260,7 @@ export interface FlightInput {
   toggleGear: boolean;
   toggleHoverAssist: boolean;
   toggleAutoLand: boolean; // L: toggle powered precision landing computer
+  toggleDocking: boolean; // K: engage orbital station docking maneuver / undock
   cycleSAS: boolean;
   setSAS: SASMode | null;
   timeWarpDelta: number; // +1 or -1 step
@@ -248,6 +289,8 @@ export interface GameSnapshot {
   ship: ShipState;
   orbit: OrbitElements;
   jump: JumpState;
+  station: SpaceStationState;
+  npcShips: readonly NpcShipState[];
   cameraMode: CameraMode;
   timeWarp: number;
   galaxyMapOpen: boolean;

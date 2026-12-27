@@ -487,11 +487,15 @@ const SHOCK_FRAGMENT = /* glsl */ `
   }
 `;
 
-/** Rotating charge arcs that run around the jump ring's inner conductor. */
+/**
+ * Rotating charge arcs that run around the jump ring's inner conductor. While the
+ * drive charges, a violet front climbs both sides of the ring and closes at 100%.
+ */
 const RING_FRAGMENT = /* glsl */ `
   ${SURFACE_FRAGMENT_HEAD}
   uniform float uJump;
   uniform float uSpin;
+  uniform float uCharge;
   void main() {
     #include <logdepthbuf_fragment>
     float ang = atan(vLocal.y, vLocal.x);
@@ -501,7 +505,14 @@ const RING_FRAGMENT = /* glsl */ `
     float arcs = pow(vnoise(vec2(abs(ang) * 9.0, uSpin * 2.4)), 3.0) * 3.5 * uJump;
     vec3 col = mix(vec3(0.12, 0.85, 1.25), vec3(1.15, 1.7, 2.3), clamp(uJump * 0.8 + pow(wave, 6.0) * 0.35, 0.0, 1.0));
     float k = idle * (0.45 + 0.55 * cells) + uJump * 0.9 + arcs;
-    gl_FragColor = vec4(col * k, 1.0);
+    // 0 at the bottom of the ring, 1 at the top, the same on both sides
+    float climb = 1.0 - abs(atan(vLocal.x, vLocal.y)) / PI;
+    float front = uCharge * 1.08;
+    float filled = 1.0 - smoothstep(front - 0.05, front, climb);
+    float edge = filled * smoothstep(front - 0.2, front - 0.04, climb) * (1.0 - uJump);
+    vec3 violet = mix(vec3(0.85, 0.2, 2.3), vec3(0.2, 1.3, 2.2), pow(wave, 3.0));
+    vec3 charged = violet * (0.9 + 2.0 * uJump + 0.35 * arcs) * (0.6 + 0.4 * cells) + vec3(1.8, 1.7, 2.6) * edge;
+    gl_FragColor = vec4(mix(col * k, charged, filled * step(0.001, uCharge)), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -556,6 +567,14 @@ const MANDIBLE_OUTLINE: readonly Point2[] = orient([
 const AFT_Y = 0.15;
 const RING_Z = 5.35;
 const RING_RADIUS = 2.1;
+/** The solar collar turns in the gap between the hull's stern and the jump ring. */
+const SOLAR_Z = 4.82;
+const SOLAR_WINGS = 6;
+/** Radius of the blade roots once the booms are out, and of the blade tips. */
+const SOLAR_ROOT_RADIUS = 2.62;
+const SOLAR_TIP_RADIUS = 5.8;
+/** Tangential half-width of a wing at its widest. */
+const SOLAR_HALF_CHORD = 0.95;
 const ENGINE_EXIT_Z = 6.3;
 const ENGINE_POSITIONS: readonly Point2[] = [
   [0.86, AFT_Y + 0.72],
@@ -606,6 +625,56 @@ interface RcsJet {
   torque: THREE.Vector3;
 }
 
+/** Photovoltaic blade face: 4 x 12 indigo cells, contact fingers and gold busbars. */
+function createSolarCellTexture(): THREE.Texture {
+  const [cols, rows, cell] = [4, 12, 96];
+  const canvas = document.createElement('canvas');
+  canvas.width = cols * cell;
+  canvas.height = rows * cell;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('2D canvas is not available');
+  const rng = createRng(77);
+  ctx.fillStyle = '#05070f';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const [x, y, s] = [col * cell + 3, row * cell + 3, cell - 6];
+      const hue = 226 + rng() * 16;
+      const light = 17 + rng() * 8;
+      const fill = ctx.createLinearGradient(x, y, x + s, y + s);
+      fill.addColorStop(0, `hsl(${hue - 10}, 88%, ${light + 13}%)`);
+      fill.addColorStop(0.45, `hsl(${hue}, 86%, ${light}%)`);
+      fill.addColorStop(1, `hsl(${hue + 14}, 78%, ${light - 7}%)`);
+      // Clipped corners, as on monocrystalline wafers
+      const c = 11;
+      ctx.beginPath();
+      ctx.moveTo(x + c, y);
+      ctx.lineTo(x + s - c, y);
+      ctx.lineTo(x + s, y + c);
+      ctx.lineTo(x + s, y + s - c);
+      ctx.lineTo(x + s - c, y + s);
+      ctx.lineTo(x + c, y + s);
+      ctx.lineTo(x, y + s - c);
+      ctx.lineTo(x, y + c);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.fillStyle = 'rgba(150, 185, 255, 0.2)';
+      for (let k = 1; k < 12; k++) ctx.fillRect(x + 2, y + (k * s) / 12, s - 4, 1);
+    }
+  }
+  for (let col = 0; col < cols; col++) {
+    for (const f of [0.3, 0.7]) {
+      ctx.fillStyle = '#e8b64c';
+      ctx.fillRect((col + f) * cell - 1.5, 0, 3, canvas.height);
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
 interface HullMaterials {
   armor: THREE.MeshStandardMaterial;
   mech: THREE.MeshStandardMaterial;
@@ -647,6 +716,20 @@ export class ShipRenderer {
   private readonly ringMembrane: THREE.Mesh;
   private readonly ringHalo: THREE.Sprite;
   private readonly coreMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  /** 0..1 how far the jump drive is charged, linear in time */
+  private readonly charge: THREE.IUniform<number> = { value: 0 };
+  private readonly ringCoilMat: THREE.MeshStandardMaterial;
+  private readonly driveCyan = new THREE.Color(0x5fd8ff);
+  private readonly driveViolet = new THREE.Color(0x7a3cff);
+
+  private readonly solarRotor = new THREE.Group();
+  /** Two blades per wing, hinged on either side of its boom */
+  private readonly solarBlades: THREE.InstancedMesh[] = [];
+  /** Two telescoping tubes per wing */
+  private readonly solarBooms: THREE.InstancedMesh[] = [];
+  private readonly solarHinges: THREE.InstancedMesh[] = [];
+  private readonly solarTrimMat: THREE.MeshStandardMaterial;
+  private solarPose = -1;
 
   private readonly dishYaw = new THREE.Group();
   private readonly dishPitch = new THREE.Group();
@@ -673,6 +756,8 @@ export class ShipRenderer {
   private readonly tmpA = v3(0, 0, 0);
   private readonly tmpB = v3(0, 0, 0);
   private readonly tmpQ = new THREE.Quaternion();
+  private readonly tmpQ2 = new THREE.Quaternion();
+  private readonly tmpM = new THREE.Matrix4();
   private readonly up = v3(0, 1, 0);
 
   constructor() {
@@ -685,6 +770,8 @@ export class ShipRenderer {
 
     this.mats = this.createMaterials();
     this.coilMat = this.mats.cyan.clone();
+    this.ringCoilMat = this.mats.cyan.clone();
+    this.solarTrimMat = this.mats.cyan.clone();
     this.plumeGeometry = new THREE.CylinderGeometry(1, 1, 1, 28, 28, true);
     this.plumeGeometry.translate(0, 0.5, 0);
 
@@ -694,6 +781,7 @@ export class ShipRenderer {
     this.buildBridge(batch);
     this.buildDorsalSystems(batch);
     this.buildAftBlock(batch);
+    this.buildSolarArray(batch);
     this.buildVtolPods(batch);
     this.buildLandingGear(batch);
     this.buildRcs(batch);
@@ -744,7 +832,8 @@ export class ShipRenderer {
     const jumpLevel = this.computeJumpLevel(jump);
     this.time.value = elapsedTime % 1000;
     this.jumpLevel.value = jumpLevel;
-    this.spin.value = (this.spin.value + dt * (0.45 + jumpLevel * 15)) % (TAU * 100);
+    this.charge.value = !jump || jump.phase === 'IDLE' ? 0 : jump.phase === 'CHARGING' ? clamp(jump.phaseProgress, 0, 1) : jumpLevel;
+    this.spin.value = (this.spin.value + dt * (0.45 + jumpLevel * 24)) % (TAU * 100);
 
     const throttle = clamp(ship.throttle, 0, 1);
     const vtol = clamp(ship.vtolThrottle, 0, 1);
@@ -768,10 +857,13 @@ export class ShipRenderer {
     this.updateRcs(ship.rcsThrust, elapsedTime);
     this.updateGear(clamp(ship.gearProgress, 0, 1));
     this.updateShockwave(ship);
+    this.updateSolarArray(clamp(ship.solarPanelProgress, 0, 1), ship.solarPanelAngle, elapsedTime);
     this.updateAmbientSystems(jumpLevel, elapsedTime);
   }
 
   dispose(): void {
+    // Frees the instance buffers; the shared tree walk below frees the rest.
+    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.dispose();
     disposeTree(this.group);
     disposeTree(this.cockpitGroup);
     for (const d of this.displays) d.dispose();
@@ -787,8 +879,9 @@ export class ShipRenderer {
   private computeJumpLevel(jump: JumpState | undefined): number {
     if (!jump || jump.phase === 'IDLE') return 0;
     const p = clamp(jump.phaseProgress, 0, 1);
-    const phase = jump.phase === 'CHARGING' ? p * p : jump.phase === 'JUMPING' ? 1 : 1 - p;
-    return Math.max(phase, clamp(jump.tunnelIntensity, 0, 1));
+    // Visible from the first moment, then building up to a surge at the end of the charge.
+    if (jump.phase === 'CHARGING') return p * (0.25 + 0.75 * p);
+    return Math.max(jump.phase === 'JUMPING' ? 1 : 1 - p, clamp(jump.tunnelIntensity, 0, 1));
   }
 
   private updateEngines(throttle: number, vtol: number, jump: number, t: number): void {
@@ -806,7 +899,8 @@ export class ShipRenderer {
     const throat = 0.35 + drive * 1.7;
     this.throatMat.color.setRGB(0.28 * throat, 0.85 * throat, 1.1 * throat);
     this.coilMat.emissiveIntensity = 0.8 + drive * 1.7;
-    this.engineLight.intensity = 1.2 + drive * 13 + jump * 14;
+    this.engineLight.intensity = 1.2 + drive * 13 + jump * 22;
+    this.engineLight.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.7);
 
     this.vtolPlumes.forEach((e, i) => {
       const flicker = 0.92 + 0.08 * Math.sin(t * 51 + i * 2.3);
@@ -874,12 +968,60 @@ export class ShipRenderer {
     }
   }
 
+  /** Poses the wings: booms telescope out first, then the folded blades fan open. */
+  private updateSolarArray(progress: number, angle: number, t: number): void {
+    this.solarRotor.rotation.z = angle % TAU;
+    const live = smoothstep(progress, 0.8, 1);
+    this.solarTrimMat.emissiveIntensity = live * (1.15 + 0.3 * Math.sin(t * 2.4));
+    if (progress === this.solarPose) return;
+    this.solarPose = progress;
+
+    const deployed = progress > 0.002;
+    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.visible = deployed;
+    if (!deployed) return;
+
+    const reach = smoothstep(progress, 0, 0.72);
+    const fan = smoothstep(progress, 0.4, 1);
+    const base = 2.2;
+    const root = lerp(base, SOLAR_ROOT_RADIUS, smoothstep(progress, 0, 0.3));
+    const length = (SOLAR_TIP_RADIUS - SOLAR_ROOT_RADIUS) * Math.max(reach, 0.001);
+    const chord = lerp(0.2, 1, smoothstep(progress, 0.05, 0.6));
+    const tip = root + length;
+    const middle = lerp(base, tip, 0.5);
+
+    for (let i = 0; i < SOLAR_WINGS; i++) {
+      const a = (i * TAU) / SOLAR_WINGS;
+      const [x, y] = [-Math.sin(a), Math.cos(a)];
+      // Local +Y runs outward along the boom
+      const wing = this.tmpQ.setFromAxisAngle(this.tmpB.set(0, 0, 1), a);
+      const place = (meshes: THREE.InstancedMesh[], index: number, q: THREE.Quaternion, r: number, sx: number, sy: number, sz: number): void => {
+        this.tmpM.compose(this.tmpA.set(x * r, y * r, 0), q, this.tmpB.set(sx, sy, sz));
+        for (const mesh of meshes) mesh.setMatrixAt(index, this.tmpM);
+      };
+      place(this.solarBooms, i * 2, wing, base - 0.1, 1, middle - base + 0.15, 1);
+      place(this.solarBooms, i * 2 + 1, wing, middle, 0.68, tip - middle, 0.68);
+      const hingeScale = lerp(0.3, 1, reach);
+      place(this.solarHinges, i, wing, root, hingeScale, hingeScale, hingeScale);
+      for (const side of [0, 1]) {
+        // Folded, both blades trail aft face to face; open, they form one pitched wing.
+        const fold = (1 - fan) * (Math.PI / 2) * (side ? 1 : -1);
+        const twist = this.tmpQ2.setFromAxisAngle(this.up, side * Math.PI + fold + fan * 0.2);
+        place(this.solarBlades, i * 2 + side, twist.premultiply(wing), root, chord, length, 1);
+      }
+    }
+    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.instanceMatrix.needsUpdate = true;
+  }
+
   private updateAmbientSystems(jump: number, t: number): void {
     this.ringRotor.rotation.z = this.spin.value;
     this.ringMembrane.visible = jump > 0.01;
     const breathe = 0.5 + 0.5 * Math.sin(t * 1.7);
-    this.ringHalo.material.opacity = 0.03 + breathe * 0.025 + jump * 0.2;
-    this.ringHalo.scale.setScalar(7 + jump * 7);
+    const surge = jump * (0.9 + 0.1 * Math.sin(t * (14 + jump * 30)));
+    this.ringHalo.material.opacity = 0.03 + breathe * 0.025 + surge * 0.4;
+    this.ringHalo.material.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.9);
+    this.ringHalo.scale.setScalar(7 + jump * 9);
+    this.ringCoilMat.emissive.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.6);
+    this.ringCoilMat.emissiveIntensity = 0.8 + surge * 6;
     const core = 0.9 + breathe * 0.7 + jump * 1.6;
     this.coreMat.color.setRGB(0.3 * core + jump * 0.6, 0.95 * core, 1.2 * core);
     this.mats.vent.emissiveIntensity = 1.25 + breathe * 0.7 + jump * 1.6;
@@ -1464,7 +1606,7 @@ export class ShipRenderer {
     }
 
     const conductorMat = new THREE.ShaderMaterial({
-      uniforms: { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin },
+      uniforms: { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin, uCharge: this.charge },
       vertexShader: SURFACE_VERTEX,
       fragmentShader: RING_FRAGMENT,
     });
@@ -1481,9 +1623,123 @@ export class ShipRenderer {
     for (let i = 0; i < 18; i++) {
       const a = (i * TAU) / 18;
       const quat = new THREE.Quaternion().setFromAxisAngle(v3(0, 0, 1), a);
-      rotor.box(i % 3 === 0 ? this.coilMat : metal, [0.07, 0.16, 0.3], { quat, pos: [Math.cos(a) * 1.82, Math.sin(a) * 1.82, 0], tint: TINT.steel });
+      rotor.box(i % 3 === 0 ? this.ringCoilMat : metal, [0.07, 0.16, 0.3], { quat, pos: [Math.cos(a) * 1.82, Math.sin(a) * 1.82, 0], tint: TINT.steel });
     }
     rotor.build(this.ringRotor);
+  }
+
+  /** Rotating collar with six folding solar wings; stowed, only the collar shows. */
+  private buildSolarArray(batch: PartBatch): void {
+    const { armor, mech, metal, chrome } = this.mats;
+
+    // Fixed bearing race, carried by the jump ring pylons that pass through it.
+    batch.add(metal, latheZ([[1.8, -0.1], [1.98, -0.1], [1.98, 0.1], [1.8, 0.1], [1.8, -0.1]], 64), {
+      pos: [0, AFT_Y, SOLAR_Z],
+      tint: TINT.slate,
+    });
+
+    this.solarRotor.position.set(0, AFT_Y, SOLAR_Z);
+    this.hull.add(this.solarRotor);
+    const collar = new PartBatch();
+    collar.add(metal, latheZ([[2.0, -0.12], [2.12, -0.12], [2.16, -0.07], [2.16, 0.07], [2.12, 0.12], [2.0, 0.12], [2.0, -0.12]], 64), { tint: TINT.steel });
+    for (let i = 0; i < SOLAR_WINGS * 4; i++) {
+      const a = (i * TAU) / (SOLAR_WINGS * 4);
+      const quat = new THREE.Quaternion().setFromAxisAngle(v3(0, 0, 1), a);
+      const at = (r: number, z: number): Triple => [-Math.sin(a) * r, Math.cos(a) * r, z];
+      if (i % 4 === 0) {
+        // Stowage canister and boom socket of each wing
+        collar.box(armor, [0.84, 0.18, 0.3], { quat, pos: at(2.17, 0), tint: TINT.bone });
+        collar.box(mech, [0.3, 0.2, 0.34], { quat, pos: at(2.18, 0), tint: TINT.slate });
+      } else {
+        collar.box(mech, [0.12, 0.07, 0.2], { quat, pos: at(2.17, 0), tint: i % 4 === 2 ? TINT.bronze : TINT.slate });
+      }
+    }
+    collar.build(this.solarRotor);
+
+    /** Turns merged parts into instances that updateSolarArray() places. */
+    const instance = (parts: PartBatch, count: number, target: THREE.InstancedMesh[]): void => {
+      const source = new THREE.Group();
+      parts.build(source);
+      for (const child of source.children) {
+        const { geometry, material } = child as THREE.Mesh;
+        const mesh = new THREE.InstancedMesh(geometry, material, count);
+        mesh.frustumCulled = false; // Instances move, so cached bounds would go stale.
+        mesh.visible = false;
+        this.solarRotor.add(mesh);
+        target.push(mesh);
+      }
+    };
+
+    const boom = new PartBatch();
+    boom.add(chrome, new THREE.CylinderGeometry(0.07, 0.07, 1, 12), { smooth: true, pos: [0, 0.5, 0], tint: TINT.steel });
+    instance(boom, SOLAR_WINGS * 2, this.solarBooms);
+
+    const hinge = new PartBatch();
+    hinge.add(mech, new THREE.CylinderGeometry(0.13, 0.13, 0.24, 10), { tint: TINT.slate });
+    hinge.box(metal, [0.62, 0.09, 0.1], { tint: TINT.steel });
+    for (const x of [-0.29, 0.29]) hinge.add(armor, new THREE.CylinderGeometry(0.07, 0.07, 0.2, 8), { pos: [x, 0, 0], tint: TINT.orange });
+    instance(hinge, SOLAR_WINGS, this.solarHinges);
+
+    // One blade in the x > 0 half: x is the chord in metres, y runs 0..1 from root to tip.
+    // It is the same front and back, so half a turn about the boom makes the other blade.
+    const span = SOLAR_TIP_RADIUS - SOLAR_ROOT_RADIUS;
+    const inner = 0.1;
+    const outline: readonly Point2[] = [
+      [inner, 0.01],
+      [0.56, 0.01],
+      [SOLAR_HALF_CHORD, 0.86],
+      [0.74, 1],
+      [inner, 1],
+    ];
+    const blade = new PartBatch();
+    outline.forEach(([ax, ay], i) => {
+      const [bx, by] = outline[(i + 1) % outline.length];
+      // Built at full span and squashed to unit length, so the frame keeps its thickness
+      blade.beam(metal, v3(ax, ay * span, 0), v3(bx, by * span, 0), 0.045, 0.05, { tint: TINT.steel });
+    });
+    for (const f of [0.25, 0.5, 0.75]) {
+      const edge = lerp(0.56, SOLAR_HALF_CHORD, (f - 0.01) / 0.85);
+      blade.box(metal, [edge - inner, 0.03, 0.04], { pos: [(edge + inner) / 2, f * span, 0], tint: TINT.slate });
+    }
+    for (const [from, to] of [[1, 2], [2, 3], [3, 4]] as const) {
+      const at = (i: number): THREE.Vector3 => v3(outline[i][0] + 0.03, outline[i][1] * span + (i > 2 ? 0.03 : 0), 0);
+      blade.beam(this.solarTrimMat, at(from), at(to), 0.022, 0.03);
+    }
+    instance(blade, SOLAR_WINGS * 2, this.solarBlades);
+    for (const mesh of this.solarBlades) mesh.geometry.scale(1, 1 / span, 1);
+
+    const faces: number[] = [];
+    const uvs: number[] = [];
+    for (const z of [0.012, -0.012]) {
+      for (let i = 1; i < outline.length - 1; i++) {
+        const corners = z > 0 ? [outline[0], outline[i], outline[i + 1]] : [outline[0], outline[i + 1], outline[i]];
+        for (const [x, y] of corners) {
+          faces.push(x, y, z);
+          uvs.push((x - inner) / (SOLAR_HALF_CHORD - inner), y);
+        }
+      }
+    }
+    const cells = new THREE.BufferGeometry();
+    cells.setAttribute('position', new THREE.Float32BufferAttribute(faces, 3));
+    cells.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    cells.computeVertexNormals();
+    const cellMap = createSolarCellTexture();
+    const cellMat = new THREE.MeshStandardMaterial({
+      map: cellMap,
+      metalness: 0.6,
+      roughness: 0.17,
+      envMap: metal.envMap,
+      envMapIntensity: 1.8,
+      // A trace of glow keeps the cells blue instead of black on the night side
+      emissive: 0xffffff,
+      emissiveMap: cellMap,
+      emissiveIntensity: 0.12,
+    });
+    const cellMesh = new THREE.InstancedMesh(cells, cellMat, SOLAR_WINGS * 2);
+    cellMesh.frustumCulled = false;
+    cellMesh.visible = false;
+    this.solarRotor.add(cellMesh);
+    this.solarBlades.push(cellMesh);
   }
 
   private buildVtolPods(batch: PartBatch): void {

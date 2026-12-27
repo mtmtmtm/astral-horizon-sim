@@ -31,7 +31,7 @@ const HELD_KEYS = new Set([
 
 /** One-shot controls, reported on exactly one frame per press. */
 const EDGE_KEYS = new Set([
-  'KeyZ', 'KeyX', 'KeyG', 'KeyH', 'KeyL', 'KeyT', 'KeyC', 'KeyM', 'KeyO',
+  'KeyZ', 'KeyX', 'KeyG', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyO',
   'Period', 'Comma', 'Escape',
   ...Object.keys(SAS_KEYS),
 ]);
@@ -130,6 +130,7 @@ export class InputManager {
       toggleGear: false,
       toggleHoverAssist: false,
       toggleAutoLand: false,
+      toggleDocking: false,
       cycleSAS: false,
       setSAS: null,
       timeWarpDelta: 0,
@@ -183,6 +184,9 @@ export class InputManager {
         break;
       case 'KeyL':
         input.toggleAutoLand = true;
+        break;
+      case 'KeyK':
+        input.toggleDocking = true;
         break;
       case 'KeyT':
         input.cycleSAS = true;

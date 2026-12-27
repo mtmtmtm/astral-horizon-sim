@@ -5,7 +5,7 @@ import type { FlightInput, Vec3 } from '../core/types.ts';
 import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
 import { FlightController } from './flightController.ts';
 import {
-  computeOrbitElements, createCircularOrbitState, createLandedState, dot, FORWARD,
+  add, computeOrbitElements, createCircularOrbitState, createLandedState, dot, FORWARD,
   length, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
 
@@ -15,7 +15,7 @@ const neutral: FlightInput = {
   pitch: 0, yaw: 0, roll: 0, throttleDelta: 0, setThrottle: null,
   vtolBoost: false, vtolDescend: false, toggleGear: false, toggleHoverAssist: false,
   toggleAutoLand: false, cycleSAS: false, setSAS: null, timeWarpDelta: 0, cycleCamera: false,
-  toggleGalaxyMap: false, quickOrbitAssist: false,
+  toggleGalaxyMap: false, quickOrbitAssist: false, toggleDocking: false,
 };
 
 describe('two-body mechanics', () => {
@@ -439,6 +439,21 @@ describe('flight, guidance and surface contact', () => {
 });
 
 describe('Space Jump', () => {
+  it('charges for three full seconds, retracting panels before the tunnel opens', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.step(2, neutral);
+    expect(flight.getShipState().solarPanelProgress).toBe(1);
+    flight.initiateJump(moon.id);
+    expect(flight.getShipState().solarPanelDeployed).toBe(false);
+    flight.step(2.999, neutral);
+    expect(flight.getShipState().solarPanelProgress).toBe(0);
+    expect(flight.getJumpState().phase).toBe('CHARGING');
+    expect(flight.getJumpState().tunnelIntensity).toBeCloseTo(0.42, 6);
+    flight.step(0.001, neutral);
+    expect(flight.getJumpState()).toMatchObject({ phase: 'JUMPING', tunnelIntensity: 1 });
+  });
+
   it('requires clearance and validates destinations before charging', () => {
     const flight = new FlightController(home);
     expect(flight.initiateJump(moon.id).reason).toContain('Take off');
@@ -458,7 +473,7 @@ describe('Space Jump', () => {
     expect(flight.initiateJump('glaciem-reach').ok).toBe(false);
     expect(flight.getTimeWarp()).toBe(1);
     flight.step(P.JUMP_CHARGE_DURATION / 2, neutral);
-    expect(flight.getJumpState()).toMatchObject({ phase: 'CHARGING', tunnelIntensity: 0.175 });
+    expect(flight.getJumpState()).toMatchObject({ phase: 'CHARGING', tunnelIntensity: 0.21 });
     flight.step(P.JUMP_CHARGE_DURATION / 2 + P.JUMP_TUNNEL_DURATION / 2, neutral);
     expect(flight.getJumpState()).toMatchObject({ phase: 'JUMPING', tunnelIntensity: 1 });
     expect(flight.getPlanet()).toBe(home);
@@ -474,5 +489,154 @@ describe('Space Jump', () => {
     expect(flight.getOrbitElements().isStableOrbit).toBe(true);
     expect(flight.getOrbitElements().eccentricity).toBeLessThan(1e-12);
     expect(flight.getShipState().flightPhase).toBe('ORBIT');
+  });
+});
+
+describe('vacuum and ground effects', () => {
+  it('extends and rotates the ring in vacuum, then retracts it in air', () => {
+    const flight = new FlightController(home);
+    expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
+    flight.insertIntoQuickOrbit();
+    flight.step(1, neutral);
+    const opening = flight.getShipState();
+    expect(opening).toMatchObject({ solarPanelDeployed: true, solarPanelProgress: 0.65 });
+    flight.step(3, { ...neutral, setSAS: 'RETROGRADE' });
+    expect(flight.getShipState().solarPanelProgress).toBe(1);
+    expect(flight.getShipState().solarPanelAngle).toBeGreaterThan(opening.solarPanelAngle);
+    flight.step(3, { ...neutral, setThrottle: 1 });
+    flight.step(0, { ...neutral, setThrottle: 0 });
+    for (let i = 0; i < 200 && flight.getShipState().solarPanelDeployed; i++) flight.step(0.1, neutral);
+    expect(flight.getShipState().atmosphericDensity).toBeGreaterThan(0.005);
+    flight.step(1, neutral);
+    expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
+  });
+
+  it('swells under VTOL thrust, fades at altitude and bursts again on contact', () => {
+    const flight = new FlightController(home);
+    expect(flight.getShipState().takeoffSmokeIntensity).toBe(0);
+    flight.step(0.5, { ...neutral, vtolBoost: true });
+    expect(flight.getShipState().takeoffSmokeIntensity).toBeGreaterThan(0.8);
+    flight.step(4, { ...neutral, vtolBoost: true });
+    flight.step(2, neutral);
+    expect(flight.getShipState().altitudeAGL).toBeGreaterThan(85);
+    expect(flight.getShipState().takeoffSmokeIntensity).toBeLessThan(0.01);
+    for (let i = 0; i < 300 && !flight.getShipState().landed; i++) flight.step(0.1, neutral);
+    expect(flight.getShipState().landed).toBe(true);
+    flight.step(0.2, neutral);
+    expect(flight.getShipState().takeoffSmokeIntensity).toBeGreaterThan(0.5);
+    flight.step(4, neutral);
+    expect(flight.getShipState().takeoffSmokeIntensity).toBeLessThan(0.01);
+  });
+});
+
+describe('orbital traffic and docking', () => {
+  const toggle = { ...neutral, toggleDocking: true };
+
+  it('propagates deterministic circular traffic at 100× and replaces it on arrival', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    const station = flight.getStationState();
+    const ships = flight.getNpcShips();
+    expect(ships).toHaveLength(8);
+    expect(new Set(ships.map(s => s.callsign)).size).toBe(8);
+    expect(ships).toEqual(new FlightController(home).getNpcShips());
+    expect(station.name).toBe('Aurelia Gateway');
+    expect(station.orbitRadius).toBe(home.radius * 1.48);
+    expect(station.dockPortPosition).toEqual(add(station.position, scale(station.dockPortNormal, 32)));
+    expect(dot(rotate(station.orientation, FORWARD), station.dockPortNormal)).toBeCloseTo(1, 10);
+    flight.setTimeWarpIndex(6);
+    flight.step(6, neutral);
+    expect(flight.getTimeWarp()).toBe(100);
+    const initial = [station, ...ships];
+    for (const [i, body] of [flight.getStationState(), ...flight.getNpcShips()].entries()) {
+      const orbit = computeOrbitElements(body.position, body.velocity, home);
+      expect(orbit.isStableOrbit).toBe(true);
+      expect(orbit.eccentricity).toBeLessThan(1e-12);
+      expect(length(body.position)).toBeCloseTo(length(initial[i].position), 9);
+      expect(dot(unit(body.position), unit(initial[i].position)))
+        .toBeCloseTo(Math.cos(600 * 2 * Math.PI / orbit.period), 9);
+      expect(dot(rotate(body.orientation, FORWARD), unit(body.velocity))).toBeCloseTo(1, 10);
+    }
+    flight.initiateJump(moon.id);
+    flight.step(P.JUMP_CHARGE_DURATION + P.JUMP_TUNNEL_DURATION, neutral);
+    expect(flight.getStationState().name).toContain('Selene');
+    expect(flight.getNpcShips()).toEqual(new FlightController(moon).getNpcShips());
+  });
+
+  it('rendezvouses, approaches, refuels, tracks the moving collar and separates', () => {
+    const flight = new FlightController(home);
+    expect(flight.step(0, toggle).statusEvent).toContain('Reach orbit');
+    flight.step(80, neutral);
+    flight.insertIntoQuickOrbit();
+    expect(flight.getStationState().distanceToShip).toBeLessThan(800);
+    flight.setTimeWarpIndex(6);
+    expect(flight.step(0, toggle).statusEvent).toContain('engaged');
+    expect(flight.getTimeWarp()).toBe(1);
+    expect(flight.getShipState().dockingPhase).toBe('RENDEZVOUS');
+    let approached = false;
+    let event = null;
+    for (let i = 0; i < 190; i++) {
+      event = flight.step(0.1, neutral).statusEvent;
+      const s = flight.getShipState();
+      if (s.dockingPhase === 'DOCKED') break;
+      if (s.dockingPhase === 'APPROACH') {
+        approached = true;
+        expect(s.fuel).toBeLessThan(1);
+      }
+      expect(s.gForce * 9.81).toBeLessThanOrEqual(S.MAIN_ENGINE_ACCEL * 1.4 + 1e-8);
+    }
+    expect(approached).toBe(true);
+    expect(event).toContain('Propellant 100%');
+    const before = flight.getStationState();
+    flight.step(5, { ...neutral, setThrottle: 1, vtolBoost: true });
+    const station = flight.getStationState();
+    expect(station.position).not.toEqual(before.position);
+    expect(station.relativeSpeed).toBe(0);
+    expect(station.alignment).toBeCloseTo(1, 10);
+    expect(flight.getShipState()).toMatchObject({
+      dockingPhase: 'DOCKED', dockingAssist: false, throttle: 0, vtolThrottle: 0,
+      fuel: 1, landed: false, flightPhase: 'ORBIT', solarPanelProgress: 0,
+      position: add(station.dockPortPosition, scale(station.dockPortNormal, 7.5)),
+    });
+    expect(flight.step(0, toggle).statusEvent).toContain('Undocked');
+    expect(flight.getStationState().relativeSpeed).toBeCloseTo(6.5, 9);
+    flight.step(4, neutral);
+    expect(flight.getShipState()).toMatchObject({ dockingPhase: 'FREE', dockingAssist: false, sasMode: 'STAB' });
+    expect(flight.getStationState().distanceToShip).toBeGreaterThan(59.5);
+  });
+
+  it('clears the atmosphere on a far-side intercept and auto-undocks to charge', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.setTimeWarpIndex(6);
+    flight.step(14.5, neutral);
+    expect(flight.getStationState().distanceToShip).toBeGreaterThan(6800);
+    flight.step(0, toggle);
+    for (let i = 0; i < 160 && flight.getShipState().dockingAssist; i++) {
+      flight.step(0.5, neutral);
+      expect(flight.getShipState().altitudeASL).toBeGreaterThan(home.atmosphereHeight + 160);
+    }
+    expect(flight.getShipState().dockingPhase).toBe('DOCKED');
+    expect(flight.initiateJump(moon.id).ok).toBe(true);
+    expect(flight.getShipState().dockingPhase).toBe('FREE');
+    expect(flight.getJumpState().phase).toBe('CHARGING');
+    flight.step(1, neutral);
+    expect(flight.getStationState().distanceToShip).toBeCloseTo(49, 0);
+  });
+
+  it('yields to pilot input and captures a slow manual approach', () => {
+    const flight = new FlightController(home);
+    for (const override of [toggle, { pitch: 0.4 }, { yaw: -0.5 }, { vtolBoost: true }, { setThrottle: 1 }]) {
+      flight.insertIntoQuickOrbit();
+      flight.step(0.1, toggle);
+      flight.step(0.01, { ...neutral, ...override });
+      expect(flight.getShipState()).toMatchObject({ dockingAssist: false, dockingPhase: 'FREE' });
+    }
+    flight.step(0, toggle);
+    for (let i = 0; i < 300 && flight.getStationState().distanceToShip > 55; i++) flight.step(0.1, neutral);
+    expect(flight.getShipState().dockingPhase).toBe('APPROACH');
+    flight.step(0, toggle);
+    expect(flight.getShipState().dockingPhase).toBe('FREE');
+    expect(flight.step(0.1, neutral).statusEvent).toContain('Docked at');
   });
 });

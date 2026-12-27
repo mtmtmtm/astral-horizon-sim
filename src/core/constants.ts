@@ -21,6 +21,10 @@ export const SHIP_CONSTANTS = {
   SAFE_LANDING_SLOPE_DEG: 22.0,
   /** Launchpad Alpha precision landing radius (m) */
   STARPORT_PAD_RADIUS: 26.0,
+  /** Docking port magnetic capture distance (m) */
+  DOCK_CAPTURE_DIST: 20.0,
+  /** Max relative speed for manual magnetic docking capture (m/s) */
+  DOCK_CAPTURE_SPEED: 6.5,
   /** Drag reference coefficient */
   DRAG_COEFF: 0.00055,
   /** Fuel burn rate per second at full main throttle (normalized) */
@@ -34,12 +38,14 @@ export const PHYSICS_CONSTANTS = {
   TIME_WARP_LEVELS: [1, 2, 5, 10, 25, 50, 100] as const,
   /** Minimum altitude above atmosphere (or surface if airless) to engage Space Jump (m) */
   JUMP_MIN_CLEARANCE: 120,
-  /** Space Jump phase durations (seconds) */
-  JUMP_CHARGE_DURATION: 1.4,
+  /** Space Jump phase durations (seconds) — 3.0s warp charging sequence */
+  JUMP_CHARGE_DURATION: 3.0,
   JUMP_TUNNEL_DURATION: 2.6,
   JUMP_ARRIVE_DURATION: 1.1,
   /** Default capture orbit altitude factor relative to planet radius */
   CAPTURE_ORBIT_ALT_FACTOR: 0.42,
+  /** Default orbital space station altitude factor relative to planet radius */
+  STATION_ORBIT_ALT_FACTOR: 0.48,
 } as const;
 
 export const GALAXY_CONSTANTS = {
