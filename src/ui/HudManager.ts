@@ -169,6 +169,7 @@ class Readout {
 class Pill {
   readonly root: HTMLElement;
   private readonly value: HTMLElement;
+  private readonly unit: HTMLElement | null;
 
   constructor(parent: Element, label: string, title: string, unit = '') {
     this.root = el('div', 'ah-approach-pill', parent);
@@ -176,12 +177,21 @@ class Pill {
     el('span', 'ah-label', this.root, label);
     const line = el('span', 'ah-value', this.root);
     this.value = el('span', '', line);
-    if (unit) el('small', '', line, unit);
+    this.unit = unit ? el('small', '', line, unit) : null;
   }
 
   set(text: string, tone: Tone = ''): void {
     setText(this.value, text);
     setData(this.root, 'tone', tone);
+  }
+
+  /** For a pill with a unit, which switches between m/s and km/s. */
+  setSpeed(mps: number, tone: Tone = ''): void {
+    const [value, unit = ''] = formatSpeed(mps).split(' ');
+    this.set(value, tone);
+    if (!this.unit) return;
+    setText(this.unit, unit);
+    setData(this.unit, 'unit', unit);
   }
 
   show(visible: boolean): void {
@@ -637,7 +647,7 @@ export class HudManager {
     this.horizontalSpeed.set(formatSpeed(ship.horizontalSpeed));
     this.twr.set(formatNumber(ship.twr, 2), ship.twr < 1 ? 'warn' : '');
     this.deltaV.set(
-      `${formatNumber(ship.orbitalDeltaV)} m/s`,
+      formatSpeed(ship.orbitalDeltaV),
       ship.fuel < 0.1 ? 'bad' : ship.fuel < 0.25 ? 'warn' : ''
     );
     const pressure = formatPressure(ship.dynamicPressure);
@@ -759,8 +769,10 @@ export class HudManager {
     const pad = ship.distanceToPad;
 
     this.approachAgl.set(formatDistance(agl));
-    this.approachSink.set(formatNumber(ship.verticalSpeed, 1), limitTone(sink, 6, 14));
-    this.approachDrift.set(formatNumber(drift, 1), limitTone(drift, 4, 12));
+    // Higher up, speeds far above the touchdown limits are how it should be
+    const near = agl < TOUCHDOWN_LIMITS_AGL_M;
+    this.approachSink.setSpeed(ship.verticalSpeed, near ? limitTone(sink, 6, 14) : '');
+    this.approachDrift.setSpeed(drift, near ? limitTone(drift, 4, 12) : '');
     this.approachSlope.set(
       `${formatNumber(slope)}°`,
       slope > 24 ? 'bad' : slope > 18 ? 'warn' : 'good'
@@ -770,8 +782,8 @@ export class HudManager {
     this.approachBurn.show(burn);
     if (burn) this.approachBurn.set(formatDistance(burnAt), agl <= burnAt * 1.1 ? 'bad' : 'warn');
 
-    this.approachPad.show(pad < 2500);
-    if (pad < 35) this.approachPad.set('ON PAD', 'pad');
+    this.approachPad.show(pad < PAD_RANGE_M);
+    if (pad < ON_PAD_M) this.approachPad.set('ON PAD', 'pad');
     else this.approachPad.set(formatDistance(pad));
   }
 
@@ -795,7 +807,7 @@ export class HudManager {
     this.dockingDistance.set(formatDistance(station.distanceToShip));
     // Far out, closing fast is how it should be
     const near = station.distanceToShip < 150;
-    this.dockingSpeed.set(formatNumber(speed, 1), speed <= limit ? 'good' : near ? 'warn' : '');
+    this.dockingSpeed.setSpeed(speed, speed <= limit ? 'good' : near ? 'warn' : '');
     const align = docked ? 1 : clamp01(station.alignment);
     this.dockingAlign.set(`${Math.round(align * 100)}%`, align >= 0.9 ? 'good' : near ? 'warn' : '');
     this.dockingTraffic.show(npcShips.length > 0);
@@ -825,9 +837,17 @@ export class HudManager {
 }
 
 /** Below this height the landing approach bar shows even without auto-land. */
-const APPROACH_AGL_M = 340;
+const APPROACH_AGL_M = 1_800;
+/** Below this height sink and drift are judged against the touchdown limits. */
+const TOUCHDOWN_LIMITS_AGL_M = 340;
+/** The approach bar shows the distance to Launchpad Alpha inside this range. */
+const PAD_RANGE_M = 25_000;
+const ON_PAD_M = 40;
+/** Below these heights a descending pilot gets landing and steep-ground guidance. */
+const DESCENT_PROMPT_AGL_M = 1_200;
+const STEEP_GROUND_AGL_M = 250;
 /** Within this distance the docking bar shows even without the docking computer. */
-const DOCKING_RANGE_M = 650;
+const DOCKING_RANGE_M = 4_500;
 
 function limitTone(value: number, caution: number, danger: number): Tone {
   return value > danger ? 'bad' : value >= caution ? 'warn' : 'good';
@@ -931,8 +951,8 @@ function flightPrompt(
 
   // Airless worlds are landed on straight from the suborbital phase
   const lowFlight = ship.flightPhase === 'ATMOSPHERIC' || ship.flightPhase === 'SUBORBITAL';
-  if (lowFlight && planet.landable && ship.verticalSpeed < -2 && ship.altitudeAGL < 400) {
-    if (ship.altitudeAGL < 150 && ship.terrainSlopeDeg > SHIP_CONSTANTS.SAFE_LANDING_SLOPE_DEG) {
+  if (lowFlight && planet.landable && ship.verticalSpeed < -2 && ship.altitudeAGL < DESCENT_PROMPT_AGL_M) {
+    if (ship.altitudeAGL < STEEP_GROUND_AGL_M && ship.terrainSlopeDeg > SHIP_CONSTANTS.SAFE_LANDING_SLOPE_DEG) {
       return [
         `Ground too steep (${Math.round(ship.terrainSlopeDeg)}°). Hold ${lift} and drift to flatter terrain`,
         'warn',

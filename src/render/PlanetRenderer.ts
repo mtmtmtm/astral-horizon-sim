@@ -9,7 +9,8 @@ const QUALITY = getQualityProfile();
 const GRID = QUALITY.isMobile ? 11 : 13;
 const MAX_DEPTH = QUALITY.terrainMaxDepth;
 const SPLITS_PER_FRAME = QUALITY.terrainSplitsPerFrame;
-const MERGES_PER_FRAME = 10;
+const MERGES_PER_FRAME = 24;
+const WARMUP_SPLITS = 48;
 const SPLIT_K = 2.35;
 const MERGE_K = 3.15;
 const SKIRT_FRAC = 0.045;
@@ -231,7 +232,8 @@ vec4 triplanar(vec3 p, vec3 n) {
 }
 
 float streets(vec3 p, vec3 up) {
-  // Exclude the direction normal to the local ground from the street grid.
+  // Meter-scale street grain near the ground, plus continent-scale metro masks
+  // so night lights read as city networks on a 600 km world rather than blobs.
   vec3 cell = p / 32.0 + field(p * 0.004).xyz * 0.65;
   vec3 width = max(fwidth(cell), vec3(0.001));
   vec3 lines = 1.0 - smoothstep(vec3(0.022), vec3(0.045) + width * 0.48,
@@ -239,9 +241,14 @@ float streets(vec3 p, vec3 up) {
   lines *= (1.0 - up * up) / (1.0 + 6.0 * width);
   float grid = max3(lines);
   float blocks = noise3(p * 0.12);
-  float city = noise3(p * 0.006) + noise3(p * 0.019) * 0.44;
-  float cluster = smoothstep(0.11, 0.33, city + 0.21 * blocks);
-  return cluster * (0.025 + grid * 0.8 + smoothstep(0.062, 0.34, blocks) * 3.5);
+  float localCity = noise3(p * 0.00042) + noise3(p * 0.00115) * 0.44;
+  float metro = noise3(up * 6.8) + noise3(up * 15.5) * 0.46 + noise3(up * 31.0) * 0.18;
+  float cluster = smoothstep(0.09, 0.31, localCity + 0.18 * blocks)
+                * smoothstep(-0.04, 0.24, metro);
+  float nearGround = 1.0 - smoothstep(900.0, 14000.0, length(vEyePos));
+  float lamps = 0.04 + grid * 0.8 + smoothstep(0.062, 0.34, blocks) * 3.5;
+  float orbitGlow = 0.72 + 2.15 * smoothstep(0.10, 0.36, metro);
+  return cluster * mix(orbitGlow, lamps, nearGround);
 }
 
 void main() {
@@ -260,27 +267,30 @@ void main() {
     float bands = sin(up.y * 135.0 + swirl * 3.0 + noise3(up * 48.0));
     albedo *= 1.0 + 0.09 * bands + 0.1 * swirl;
   } else {
+    float nearDetail = 1.0 - smoothstep(1200.0, 22000.0, length(vEyePos));
+    float continent = noise3(up * 2.6);
+    float ranges = noise3(up * 8.4);
     vec4 rock = field(vPlanet * 0.31);
     vec4 grain = triplanar(vPlanet * 5.3, n) + 0.56 * triplanar(vPlanet * 37.0, n);
-    float broad = noise3(vPlanet * 0.028);
-    vec3 bump = rock.xyz * 0.26 + grain.xyz * (0.34 + 0.35 * cliff);
+    float broad = noise3(vPlanet * 0.028) * 0.42 + continent * 0.78 + ranges * 0.36;
+    vec3 bump = (rock.xyz * 0.26 + grain.xyz * (0.34 + 0.35 * cliff)) * nearDetail;
     n = normalize(n - bump + n * dot(n, bump));
-    float strata = vHeight * 2.6 + broad * 6.0 + rock.a * 1.7;
+    float strata = elevation * 16.0 + broad * 6.0 + rock.a * 1.7;
     float layers = sin(strata) * (1.0 - smoothstep(0.8, 3.0, fwidth(strata)));
     vec3 stone = mix(albedo, vec3(dot(albedo, vec3(0.3, 0.6, 0.1))), 0.4);
     albedo = mix(albedo * 1.04, stone * (0.62 + 0.16 * layers), cliff);
-    albedo *= 1.0 + 0.32 * broad + 0.22 * rock.a + 0.31 * grain.a;
+    albedo *= 1.0 + 0.32 * broad + 0.22 * rock.a * nearDetail + 0.31 * grain.a * nearDetail;
 
     if (uCities) {
-      float lowland = smoothstep(0.0, 1.6, vHeight - uSea)
+      float lowland = smoothstep(-6.0, 48.0, vHeight - uSea)
                     * (1.0 - smoothstep(0.13, 0.28, elevation)) * (1.0 - cliff);
-      lowland *= smoothstep(0.03, 0.055, length(up - uPad));
+      lowland *= smoothstep(72.0, 140.0, length(up - uPad) * uRadius);
       float night = 1.0 - smoothstep(-0.24, -0.025, sun);
       emission = vec3(1.0, 0.52, 0.145) * streets(vPlanet, up) * night * lowland;
     }
     if (uVolcanic) {
       float basin = 1.0 - smoothstep(-0.31, -0.065, elevation);
-      float fault = abs(noise3(vPlanet * 0.014) + broad * 0.34 + rock.a * 0.07);
+      float fault = abs(noise3(up * 8.8) + noise3(vPlanet * 0.014) * 0.26 + broad * 0.22 + rock.a * 0.05);
       float core = 1.0 - smoothstep(0.004, 0.035, fault);
       float heat = 0.93 + 0.07 * sin(1.7 * uTime + broad * 13.0);
       emission = basin * heat * (vec3(0.9, 0.065, 0.004) * exp(-12.0 * fault)
@@ -346,11 +356,11 @@ void main() {
   float rayleigh = 0.75 * (1.0 + mu * mu);
   const float g = 0.79;
   float mie = (1.0 - g*g) / pow(1.0 + g*g - 2.0*g*mu, 1.5);
-  float stepSize = span / 8.0;
+  float stepSize = span / 12.0;
   vec3 scatter = vec3(0.0);
   float optical = 0.0;
-  float atmoHeight = uAtmoRadius - uRadius;
-  for (int i = 0; i < 8; i++) {
+  float atmoHeight = max(1.0, uAtmoRadius - uRadius);
+  for (int i = 0; i < 12; i++) {
     vec3 p = start + ray * ((float(i) + 0.5) * stepSize);
     float r = length(p);
     float height = max(0.0, r - uRadius);
@@ -522,6 +532,8 @@ export class PlanetRenderer {
   private beaconMat: THREE.MeshStandardMaterial | null = null;
   private approachRings: THREE.Mesh[] = [];
   private approachRingMats: THREE.MeshBasicMaterial[] = [];
+  private lastShipPos: Vec3 | null = null;
+  private lodNeedsWarmup = true;
 
   constructor(planet: PlanetDef) {
     this.planet = planet;
@@ -549,10 +561,11 @@ export class PlanetRenderer {
     }
 
     const sun = this.planet.sunDir;
+    const sunOffset = Math.max(8000, this.planet.radius * 3);
     this.sunLight.position.set(
-      planetCam.x + sun.x * 8000,
-      planetCam.y + sun.y * 8000,
-      planetCam.z + sun.z * 8000
+      planetCam.x + sun.x * sunOffset,
+      planetCam.y + sun.y * sunOffset,
+      planetCam.z + sun.z * sunOffset
     );
     this.sunLight.target.position.copy(planetCam);
     this.sunLight.target.updateMatrixWorld();
@@ -585,6 +598,8 @@ export class PlanetRenderer {
     this.hemiLight.color.setRGB(...p.atmosphereColor);
     this.buildDecor();
     this.buildLodRoots();
+    this.lodNeedsWarmup = true;
+    this.lastShipPos = null;
   }
 
   private releaseNode(node: QuadNode): void {
@@ -657,6 +672,14 @@ export class PlanetRenderer {
   }
 
   private updateLod(shipPos: Vec3): void {
+    const teleported =
+      this.lastShipPos !== null &&
+      dist3(shipPos, this.lastShipPos) > this.planet.radius * 0.1;
+    const warmup = this.lodNeedsWarmup || this.lastShipPos === null || teleported;
+    const splitBudget = warmup ? WARMUP_SPLITS : SPLITS_PER_FRAME;
+    this.lodNeedsWarmup = false;
+    this.lastShipPos = { x: shipPos.x, y: shipPos.y, z: shipPos.z };
+
     let splits = 0;
     let merges = 0;
     const visit = (node: QuadNode) => {
@@ -670,9 +693,8 @@ export class PlanetRenderer {
         for (const child of node.children) visit(child);
         return;
       }
-      const nearGround = d < this.planet.radius * 0.55;
-      const maxDepth = nearGround ? MAX_DEPTH : Math.min(MAX_DEPTH, 4);
-      if (node.depth < maxDepth && d < node.patchSize * SPLIT_K && splits < SPLITS_PER_FRAME) {
+      const maxDepth = d < this.planet.radius * 0.35 ? MAX_DEPTH : Math.min(MAX_DEPTH, 5);
+      if (node.depth < maxDepth && d < node.patchSize * SPLIT_K && splits < splitBudget) {
         this.splitNode(node);
         splits++;
         const kids = node.children as QuadNode[] | null;
@@ -1196,7 +1218,7 @@ export class PlanetRenderer {
     const shipR = hypot3(shipPos.x, shipPos.y, shipPos.z);
     const sample = samplePlanetTerrain(this.planet, shipPos);
     const agl = shipR - sample.collisionRadius - SHIP_CONSTANTS.GEAR_HEIGHT;
-    const distFade = 1 - THREE.MathUtils.smoothstep(padDist, 340, 500);
+    const distFade = 1 - THREE.MathUtils.smoothstep(padDist, 980, 1200);
     const airFade = THREE.MathUtils.smoothstep(agl, 0.7, 4.2);
     const fade = THREE.MathUtils.clamp(distFade * airFade, 0, 1);
     for (let i = 0; i < this.approachRingMats.length; i++) {

@@ -18,8 +18,10 @@ const SPARK_COUNT = 48;
 const WARP_RING_COUNT = 5;
 const CHARGE_FILAMENT_COUNT = 96;
 const CHARGE_RING_COUNT = 4;
-const SUN_DISTANCE = 45000;
-const LANDING_AID_AGL = 280;
+const SUN_DISTANCE = 28_000_000;
+const STAR_RADIUS = 45_000_000;
+const NEBULA_RADIUS = 50_000_000;
+const LANDING_AID_AGL = 550;
 const PAD_STEAM_DIST = 70;
 const PAD_STEAM_AGL = 65;
 const DUST_PLUME_AGL = 55;
@@ -581,7 +583,7 @@ export class SpaceVfxRenderer {
       depthWrite: false,
       depthTest: true,
     });
-    this.nebula = new THREE.Mesh(new THREE.SphereGeometry(120000, 48, 32), nebulaMat);
+    this.nebula = new THREE.Mesh(new THREE.SphereGeometry(NEBULA_RADIUS, 48, 32), nebulaMat);
     this.nebula.frustumCulled = false;
     this.nebula.renderOrder = -10;
     this.group.add(this.nebula);
@@ -1048,7 +1050,7 @@ export class SpaceVfxRenderer {
 
     const scale = Math.max(240, window.innerHeight * 0.5);
     this.starUniforms.uTime.value = elapsedTime;
-    this.starUniforms.uScale.value = scale * (110000 / 820);
+    this.starUniforms.uScale.value = scale * (STAR_RADIUS / 820);
     this.plumeUniforms.uScale.value = scale;
     this.sparkUniforms.uScale.value = scale;
     this.nebulaUniforms.uTime.value = elapsedTime;
@@ -1063,7 +1065,7 @@ export class SpaceVfxRenderer {
       sun.z * SUN_DISTANCE - cameraWorldPos.z
     );
     const sunDist = this.sunSprite.position.length();
-    const sunScale = Math.max(1800, sunDist * 0.085);
+    const sunScale = Math.max(1_200_000, sunDist * 0.085);
     this.sunSprite.scale.set(sunScale * 2.35, sunScale, 1);
     this.sunSprite.lookAt(0, 0, 0);
 
@@ -1088,7 +1090,7 @@ export class SpaceVfxRenderer {
     const sizes = new Float32Array(STAR_COUNT);
     const phases = new Float32Array(STAR_COUNT);
     const heroes = new Float32Array(STAR_COUNT);
-    const radius = 110000;
+    const radius = STAR_RADIUS;
     for (let i = 0; i < STAR_COUNT; i++) {
       const u = Math.random();
       const v = Math.random();
@@ -1182,7 +1184,7 @@ export class SpaceVfxRenderer {
     const pz = az + (bz - az) * t;
     this.orbitPulse.position.set(px, py, pz);
     const dist = Math.hypot(px, py, pz);
-    const pulseScale = THREE.MathUtils.clamp(dist * 0.028, 8, 160);
+    const pulseScale = THREE.MathUtils.clamp(dist * 0.028, 8, dist * 0.08);
     this.orbitPulse.scale.set(pulseScale, pulseScale, 1);
     this.orbitPulse.lookAt(0, 0, 0);
     this.orbitPulseUniforms.uTime.value = elapsedTime;
@@ -1203,7 +1205,7 @@ export class SpaceVfxRenderer {
     const z = point.z - cameraWorldPos.z;
     sprite.position.set(x, y, z);
     const dist = Math.hypot(x, y, z);
-    const scale = THREE.MathUtils.clamp(dist * 0.048, 12, 240);
+    const scale = THREE.MathUtils.clamp(dist * 0.048, 12, dist * 0.08);
     sprite.scale.set(scale, scale, 1);
     sprite.visible = true;
   }
@@ -1529,7 +1531,7 @@ export class SpaceVfxRenderer {
       this.orientFlush(this.impactRing, impact.x / ilen, impact.y / ilen, impact.z / ilen);
       const dist = Math.hypot(ix, iy, iz);
       const pulse = 0.9 + 0.12 * Math.sin(elapsedTime * 5.6);
-      const scale = THREE.MathUtils.clamp(dist * 0.034, 10, 220) * pulse;
+      const scale = THREE.MathUtils.clamp(dist * 0.034, 10, dist * 0.08) * pulse;
       this.impactRing.scale.setScalar(scale);
       this.impactRingMat.opacity = 0.62 + 0.28 * pulse;
       this.impactInnerMat.opacity = 0.5 + 0.3 * pulse;
@@ -1546,7 +1548,7 @@ export class SpaceVfxRenderer {
     const az = entry.z - cameraWorldPos.z;
     this.atmoMarker.position.set(ax, ay, az);
     const dist = Math.hypot(ax, ay, az);
-    const scale = THREE.MathUtils.clamp(dist * 0.03, 9, 180);
+    const scale = THREE.MathUtils.clamp(dist * 0.03, 9, dist * 0.08);
     this.atmoMarker.scale.setScalar(scale);
     this.atmoMarker.lookAt(0, 0, 0);
     this.atmoSprite.position.set(0, -1.55, 0);
@@ -1567,7 +1569,7 @@ export class SpaceVfxRenderer {
     this.equatorGroup.visible = show;
     if (!show) return;
     this.equatorGroup.position.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
-    this.equatorGroup.scale.setScalar(planet.radius * 1.65);
+    this.equatorGroup.scale.setScalar(planet.radius * 1.42);
     this.equatorGroup.quaternion.identity();
   }
 
@@ -1631,7 +1633,7 @@ export class SpaceVfxRenderer {
         (i / PLUME_COUNT) * Math.PI * 2 +
         elapsedTime * swirl +
         Math.sin(elapsedTime * 2.1 + i * 0.63) * 0.7;
-      const diameter = THREE.MathUtils.lerp(4, 26, life) * (0.72 + intensity * 0.38);
+      const diameter = THREE.MathUtils.lerp(4, 28, life) * (0.72 + intensity * 0.38);
       const radius = diameter * 0.5 * (0.35 + life * 0.9);
       const curl = life * life * (2.4 + intensity * 3.6) * (radius / Math.max(1, expand));
       const height = life * (1.6 + intensity * 3.4) * (1 - life * 0.22) + curl;

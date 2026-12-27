@@ -250,9 +250,9 @@ export class StationAndNpcRenderer {
       const bz = station.position.z - cameraWorldPos.z;
       this.beacon.position.set(bx, by, bz);
       const dist = Math.hypot(bx, by, bz);
-      const scale = THREE.MathUtils.clamp(dist * 0.042, 14, 280);
+      const scale = THREE.MathUtils.clamp(dist * 0.036, 12, dist * 0.06);
       this.beacon.scale.set(scale, scale, 1);
-      this.beaconMat.opacity = THREE.MathUtils.clamp(0.55 + station.distanceToShip / 8000, 0.55, 0.98);
+      this.beaconMat.opacity = THREE.MathUtils.clamp(0.55 + station.distanceToShip / 200_000, 0.55, 0.98);
     }
 
     this.updateNpcFleet(npcShips, cameraWorldPos, elapsedTime);

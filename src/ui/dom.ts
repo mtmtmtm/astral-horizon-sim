@@ -83,19 +83,28 @@ export function formatNumber(v: number, digits = 0): string {
   return grouped(v, digits);
 }
 
-/** Metres below 10 km, kilometres above. */
-export function formatDistance(m: number): string {
+/**
+ * 12.4 m, 420 m, 150.4 km, 1,800 km. Each limit sits where the finer format
+ * would round up to it, so 999.6 m reads 1.0 km rather than 1,000 m.
+ * `kmDigits` is the precision below 1,000 km; pass 0 for nominal sizes.
+ */
+export function formatDistance(m: number, kmDigits = 1): string {
   if (!Number.isFinite(m)) return formatNumber(m);
   const abs = Math.abs(m);
-  if (abs < 100) return `${grouped(m, 1)} m`;
-  if (abs < 10_000) return `${grouped(m, 0)} m`;
-  return `${grouped(m / 1000, abs < 1_000_000 ? 2 : 0)} km`;
+  if (abs < 99.95) return `${grouped(m, 1)} m`;
+  if (abs < 999.5) return `${grouped(m, 0)} m`;
+  return `${grouped(m / 1000, abs < 999_950 ? kmDigits : 0)} km`;
 }
 
-export function formatSpeed(v: number): string {
-  return Number.isFinite(v) ? `${grouped(v, 1)} m/s` : DASH;
+/** 142.3 m/s, 2.17 km/s, 10.4 km/s; limits as in formatDistance. */
+export function formatSpeed(mps: number): string {
+  if (!Number.isFinite(mps)) return DASH;
+  const abs = Math.abs(mps);
+  if (abs < 999.95) return `${grouped(mps, 1)} m/s`;
+  return `${grouped(mps / 1000, abs < 9_995 ? 2 : 1)} km/s`;
 }
 
+/** 36m 12s; from an hour up the seconds are dropped: 1h 12m. */
 export function formatDuration(s: number): string {
   if (Number.isNaN(s)) return DASH;
   if (!Number.isFinite(s)) return '∞';
@@ -103,5 +112,5 @@ export function formatDuration(s: number): string {
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const sec = String(total % 60).padStart(2, '0');
-  return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m ${sec}s` : `${m}m ${sec}s`;
+  return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m ${sec}s`;
 }

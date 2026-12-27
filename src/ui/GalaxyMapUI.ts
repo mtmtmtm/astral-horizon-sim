@@ -268,7 +268,7 @@ export class GalaxyMapUI {
     this.radius = stat('Radius', 'Mean surface radius');
     this.gravity = stat('Gravity', 'Surface gravity relative to Earth');
     this.atmosphere = stat('Atmosphere', 'Height of the top of the atmosphere');
-    this.orbitSpeed = stat('Low orbit Vc', 'Circular orbit speed just above the atmosphere');
+    this.orbitSpeed = stat('Low orbit Vc', 'Circular orbit speed at the standard low orbit altitude');
 
     const actions = el('div', 'ah-dossier-actions', this.dossier);
     this.jumpButton = button('ah-cta', actions, 'JUMP →', 'Space jump to this world', () => {
@@ -407,10 +407,10 @@ export class GalaxyMapUI {
     setText(this.landingBadge, planet.landable ? 'LANDABLE' : 'ORBITAL ONLY');
     this.landingBadge.dataset.tone = planet.landable ? 'ready' : 'warn';
     setText(this.description, planet.description);
-    setText(this.radius, formatDistance(planet.radius));
+    setText(this.radius, formatDistance(planet.radius, 0));
     setText(this.gravity, `${formatNumber(planet.surfaceGravity / 9.80665, 2)} g`);
-    setText(this.atmosphere, planet.hasAtmosphere ? formatDistance(planet.atmosphereHeight) : 'None');
-    const lowOrbit = planet.radius + planet.atmosphereHeight + PHYSICS_CONSTANTS.JUMP_MIN_CLEARANCE;
+    setText(this.atmosphere, planet.hasAtmosphere ? formatDistance(planet.atmosphereHeight, 0) : 'None');
+    const lowOrbit = planet.radius * (1 + PHYSICS_CONSTANTS.CAPTURE_ORBIT_ALT_FACTOR);
     setText(this.orbitSpeed, formatSpeed(Math.sqrt(planet.mu / lowOrbit)));
     this.paintPreview();
 

@@ -872,7 +872,8 @@
   padding: 1px 4px 2px;
   font-size: 11px;
 }
-.ah-hud[data-layout='portrait'] .ah-approach-pill small {
+/* m/s goes without saying; km/s does not */
+.ah-hud[data-layout='portrait'] .ah-approach-pill small:not([data-unit='km/s']) {
   display: none;
 }
 .ah-hud[data-layout='portrait'] .ah-docking-head {

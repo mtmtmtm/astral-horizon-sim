@@ -19,9 +19,25 @@ const neutral: FlightInput = {
 };
 
 describe('two-body mechanics', () => {
+  it.each([
+    [home, 150_000, 2.170], [moon, 55_000, 0.650], [getPlanetById('kronos-major'), 450_000, 4.569],
+  ] as const)('places $name in a scaled circular orbit', (planet, altitude, speed) => {
+    const { position, velocity } = createCircularOrbitState(planet);
+    expect(length(position) - planet.radius).toBe(altitude);
+    expect(length(velocity) / 1_000).toBeCloseTo(speed, 3);
+    expect(computeOrbitElements(position, velocity, planet).isStableOrbit).toBe(true);
+  });
+
+  it.each([[home, 64_400], [moon, 4_600]] as const)('checks periapsis clearance on $name', (planet, threshold) => {
+    for (const delta of [-1, 1]) {
+      const { position, velocity } = createCircularOrbitState(planet, threshold + delta);
+      expect(computeOrbitElements(position, velocity, planet).isStableOrbit).toBe(delta > 0);
+    }
+  });
+
   it('gives the exact speed, energy, apsides and attitude for an inclined circular orbit', () => {
-    const { position, velocity, orientation } = createCircularOrbitState(home, 1200, 0.73);
-    const r = home.radius + 1200;
+    const { position, velocity, orientation } = createCircularOrbitState(home, undefined, 0.73);
+    const r = home.radius + 150_000;
     const orbit = computeOrbitElements(position, velocity, home);
     expect(orbit.valid && orbit.isStableOrbit).toBe(true);
     expect(orbit.specificEnergy).toBeCloseTo(-home.mu / (2 * r), 9);
@@ -46,7 +62,7 @@ describe('two-body mechanics', () => {
   });
 
   it('recovers apsidal positions and times on an eccentric ellipse at E = pi/2', () => {
-    const a = 5000;
+    const a = 1_000_000;
     const e = 0.25;
     const position = { x: -a * e, y: 0, z: -a * Math.sqrt(1 - e ** 2) };
     const velocity = { x: -Math.sqrt(home.mu / a), y: 0, z: 0 };
@@ -95,7 +111,7 @@ describe('two-body mechanics', () => {
   });
 
   it('finds the first descending atmospheric and terrain crossings after de-orbit', () => {
-    const { position, velocity } = createCircularOrbitState(home, 1300, 0.35);
+    const { position, velocity } = createCircularOrbitState(home, 150_000, 0.35);
     const slower = scale(velocity, 0.8);
     const orbit = computeOrbitElements(position, slower, home);
     const path = sampleOrbitPath(position, slower, home, 16);
@@ -113,48 +129,55 @@ describe('two-body mechanics', () => {
   });
 
   it('predicts future ballistic impacts, excluding an outbound escape and already entered air', () => {
-    const pos = scale(home.launchpadDir, home.radius + 1300);
+    const pos = scale(home.launchpadDir, home.radius + 150_000);
     const falling = sampleOrbitPath(pos, scale(home.launchpadDir, -10), home);
     expect(length(falling.atmoEntryPoint!)).toBeCloseTo(home.radius + home.atmosphereHeight, 6);
     expect(length(falling.impactPoint!)).toBeCloseTo(samplePlanetTerrain(home, pos).collisionRadius, 2);
-    const inside = sampleOrbitPath(scale(home.launchpadDir, home.radius + 200), scale(UP, 0), home);
+    const steep = sampleOrbitPath(pos, add(scale(home.launchpadDir, -500), scale(FORWARD, 25)), home, 16);
+    expect(length(steep.atmoEntryPoint!)).toBeCloseTo(home.radius + home.atmosphereHeight, 6);
+    expect(steep.points.at(-1)).toEqual(steep.impactPoint);
+    expect(length(steep.impactPoint!)).toBeCloseTo(samplePlanetTerrain(home, steep.impactPoint!).collisionRadius, 6);
+    const inside = sampleOrbitPath(scale(home.launchpadDir, home.radius + 2_000), scale(UP, 0), home);
     expect(inside.atmoEntryPoint).toBeNull();
     expect(inside.impactPoint).not.toBeNull();
     for (const lateral of [0, 70]) {
-      const outbound = sampleOrbitPath(scale(UP, home.radius + 900), { x: lateral, y: 300, z: 0 }, home);
-      expect(outbound).toMatchObject({ isEscape: true, atmoEntryPoint: null, impactPoint: null });
+      const outbound = sampleOrbitPath(scale(UP, home.radius + 90_000), { x: lateral, y: 3_500, z: 0 }, home);
+      expect(outbound).toMatchObject({ isEscape: true, impactsSurface: false, atmoEntryPoint: null, impactPoint: null });
     }
   });
 
   it('distinguishes an atmospheric skim from an inbound hyperbolic impact', () => {
-    const { position, velocity } = createCircularOrbitState(home, 1300);
-    const periapsis = home.radius + 400;
+    const { position, velocity } = createCircularOrbitState(home, 150_000);
+    const periapsis = home.radius + 40_000;
     const skim = sampleOrbitPath(position, scale(velocity, Math.sqrt(2 * periapsis / (length(position) + periapsis))), home);
     expect(length(skim.atmoEntryPoint!)).toBeCloseTo(home.radius + home.atmosphereHeight, 6);
     expect(skim.impactPoint).toBeNull();
-    const inbound = sampleOrbitPath(position, { x: -240, y: 0, z: -85 }, home);
+    const inbound = sampleOrbitPath(position, { x: -3_400, y: 0, z: -850 }, home);
     expect(inbound.isEscape).toBe(true);
     expect(inbound.atmoEntryPoint!.z).toBeLessThan(0);
     expect(inbound.impactPoint!.z).toBeLessThan(inbound.atmoEntryPoint!.z);
     expect(length(inbound.impactPoint!)).toBeCloseTo(samplePlanetTerrain(home, inbound.impactPoint!).collisionRadius, 6);
   });
 
-  it('keeps radius and energy stable throughout three full orbits at 100x', () => {
+  it('keeps radius and energy stable throughout three full orbits at 1000x', () => {
     const flight = new FlightController(home);
+    flight.step(1, { ...neutral, vtolBoost: true });
     flight.step(0, { ...neutral, quickOrbitAssist: true });
-    flight.setTimeWarpIndex(6);
-    expect(flight.getTimeWarp()).toBe(100);
+    expect(flight.getShipState().altitudeASL).toBeCloseTo(150_000);
+    flight.setTimeWarpIndex(8);
+    expect(flight.getTimeWarp()).toBe(1000);
     const start = flight.getOrbitElements();
+    const fuel = flight.getShipState().fuel;
     const r = start.semiMajorAxis;
     let maxError = 0;
     for (let i = 0; i < 360; i++) {
-      flight.step(start.period / (120 * 100), neutral);
+      flight.step(start.period / (120 * 1000), neutral);
       maxError = Math.max(maxError, Math.abs(length(flight.getShipState().position) / r - 1));
     }
-    expect(maxError).toBeLessThan(0.005);
+    expect(maxError).toBeLessThan(0.0001);
     expect(length(flight.getShipState().position)).toBeCloseTo(r, 4);
     expect(flight.getOrbitElements().specificEnergy).toBeCloseTo(start.specificEnergy, 6);
-    expect(flight.getShipState().fuel).toBe(1);
+    expect(flight.getShipState().fuel).toBe(fuel);
   });
 
   it('releases PROGRADE lock into STAB on manual steering and reshapes orbit under thrust', () => {
@@ -191,7 +214,7 @@ describe('two-body mechanics', () => {
     const beforeShip = flight.getShipState();
     const beforeAlt = beforeShip.altitudeASL;
     const beforeNose = rotate(beforeShip.orientation, FORWARD);
-    expect(beforeAlt).toBeGreaterThan(1300);
+    expect(beforeAlt).toBeGreaterThan(156_000);
 
     flight.insertIntoQuickOrbit();
     const afterShip = flight.getShipState();
@@ -224,7 +247,7 @@ describe('two-body mechanics', () => {
     const sign = mode === 'RADIAL_OUT' ? 1 : -1;
     expect(dot(rotate(s.orientation, FORWARD), unit(s.position)) * sign).toBeGreaterThan(0.999);
     flight.step(0.75, { ...neutral, setThrottle: 1 });
-    expect(flight.getOrbitElements().eccentricity).toBeGreaterThan(0.1);
+    expect(flight.getOrbitElements().eccentricity).toBeCloseTo(0.75 * S.MAIN_ENGINE_ACCEL / s.speed, 4);
     expect(flight.getShipState().verticalSpeed * sign).toBeGreaterThan(15);
     flight.step(0.1, { ...neutral, yaw: 1 });
     expect(flight.getShipState().sasMode).toBe('STAB');
@@ -263,7 +286,7 @@ describe('flight, guidance and surface contact', () => {
     expect(initial).toBeGreaterThan(25);
     flight.step(0.5, { ...neutral, setThrottle: 0 });
     expect(flight.getShipState().horizontalSpeed).toBeCloseTo(initial - S.LATERAL_BRAKE_ACCEL * 0.5, 0);
-    flight.step(6, neutral);
+    flight.step(7, neutral);
     expect(flight.getShipState().horizontalSpeed).toBeLessThan(0.01);
     expect(Math.abs(flight.getShipState().verticalSpeed)).toBeLessThan(0.01);
   });
@@ -307,7 +330,7 @@ describe('flight, guidance and surface contact', () => {
     expect(landing.touchdownSpeed).toBeLessThan(4);
     expect(landing.statusEvent).toContain('PRECISION LANDING');
     expect(s).toMatchObject({ landed: true, autoLandAssist: false, landingScore: 'PRECISION LANDING' });
-    expect(s.terrainSlopeDeg).toBeGreaterThan(5);
+    expect(s.terrainSlopeDeg).toBeGreaterThan(0);
     expect(dot(rotate(s.orientation, UP), s.surfaceNormal)).toBeCloseTo(1, 9);
     flight.step(0.2, { ...neutral, vtolBoost: true });
     expect(flight.getShipState().altitudeAGL).toBeGreaterThan(0);
@@ -344,7 +367,7 @@ describe('flight, guidance and surface contact', () => {
   it('starts level on the pad and lifts off with dorsal thrust', () => {
     const pad = createLandedState(home);
     const terrain = samplePlanetTerrain(home, home.launchpadDir);
-    expect(length(pad.position)).toBeCloseTo(terrain.collisionRadius + S.GEAR_HEIGHT, 10);
+    expect(length(pad.position)).toBeCloseTo(terrain.collisionRadius + S.GEAR_HEIGHT, 8);
     expect(dot(rotate(pad.orientation, UP), home.launchpadDir)).toBeCloseTo(1, 12);
     expect(dot(rotate(pad.orientation, FORWARD), home.launchpadDir)).toBeCloseTo(0, 12);
     const flight = new FlightController(home);
@@ -433,18 +456,31 @@ describe('flight, guidance and surface contact', () => {
     flight.step(5, { ...neutral, setThrottle: 1 });
     expect(flight.getTimeWarp()).toBe(1);
     flight.step(0, { ...neutral, setThrottle: 0 });
-    flight.setTimeWarpIndex(6);
-    expect(flight.getTimeWarp()).toBe(100);
-    flight.step(0.5, neutral);
+    flight.setTimeWarpIndex(8);
+    expect(flight.getTimeWarp()).toBe(1000);
+    flight.step(1, neutral);
     expect(flight.getTimeWarp()).toBe(1);
     expect(flight.getShipState().reentryHeat).toBeGreaterThan(0);
-    expect(flight.step(30, neutral).statusEvent).toContain('Crush warning');
+    expect(flight.step(260, neutral).statusEvent).toContain('Crush warning');
     expect(flight.getShipState().landed).toBe(false);
     expect(length(flight.getShipState().position)).toBeGreaterThan(gas.radius);
   });
 });
 
 describe('Space Jump', () => {
+  it.each([home, moon])('requires 15 km above atmosphere or terrain on $name', planet => {
+    const flight = new FlightController(planet);
+    const destination = planet === home ? moon.id : home.id;
+    for (let i = 0; i < 100; i++) {
+      flight.step(1, { ...neutral, vtolBoost: true });
+      const s = flight.getShipState();
+      const clearance = planet.hasAtmosphere ? s.altitudeASL - planet.atmosphereHeight : s.altitudeAGL;
+      expect(flight.canInitiateJump(destination).ok).toBe(clearance >= 15_000);
+      if (clearance >= 15_000) return;
+    }
+    throw new Error('Failed to reach jump clearance');
+  });
+
   it('charges for three full seconds, retracting panels before the tunnel opens', () => {
     const flight = new FlightController(home);
     flight.insertIntoQuickOrbit();
@@ -495,10 +531,33 @@ describe('Space Jump', () => {
     expect(flight.getOrbitElements().isStableOrbit).toBe(true);
     expect(flight.getOrbitElements().eccentricity).toBeLessThan(1e-12);
     expect(flight.getShipState().flightPhase).toBe('ORBIT');
+    expect(flight.getStationState().distanceToShip).toBeCloseTo(1_500, 2);
   });
 });
 
 describe('vacuum and ground effects', () => {
+  it('opens panels above 2 km and cuts warp below 2.5 km on an airless descent', () => {
+    const flight = new FlightController(moon);
+    const boost = { ...neutral, vtolBoost: true };
+    flight.step(11.5, boost);
+    expect(flight.getShipState().altitudeAGL).toBeLessThan(2_000);
+    expect(flight.getShipState().solarPanelDeployed).toBe(false);
+    flight.step(0.3, boost);
+    flight.step(0.01, neutral);
+    expect(flight.getShipState().altitudeAGL).toBeGreaterThan(2_000);
+    expect(flight.getShipState().solarPanelDeployed).toBe(true);
+    flight.setTimeWarpIndex(8);
+    expect(flight.getTimeWarp()).toBe(1);
+    flight.step(1.5, boost);
+    flight.step(0.01, neutral);
+    flight.setTimeWarpIndex(8);
+    expect(flight.getTimeWarp()).toBe(1000);
+    flight.step(0.5, neutral);
+    expect(flight.getTimeWarp()).toBe(1);
+    expect(flight.getShipState().altitudeAGL).toBeLessThan(2_500);
+    expect(flight.getShipState().altitudeAGL).toBeGreaterThan(2_300);
+  });
+
   it('extends and rotates the ring in vacuum, then retracts it in air', () => {
     const flight = new FlightController(home);
     expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
@@ -511,8 +570,9 @@ describe('vacuum and ground effects', () => {
     expect(flight.getShipState().solarPanelAngle).toBeGreaterThan(opening.solarPanelAngle);
     flight.step(3, { ...neutral, setThrottle: 1 });
     flight.step(0, { ...neutral, setThrottle: 0 });
-    for (let i = 0; i < 200 && flight.getShipState().solarPanelDeployed; i++) flight.step(0.1, neutral);
-    expect(flight.getShipState().atmosphericDensity).toBeGreaterThan(0.005);
+    flight.setTimeWarpIndex(8);
+    flight.step(1, neutral);
+    expect(flight.getShipState().atmosphericDensity).toBeGreaterThanOrEqual(0.002);
     flight.step(1, neutral);
     expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
   });
@@ -547,7 +607,16 @@ describe('orbital traffic and docking', () => {
     expect(new Set(ships.map(s => s.callsign)).size).toBe(8);
     expect(ships).toEqual(new FlightController(home).getNpcShips());
     expect(station.name).toBe('Aurelia Gateway');
-    expect(station.orbitRadius).toBe(home.radius * 1.48);
+    expect(station.orbitRadius).toBe(home.radius + 156_000);
+    const nearby = ships.filter(ship => {
+      const d = length(add(ship.position, scale(station.position, -1)));
+      return d >= 2_000 && d <= 15_000;
+    });
+    expect(nearby).toHaveLength(4);
+    for (const ship of ships) {
+      expect(length(ship.position)).toBeGreaterThanOrEqual(home.radius + 120_000);
+      expect(length(ship.position)).toBeLessThanOrEqual(home.radius + 270_000);
+    }
     expect(station.dockPortPosition).toEqual(add(station.position, scale(station.dockPortNormal, 32)));
     expect(dot(rotate(station.orientation, FORWARD), station.dockPortNormal)).toBeCloseTo(1, 10);
     flight.setTimeWarpIndex(6);
@@ -574,14 +643,15 @@ describe('orbital traffic and docking', () => {
     expect(flight.step(0, toggle).statusEvent).toContain('Reach orbit');
     flight.step(80, neutral);
     flight.insertIntoQuickOrbit();
-    expect(flight.getStationState().distanceToShip).toBeLessThan(800);
+    expect(flight.getStationState().distanceToShip).toBeCloseTo(1_500, 2);
     flight.setTimeWarpIndex(6);
     expect(flight.step(0, toggle).statusEvent).toContain('engaged');
     expect(flight.getTimeWarp()).toBe(1);
     expect(flight.getShipState().dockingPhase).toBe('RENDEZVOUS');
     let approached = false;
     let event = null;
-    for (let i = 0; i < 190; i++) {
+    let i = 0;
+    for (; i < 220; i++) {
       event = flight.step(0.1, neutral).statusEvent;
       const s = flight.getShipState();
       if (s.dockingPhase === 'DOCKED') break;
@@ -591,6 +661,7 @@ describe('orbital traffic and docking', () => {
       }
       expect(s.gForce * 9.81).toBeLessThanOrEqual(S.MAIN_ENGINE_ACCEL * 1.4 + 1e-8);
     }
+    expect(i).toBeGreaterThanOrEqual(149);
     expect(approached).toBe(true);
     expect(event).toContain('Propellant 100%');
     const before = flight.getStationState();
@@ -614,13 +685,16 @@ describe('orbital traffic and docking', () => {
   it('clears the atmosphere on a far-side intercept and auto-undocks to charge', () => {
     const flight = new FlightController(home);
     flight.insertIntoQuickOrbit();
-    flight.setTimeWarpIndex(6);
-    flight.step(14.5, neutral);
-    expect(flight.getStationState().distanceToShip).toBeGreaterThan(6800);
+    // Raise apoapsis so the station laps us by nearly half an orbit.
+    flight.step(3, { ...neutral, setThrottle: 1 });
+    flight.step(0, { ...neutral, setThrottle: 0 });
+    flight.setTimeWarpIndex(8);
+    flight.step(2.4, neutral);
+    expect(flight.getStationState().distanceToShip).toBeGreaterThan(1_800_000);
     flight.step(0, toggle);
-    for (let i = 0; i < 160 && flight.getShipState().dockingAssist; i++) {
+    for (let i = 0; i < 1_400 && flight.getShipState().dockingAssist; i++) {
       flight.step(0.5, neutral);
-      expect(flight.getShipState().altitudeASL).toBeGreaterThan(home.atmosphereHeight + 160);
+      expect(flight.getShipState().altitudeASL).toBeGreaterThan(home.atmosphereHeight + 8_000);
     }
     expect(flight.getShipState().dockingPhase).toBe('DOCKED');
     expect(flight.initiateJump(moon.id).ok).toBe(true);
@@ -646,37 +720,67 @@ describe('orbital traffic and docking', () => {
     expect(flight.step(0.1, neutral).statusEvent).toContain('Docked at');
   });
 
-  it('executes trajectory-first de-orbit, curved reentry/braking, then final vertical touchdown from orbit', () => {
-    for (const worldId of ['aurelia-prime', 'selene-iv', 'pyros-forge']) {
-      const world = getPlanetById(worldId);
+});
+
+describe('trajectory-first landing', () => {
+  for (const world of [home, moon, getPlanetById('pyros-forge')]) {
+    it.each(['station lane', '150 km'])('lands on ' + world.name + ' from %s', start => {
       const flight = new FlightController(world);
       flight.insertIntoQuickOrbit();
-      flight.step(0.05, { ...neutral, toggleAutoLand: true });
-      const stages = new Set<string>();
-      let maxHorizDuringDescent = 0;
-      let landed = false;
-      let touchdownSpeed = Infinity;
-
-      for (let i = 0; i < 1600 && !landed; i++) {
+      if (start === '150 km') {
+        // Seed the exact same reference altitude independently of the world's station.
+        Object.assign(flight['ship'], createCircularOrbitState(world, 150_000));
+      }
+      flight.step(0, { ...neutral, toggleAutoLand: true });
+      const stages: string[] = [];
+      let maxHeat = 0;
+      let maxCoastThrust = 0;
+      let minCoastAlignment = 1;
+      let brakingThrottle = 0;
+      let touchdown = Infinity;
+      let time = 0;
+      for (let i = 1; i <= 1_100; i++) {
         const res = flight.step(0.1, neutral);
         const s = flight.getShipState();
-        if (s.landingStage) stages.add(s.landingStage);
-        if (s.altitudeAGL > 150 && s.verticalSpeed < -2) {
-          maxHorizDuringDescent = Math.max(maxHorizDuringDescent, s.horizontalSpeed);
+        maxHeat = Math.max(maxHeat, s.reentryHeat);
+        if (s.landingStage && stages.at(-1) !== s.landingStage) {
+          stages.push(s.landingStage);
+          if (s.landingStage === 'TRAJECTORY') {
+            expect(flight.getOrbitElements().periapsisAltitude).toBeLessThan(-0.28 * world.radius);
+            expect(s.horizontalSpeed).toBeGreaterThan(400);
+          } else if (s.landingStage === 'BRAKING') {
+            expect(s.altitudeAGL).toBeGreaterThan(world.hasAtmosphere ? 12_000 : 1_000);
+            expect(s.altitudeAGL).toBeLessThan(35_000);
+            expect(s.gearDeployed).toBe(false);
+          } else if (s.landingStage === 'FINAL_VERTICAL') {
+            expect(s.altitudeAGL).toBeCloseTo(105, -1);
+            expect(s.speed).toBeLessThan(22);
+            expect(s.reentryHeat).toBeLessThan(0.01);
+            expect(s.gearDeployed).toBe(true);
+          }
         }
+        if (s.landingStage === 'TRAJECTORY') {
+          maxCoastThrust = Math.max(maxCoastThrust, s.throttle + s.vtolThrottle);
+          minCoastAlignment = Math.min(minCoastAlignment, -dot(rotate(s.orientation, FORWARD), unit(s.velocity)));
+        }
+        if (s.landingStage === 'BRAKING') brakingThrottle = Math.max(brakingThrottle, s.throttle);
         if (res.justLanded) {
-          landed = true;
-          touchdownSpeed = res.touchdownSpeed;
+          touchdown = res.touchdownSpeed;
+          time = i / 10;
+          break;
         }
       }
-
-      expect(landed).toBe(true);
-      expect(stages.has('DEORBIT')).toBe(true);
-      expect(stages.has('TRAJECTORY') || stages.has('BRAKING')).toBe(true);
-      expect(stages.has('FINAL_VERTICAL')).toBe(true);
-      // Confirm the ship follows a real curved trajectory at altitude instead of stopping dead vertically
-      expect(maxHorizDuringDescent).toBeGreaterThan(25);
-      expect(touchdownSpeed).toBeLessThan(4.5);
-    }
-  });
+      expect(stages).toEqual(['DEORBIT', 'TRAJECTORY', 'BRAKING', 'FINAL_VERTICAL']);
+      expect(maxCoastThrust).toBe(0);
+      expect(minCoastAlignment).toBeGreaterThan(0.99);
+      expect(brakingThrottle).toBeGreaterThan(0.4);
+      if (world.hasAtmosphere) expect(maxHeat).toBeGreaterThan(0.9);
+      else expect(maxHeat).toBe(0);
+      expect(time).toBeGreaterThan(45);
+      expect(time).toBeLessThanOrEqual(110);
+      expect(touchdown).toBeCloseTo(2, 2);
+      const landed = flight.getShipState();
+      expect(dot(rotate(landed.orientation, UP), landed.surfaceNormal)).toBeCloseTo(1, 9);
+    });
+  }
 });

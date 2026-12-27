@@ -68,10 +68,12 @@ export function facing(forward: Vec3, up: Vec3): Quat {
   return multiply({ ...scale(forward, Math.sin(roll / 2)), w: Math.cos(roll / 2) }, nose);
 }
 
-export function createCircularOrbitState(planet: PlanetDef, altitude?: number, inclinationRad = 0) {
-  const r = planet.radius + (altitude ?? Math.max(
-    planet.atmosphereHeight + 280, planet.radius * PHYSICS_CONSTANTS.CAPTURE_ORBIT_ALT_FACTOR,
-  ));
+export function captureAltitude(planet: PlanetDef) {
+  return Math.max(planet.atmosphereHeight + 35_000, planet.radius * PHYSICS_CONSTANTS.CAPTURE_ORBIT_ALT_FACTOR);
+}
+
+export function createCircularOrbitState(planet: PlanetDef, altitude = captureAltitude(planet), inclinationRad = 0) {
+  const r = planet.radius + altitude;
   // Start on the ascending node. The equator is XZ and the north pole is +Y.
   const tangent = { x: 0, y: Math.sin(inclinationRad), z: -Math.cos(inclinationRad) };
   return {
@@ -140,7 +142,7 @@ export function computeOrbitElements(position: Vec3, velocity: Vec3, planet: Pla
     circularSpeed: Math.sqrt(mu / r), escapeSpeed: Math.sqrt(2 * mu / r),
     isBound,
     isStableOrbit: isBound && periapsisAltitude > (
-      planet.hasAtmosphere ? planet.atmosphereHeight * 0.85 : planet.terrainAmplitude + 30
+      planet.hasAtmosphere ? planet.atmosphereHeight * 0.92 : planet.terrainAmplitude + 2_000
     ),
     periapsisPoint: valid && isBound ? scale(periDir, periapsisRadius) : null,
     apoapsisPoint: valid && isBound ? scale(periDir, -apoapsisRadius) : null,
@@ -156,7 +158,7 @@ export function gravity(position: Vec3, mu: number): Vec3 {
 function refineCrossing(
   outside: number, inside: number, pointAt: (t: number) => Vec3, boundary: (pt: Vec3) => number,
 ) {
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 28; i++) {
     const mid = (outside + inside) / 2;
     const pt = pointAt(mid);
     if (length(pt) <= boundary(pt)) inside = mid;
@@ -177,6 +179,8 @@ function ballisticArc(
   const tangent = cross(unit(orbit.angularMomentum), radial);
   const outward = dot(position, velocity) > 0;
   const start = length(position);
+  const fallTime = Math.sqrt(2 * Math.max(100, start - planet.radius) / (planet.mu / start ** 2));
+  const dt = clamp(fallTime / count * 1.6, 0.25, 8);
   const top = outward ? Math.min(apoapsisRadius, Math.max(start, planet.radius * 8)) : start;
   // Angular displacement either side of apoapsis, using 1-e = p / (a * (1+e)).
   const offset = (r: number) => 2 * Math.asin(Math.sqrt(clamp(
@@ -194,7 +198,7 @@ function ballisticArc(
   }
   if (outward && !orbit.isBound) return;
   const entry = planet.radius + planet.atmosphereHeight;
-  if (planet.hasAtmosphere && start > entry) result.atmoEntryPoint = point(entry, false);
+  if (planet.hasAtmosphere && top > entry) result.atmoEntryPoint = point(entry, false);
 
   // The descending branch is monotone in radius down to the terrain.
   const terrainTop = planet.radius + Math.max(2 * planet.terrainAmplitude, planet.seaLevel);
@@ -202,10 +206,15 @@ function ballisticArc(
   const groundAt = (pt: Vec3) => samplePlanetTerrain(planet, pt).collisionRadius;
   let hi = top;
   for (let i = 1; i <= count - risingSteps; i++) {
-    const lo = top + (bottom - top) * i / (count - risingSteps);
+    // Use local radial speed to space samples in time, keeping each on the
+    // exact conic. Reserve enough range to reach terrain even with few segments.
+    const speed = Math.sqrt(Math.max(0, planet.mu * (2 / hi - 1 / orbit.semiMajorAxis - p / hi ** 2)));
+    const drop = speed * dt + 0.5 * planet.mu / hi ** 2 * dt ** 2;
+    const lo = Math.max(bottom, hi - Math.max(drop, (hi - bottom) / (count - risingSteps - i + 1)));
     const pt = point(lo, false);
     if (lo <= terrainTop && lo <= groundAt(pt)) {
       result.impactPoint = refineCrossing(hi, lo, r => point(r, false), groundAt);
+      result.impactsSurface = true;
       result.points.push(result.impactPoint);
       break;
     }
@@ -221,7 +230,7 @@ export function sampleOrbitPath(
   const { eccentricity: e, semiLatusRectum: p, periapsisPoint, apoapsisPoint } = orbit;
   const result: OrbitPathSample = {
     points: [], isEscape: !orbit.isBound, periapsisPoint, apoapsisPoint,
-    impactsSurface: orbit.periapsisRadius < planet.radius + planet.terrainAmplitude * 0.5,
+    impactsSurface: false,
     impactPoint: null, atmoEntryPoint: null,
   };
   const count = Number.isFinite(segments) ? Math.max(4, Math.floor(segments)) : 160;
@@ -255,25 +264,34 @@ export function sampleOrbitPath(
   const end = orbit.isBound ? start + TAU : limit;
   const air = planet.radius + planet.atmosphereHeight;
   const terrainTop = planet.radius + Math.max(2 * planet.terrainAmplitude, planet.seaLevel);
-  const entersAir = planet.hasAtmosphere && length(position) > air && orbit.periapsisRadius < air;
-  const nearGround = orbit.periapsisRadius <= terrainTop;
-  if (!nearGround && !entersAir) return result;
-
-  // Sample more finely close to relief. Always visit periapsis, even on a grazing pass.
   const peri = start < 0 ? 0 : TAU;
+  // Solve the inbound radius crossing directly. A coarse anomaly step can
+  // otherwise skip a grazing pass or several kilometres of relief.
+  const inbound = (radius: number) => peri - Math.acos(clamp((p / radius - 1) / e, -1, 1));
+  if (planet.hasAtmosphere && orbit.periapsisRadius < air && orbit.apoapsisRadius > air) {
+    const entry = inbound(air);
+    if (entry > start && entry <= end) result.atmoEntryPoint = pointAt(entry);
+  }
+  if (orbit.periapsisRadius > terrainTop) return result;
   const groundAt = (pt: Vec3) => samplePlanetTerrain(planet, pt).collisionRadius;
   let nu = start;
   let r = length(position);
+  let clearance = r <= terrainTop ? r - groundAt(position) : Infinity;
   while (nu < end) {
-    const step = r <= terrainTop + 100 ? 12 / planet.radius : TAU / 180;
+    if (r > terrainTop) {
+      const entry = inbound(terrainTop);
+      if (entry <= nu || entry > end) break;
+      nu = entry;
+      clearance = terrainTop - groundAt(pointAt(nu));
+    }
+    // Sample the narrow launchpad ramp separately from the broad terrain.
+    const nearPad = dot(unit(pointAt(nu)), planet.launchpadDir) > Math.cos(1_500 / planet.radius);
+    const step = (nearPad ? 12 : clamp(clearance, 30, 800)) / planet.radius;
     const next = Math.min(end, nu + step, nu < peri ? peri : Infinity);
     const pt = pointAt(next);
     r = length(pt);
-    if (entersAir && !result.atmoEntryPoint && r <= air) {
-      result.atmoEntryPoint = refineCrossing(nu, next, pointAt, () => air);
-      if (!nearGround) break;
-    }
-    if (r <= terrainTop && r <= groundAt(pt)) {
+    clearance = r <= terrainTop ? r - groundAt(pt) : Infinity;
+    if (clearance <= 0) {
       result.impactPoint = refineCrossing(nu, next, pointAt, groundAt);
       result.impactsSurface = true;
       break;

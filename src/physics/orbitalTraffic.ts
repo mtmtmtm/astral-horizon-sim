@@ -37,7 +37,7 @@ export type StationPose = Omit<SpaceStationState, 'distanceToShip' | 'relativeSp
 /** Only time advances during integration. Sample the fleet once per rendered snapshot. */
 export class OrbitalTraffic {
   private simTime = 0;
-  private readonly stationRate: number;
+  private readonly captureOrbit: ReturnType<typeof circularOrbit>;
   private readonly name: string;
   private readonly stationOrbit: ReturnType<typeof circularOrbit>;
   private readonly fleet: { id: string; orbit: ReturnType<typeof circularOrbit> }[];
@@ -51,22 +51,25 @@ export class OrbitalTraffic {
       return state / 4294967296;
     };
     this.name = planet.name.split(' ')[0] + ' ' + SUFFIXES[planet.index % SUFFIXES.length];
-    this.orbitRadius = radius + Math.max(atmosphereHeight + 420, radius * P.STATION_ORBIT_ALT_FACTOR);
-    this.stationRate = Math.sqrt(mu / this.orbitRadius ** 3);
+    this.orbitRadius = radius + Math.max(atmosphereHeight + 40_000, radius * P.STATION_ORBIT_ALT_FACTOR);
     const tilt = 0.06 + random() * 0.04;
-    this.stationOrbit = circularOrbit(mu, this.orbitRadius, tilt, 0.18);
+    const phaseLead = 1_500 / this.orbitRadius;
+    this.stationOrbit = circularOrbit(mu, this.orbitRadius, tilt, phaseLead);
+    this.captureOrbit = circularOrbit(mu, this.orbitRadius, tilt, 0);
 
-    const lower = radius + Math.max(atmosphereHeight + 220, radius * 0.36);
-    const upper = radius * 1.9;
+    const lower = radius + Math.max(atmosphereHeight + 25_000, radius * 0.20);
+    const upper = radius * 1.45;
     const nearby = [
-      { altitude: -90, phase: 0.13 }, { altitude: 75, phase: 0.26 }, { altitude: 145, phase: 0.04 },
+      { altitude: -450, offset: -4_000 }, { altitude: 720, offset: 3_200 },
+      { altitude: -1_800, offset: -10_500 }, { altitude: 2_400, offset: 13_000 },
     ];
     this.fleet = FLEET.map(([callsign], i) => {
       const near = nearby[i];
       const r = near ? this.orbitRadius + near.altitude
         : lower + (upper - lower) * (i - nearby.length + random()) / (FLEET.length - nearby.length);
-      const inc = near ? tilt + (random() - 0.5) * 0.24 : (random() - 0.5) * 1.1;
-      const phase = near ? near.phase : (i - 2 + random() * 0.6) * 1.05;
+      const inc = near ? tilt + (random() - 0.5) * 0.035 : (random() - 0.5) * 1.1;
+      const phase = near ? phaseLead + near.offset / this.orbitRadius
+        : (i - nearby.length + 1 + random() * 0.6) * 1.2;
       return { id: id + '-' + callsign, orbit: circularOrbit(mu, r, inc, phase) };
     });
   }
@@ -74,9 +77,9 @@ export class OrbitalTraffic {
   advance(dt: number) { this.simTime += dt; }
 
   /** Start Quick Orbit near the station even after a long wait on the pad. */
-  captureRadial() {
-    const phase = this.simTime * this.stationRate;
-    return { x: Math.cos(phase), y: 0, z: -Math.sin(phase) };
+  captureState() {
+    const { position, velocity, orientation } = this.captureOrbit(this.simTime);
+    return { position, velocity, orientation };
   }
 
   station(): StationPose {

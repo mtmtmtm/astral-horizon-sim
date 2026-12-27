@@ -6,7 +6,7 @@ import type {
 } from '../core/types.ts';
 import { getPlanetById } from '../data/galaxy.ts';
 import {
-  add, align, clamp, computeOrbitElements, createCircularOrbitState, createLandedState,
+  add, align, captureAltitude, clamp, computeOrbitElements, createLandedState,
   cross, dot, facing, FORWARD, gravity, length, multiply, rotate, sampleOrbitPath,
   sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
@@ -29,6 +29,9 @@ const PHASE_SECONDS = {
   ARRIVING: P.JUMP_ARRIVE_DURATION,
 };
 const zero = (): Vec3 => ({ x: 0, y: 0, z: 0 });
+const WARP_MIN_AGL = 2_500;
+const COAST_SUBSTEP = 0.25;
+const LANDING_COAST_RATE = 16;
 const difference = (a: Vec3, b: Vec3) => add(a, scale(b, -1));
 const dockPoint = (station: StationPose, offset = 7.5) =>
   add(station.dockPortPosition, scale(station.dockPortNormal, offset));
@@ -39,9 +42,9 @@ const clearance = (s: ShipState) => s.gearDeployed ? S.GEAR_HEIGHT : S.HULL_RADI
 const density = (p: PlanetDef, altitude: number) => p.hasAtmosphere && altitude < p.atmosphereHeight
   ? p.atmosphereDensity * Math.exp(-Math.max(0, altitude) / p.atmosphereScaleHeight) : 0;
 
-function initialState(planet: PlanetDef, landed: boolean): ShipState {
+function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolean): ShipState {
   return {
-    ...(landed ? createLandedState(planet) : createCircularOrbitState(planet)),
+    ...(landed ? createLandedState(planet) : traffic.captureState()),
     angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0, fuel: 1,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, hoverAssist: false, autoLandAssist: false,
     landingStage: null, dockingAssist: false, dockingPhase: 'FREE',
@@ -143,35 +146,24 @@ interface LandingGuidance {
  * 1. DEORBIT: Burn retrograde in orbit until periapsis dips below the surface.
  * 2. TRAJECTORY: Coast/aerobrake along the natural curved descent arc facing retrograde.
  * 3. BRAKING: Fire main engines retrograde along the curved trajectory to shed speed.
- * 4. FINAL_VERTICAL: Below ~95 m AGL, pitch upright to surface normal, deploy gear,
+ * 4. FINAL_VERTICAL: Below ~105 m AGL, pitch upright to surface normal, deploy gear,
  *    cancel remaining lateral drift, and perform a vertical VTOL touchdown & flare.
  */
 function landingGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: number): LandingGuidance {
-  const { groundRadius, normal } = sampleSurfaceNormal(planet, s.position);
+  const groundRadius = samplePlanetTerrain(planet, radial).collisionRadius;
   const agl = Math.max(0, r - groundRadius - S.GEAR_HEIGHT);
+  // The landing clock also checks clearance between rendered frames.
+  s.altitudeAGL = agl;
   const g = planet.mu / (r * r);
   const vVert = dot(s.velocity, radial);
   const vDown = Math.max(0, -vVert);
   const drift = add(s.velocity, scale(radial, -vVert));
   const vHoriz = length(drift);
   const speed = length(s.velocity);
-  const orbit = computeOrbitElements(s.position, s.velocity, planet);
+  const finalAltitude = 105;
 
-  // Stopping-envelope estimate for curved retrograde braking before final vertical phase
-  const aVtolNet = Math.max(2.5, S.VTOL_ACCEL - g);
-  const aRetroEff = Math.max(8, S.MAIN_ENGINE_ACCEL * 0.72);
-  const horizBrakeTime = Math.max(0, vHoriz - 10) / aRetroEff;
-  const vertStopAlt = (vDown * vDown) / (2 * Math.max(4, aVtolNet * 0.72));
-  const brakingStartAlt = Math.max(
-    130,
-    vertStopAlt * 1.45 + Math.max(vDown, 12) * horizBrakeTime * 0.58 + 75
-  );
-
-  // Stage 4: Final vertical descent & touchdown flare (last stage only!)
-  const inFinalEnvelope =
-    (agl <= 95 && vHoriz <= 24 && vDown <= 28) ||
-    agl <= 52;
-  if (inFinalEnvelope) {
+  if (agl <= finalAltitude || s.landingStage === 'FINAL_VERTICAL') {
+    const { normal } = sampleSurfaceNormal(planet, s.position);
     s.gearDeployed = true;
     const tilt = clamp((agl - 35) / 70) * Math.min(0.32, vHoriz * 0.018);
     const slope = clamp(1 - agl / 38);
@@ -194,76 +186,42 @@ function landingGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: numbe
     };
   }
 
-  // Stage 1: De-orbit burn if periapsis has not yet dipped cleanly into the planet
-  const targetPeAlt = -Math.max(120, planet.radius * 0.08);
-  const needsDeorbit =
-    agl > 150 &&
-    vHoriz > 18 &&
-    (!orbit.isBound || orbit.periapsisAltitude > targetPeAlt) &&
-    (s.landingStage === 'DEORBIT' || orbit.periapsisAltitude > (planet.hasAtmosphere ? planet.atmosphereHeight * 0.2 : 10) || vVert > -6);
-
-  if (needsDeorbit && speed > 1) {
-    s.gearDeployed = false;
-    const retro = scale(unit(s.velocity), -1);
-    const nose = rotate(s.orientation, FORWARD);
-    const aligned = dot(nose, retro) > 0.92;
-    const peGap = !orbit.isBound ? 1 : clamp((orbit.periapsisAltitude - targetPeAlt) / 450, 0.28, 1);
-    return {
-      stage: 'DEORBIT',
-      targetOrientation: facing(retro, radial),
-      level: radial,
-      throttle: aligned ? peGap : 0,
-      vtolTargetSpeed: null,
-      lateralBrake: false,
-    };
-  }
-
-  // Stage 2: Follow the curved ballistic / reentry trajectory (no midair hover or braking yet!)
-  if (agl > brakingStartAlt) {
-    s.gearDeployed = false;
-    const retro = speed > 1 ? scale(unit(s.velocity), -1) : radial;
-    const target = Math.abs(dot(retro, radial)) > 0.99
-      ? multiply(align(rotate(s.orientation, FORWARD), retro), s.orientation)
-      : facing(retro, radial);
-    return {
-      stage: 'TRAJECTORY',
-      targetOrientation: target,
-      level: radial,
-      throttle: 0,
-      vtolTargetSpeed: null,
-      lateralBrake: false,
-    };
-  }
-
-  // Stage 3: Curved retrograde braking burn along the trajectory into the final vertical corridor
-  if (agl < 165) s.gearDeployed = true;
   const retro = speed > 1 ? scale(unit(s.velocity), -1) : radial;
-  // Blend slightly toward vertical-up near the bottom of braking so the transition is silky
-  const uprightBlend = clamp((125 - agl) / 45) * 0.35;
-  const aim = unit(add(scale(retro, 1 - uprightBlend), scale(radial, uprightBlend)));
-  const target = Math.abs(dot(aim, radial)) > 0.99
-    ? multiply(align(rotate(s.orientation, FORWARD), aim), s.orientation)
-    : facing(aim, radial);
-
   const nose = rotate(s.orientation, FORWARD);
-  const alignFactor = clamp((dot(nose, aim) - 0.72) / 0.24);
-  // Target speed scales down smoothly with altitude so we arrive at ~95 m AGL slow & steady
-  const altAboveFinal = Math.max(0, agl - 85);
-  const desiredSpeed = 12 + Math.sqrt(2 * aRetroEff * 0.42 * altAboveFinal);
-  const speedExcess = speed - desiredSpeed;
-  const brakeThrottle = speedExcess > 0 ? clamp(speedExcess / 22, 0.15, 1) * alignFactor : 0;
+  const target = Math.abs(dot(retro, radial)) > 0.99
+    ? multiply(align(nose, retro), s.orientation) : facing(retro, radial);
+  const guidance = { targetOrientation: target, level: radial, vtolTargetSpeed: null, lateralBrake: false };
+  s.gearDeployed = false;
 
-  // Safety VTOL cushion only if sinking dangerously fast near the bottom of the braking stage
-  const vtolSafety = agl < 135 && vDown > 22 ? -14 : null;
+  // Once committed to the descent, drag and local relief must never restart deorbit.
+  if ((s.landingStage === null || s.landingStage === 'DEORBIT') && agl > 2_500 && vHoriz > 18) {
+    const orbit = computeOrbitElements(s.position, s.velocity, planet);
+    const gap = orbit.periapsisAltitude + planet.radius * 0.28;
+    if (!orbit.isBound || gap > 0) {
+      const throttle = orbit.isBound ? clamp(gap / (planet.radius * 0.45), 0.16, 1) : 1;
+      return { ...guidance, stage: 'DEORBIT', throttle: dot(nose, retro) > 0.98 ? throttle : 0 };
+    }
+  }
 
-  return {
-    stage: 'BRAKING',
-    targetOrientation: target,
-    level: radial,
-    throttle: brakeThrottle,
-    vtolTargetSpeed: vtolSafety,
-    lateralBrake: false,
-  };
+  // Allow time to cancel the full velocity vector. During that burn gravity
+  // steepens the flight path, even when initial radial speed is near zero.
+  const aRetro = S.MAIN_ENGINE_ACCEL * 0.75 - g;
+  const burnTime = speed / aRetro;
+  const stopDistance = (vDown + 0.5 * g * burnTime) * burnTime / 2;
+  const handoffSpeed = 16;
+  const cushion = handoffSpeed ** 2 / (2 * (S.VTOL_ACCEL - g));
+  // Leave extra clearance on a shallow approach over rising ground. This
+  // margin shrinks with lateral speed so it vanishes for a vertical descent.
+  const brakingStartAlt = finalAltitude + cushion + 20 + stopDistance + 0.85 * vHoriz;
+  if (s.landingStage !== 'BRAKING' && agl > brakingStartAlt) {
+    return { ...guidance, stage: 'TRAJECTORY', throttle: 0 };
+  }
+
+  // Track the stopping distance continuously as drag, gravity and terrain change.
+  const demand = clamp(0.6 + (brakingStartAlt - agl) / (10 + stopDistance * 0.025));
+  const aligned = clamp((dot(nose, retro) - 0.72) / 0.24);
+  const throttle = Math.min(demand, clamp((speed - handoffSpeed) / 5)) * aligned;
+  return { ...guidance, stage: 'BRAKING', throttle };
 }
 
 /** Steer in the station's rotating frame, following the short arc above the atmosphere. */
@@ -280,10 +238,10 @@ function dockingGuidance(s: ShipState, station: StationPose, planet: PlanetDef, 
   const distance = length(offset);
   const maxThrust = S.MAIN_ENGINE_ACCEL * 1.4;
   let desired: Vec3;
-  if (distance <= 130 && along >= 0) {
+  if (distance <= 130 && (along >= 45 || (s.dockingPhase === 'APPROACH' && along >= 0))) {
     s.dockingPhase = 'APPROACH';
     const lateral = difference(offset, scale(axis, along));
-    const closing = clamp(distance * 0.18, 2.2, 16);
+    const closing = clamp(distance * 0.21, 2.2, 20);
     desired = add(scale(axis, -Math.min(closing, Math.max(0, along - length(lateral) * 0.45))),
       scale(lateral, -Math.min(1, 20 / (length(lateral) || 1))));
   } else {
@@ -299,7 +257,7 @@ function dockingGuidance(s: ShipState, station: StationPose, planet: PlanetDef, 
     const alongTrack = dot(direction, frameVelocity);
     const crossTrack = difference(frameVelocity, scale(direction, alongTrack));
     const cruise = Math.sqrt(planet.mu / r + maxThrust * 0.7 * r - dot(crossTrack, crossTrack)) - alongTrack;
-    const speed = Math.min(cruise, Math.sqrt(2 * 24 * length(error)), length(error) * 1.5);
+    const speed = Math.min(cruise, Math.sqrt(2 * 26 * length(error)), length(error) * 1.5);
     desired = scale(unit(error), speed);
   }
   // Compensate for the rotating frame, orbital curvature and gravity. Limit
@@ -310,7 +268,7 @@ function dockingGuidance(s: ShipState, station: StationPose, planet: PlanetDef, 
   const acceleration = add(add(frame, correction), scale(radial, -dot(drift, drift) / r));
   let thrust = difference(acceleration, gravity(s.position, planet.mu));
   thrust = scale(thrust, Math.min(1, maxThrust / (length(thrust) || 1)));
-  const height = r - planet.radius - planet.atmosphereHeight - 160;
+  const height = r - planet.radius - planet.atmosphereHeight - 8_000;
   const sink = -dot(s.velocity, radial);
   if (sink > 0 && height < sink ** 2 / (2 * 24) + 5) thrust = scale(radial, maxThrust);
   const aim = s.dockingPhase === 'APPROACH' ? scale(axis, -1) : unit(thrust);
@@ -331,7 +289,7 @@ function propulsion(
   let brake = zero();
 
   const useAutoVtol = guidance && guidance.vtolTargetSpeed !== null;
-  const useHover = !s.autoLandAssist && s.hoverAssist && !s.landed && r < planet.radius * 2;
+  const useHover = !s.autoLandAssist && s.hoverAssist && !s.landed && r < planet.radius * 1.5;
   if (useAutoVtol || useHover) {
     const targetSpeed = useAutoVtol
       ? guidance.vtolTargetSpeed!
@@ -386,7 +344,7 @@ export class FlightController {
   constructor(initialPlanet: PlanetDef) {
     this.planet = initialPlanet;
     this.traffic = new OrbitalTraffic(initialPlanet);
-    this.ship = initialState(initialPlanet, initialPlanet.landable);
+    this.ship = initialState(initialPlanet, this.traffic, initialPlanet.landable);
     this.refreshTelemetry();
   }
 
@@ -420,7 +378,7 @@ export class FlightController {
 
   setTimeWarpIndex(index: number): void {
     const s = this.ship;
-    const unsafe = s.landed || s.autoLandAssist || s.altitudeAGL < 250 || s.throttle > 0 || s.vtolThrottle > 0
+    const unsafe = s.landed || s.autoLandAssist || s.hoverAssist || s.altitudeAGL < WARP_MIN_AGL || s.throttle > 0 || s.vtolThrottle > 0
       || (this.planet.hasAtmosphere && s.altitudeASL < this.planet.atmosphereHeight)
       || s.dockingAssist || s.dockingPhase === 'DOCKED' || this.jump.phase !== 'IDLE';
     this.warpIndex = unsafe || !Number.isFinite(index) ? 0
@@ -454,22 +412,20 @@ export class FlightController {
     const p = this.planet;
     const s = this.ship;
     if (s.dockingPhase === 'DOCKED') return;
-    const rSafe = p.radius + Math.max(
-      p.atmosphereHeight + 280,
-      p.radius * P.CAPTURE_ORBIT_ALT_FACTOR
-    );
+    const rSafe = p.radius + captureAltitude(p);
     const currentR = length(s.position);
-    const radial = s.landed ? this.traffic.captureRadial() : unit(s.position);
+    const capture = s.landed ? this.traffic.captureState() : null;
+    const radial = unit(capture?.position ?? s.position);
     const keepAltitude = !s.landed && currentR >= rSafe;
-    const targetR = keepAltitude ? currentR : rSafe;
+    const targetR = capture ? this.traffic.orbitRadius : Math.max(currentR, rSafe);
 
     // Preserve the pilot's current horizontal orbital plane or nose heading
     const vHoriz = add(s.velocity, scale(radial, -dot(s.velocity, radial)));
     const nose = rotate(s.orientation, FORWARD);
     const noseHoriz = add(nose, scale(radial, -dot(nose, radial)));
     let tangent: Vec3;
-    if (s.landed) {
-      tangent = cross(UP, radial);
+    if (capture) {
+      tangent = unit(capture.velocity);
     } else if (length(vHoriz) > 2) {
       tangent = unit(vHoriz);
     } else if (length(noseHoriz) > 0.1) {
@@ -507,8 +463,8 @@ export class FlightController {
   }
 
   private reset(landed: boolean) {
-    this.ship = initialState(this.planet, landed);
     this.traffic = new OrbitalTraffic(this.planet);
+    this.ship = initialState(this.planet, this.traffic, landed);
     this.clearingPort = false;
     this.touchdownBurst = 0;
     this.jump = idleJump();
@@ -535,6 +491,7 @@ export class FlightController {
         }
         jump.tunnelIntensity = smooth * 0.42;
       } else {
+        if (jump.phase === 'ARRIVING') Object.assign(this.ship, this.traffic.captureState());
         jump.tunnelIntensity = jump.phase === 'JUMPING' ? 1 : 1 - smooth;
       }
       if (t < 1 - 1e-12) break;
@@ -547,7 +504,7 @@ export class FlightController {
         this.traffic = new OrbitalTraffic(this.planet);
         this.clearingPort = false;
         this.touchdownBurst = 0;
-        this.ship = initialState(this.planet, false);
+        this.ship = initialState(this.planet, this.traffic, false);
         jump.phase = 'ARRIVING';
         result.justArrivedPlanet = this.planet;
         result.statusEvent = 'Orbital capture — ' + this.planet.name;
@@ -688,12 +645,26 @@ export class FlightController {
       let remaining = dt;
       while (remaining > 1e-12) {
         const warp = this.getTimeWarp();
-        const h = Math.min(P.MAX_SUBSTEP, remaining * warp);
+        const coast = warp > 5 && !s.throttle && !s.vtolThrottle && !s.atmosphericDensity;
+        // Compress only the unpowered part of long automatic descents. Keep
+        // the full physics cadence in air and return to real time on ignition.
+        const pace = s.autoLandAssist && s.landingStage === 'TRAJECTORY' && s.altitudeAGL > WARP_MIN_AGL
+          ? LANDING_COAST_RATE : warp;
+        let h = Math.min(coast ? COAST_SUBSTEP : P.MAX_SUBSTEP, remaining * pace);
+        if (coast) {
+          // Resolve the last part of a fast approach at normal precision so
+          // even a high-speed crossing cannot skip the warp cutoff.
+          const p = this.planet;
+          const floor = Math.max(p.atmosphereHeight, p.terrainAmplitude * 2 + WARP_MIN_AGL + clearance(s));
+          if (length(s.position) - p.radius - floor <= length(s.velocity) * h + 1) {
+            h = Math.min(h, P.MAX_SUBSTEP);
+          }
+        }
         this.touchdownBurst = Math.max(0, this.touchdownBurst - h / 1.5);
         if (s.dockingPhase !== 'DOCKED') this.integrate(h, input, result);
         this.traffic.advance(h);
         this.updateCapture(result);
-        remaining -= h / warp;
+        remaining -= h / pace;
       }
     }
     this.refreshTelemetry(dt);
@@ -728,7 +699,7 @@ export class FlightController {
     const lifting = dot(thrust, radial) > g;
     const rho = density(p, r - p.radius);
     const speed = length(s.velocity);
-    const heat = clamp(rho * speed ** 3 / 2e6);
+    const heat = clamp(rho * speed ** 3 / 3.2e8);
     s.reentryHeat += (heat - s.reentryHeat) * (1 - Math.exp(-dt * 1.5));
     if (s.landed && !lifting) return;
     s.landed = false;
@@ -738,11 +709,11 @@ export class FlightController {
     if ((p.hasAtmosphere && altitude < p.atmosphereHeight) || s.vtolThrottle > 0) this.warpIndex = 0;
     // Terrain noise is bounded well below twice its amplitude. Skip the
     // expensive sampler in deep space, but check exact AGL near the warp limit.
-    const margin = this.warpIndex > 0 ? 250 : 0;
+    const margin = this.warpIndex > 0 ? WARP_MIN_AGL : 0;
     if (altitude > Math.max(p.terrainAmplitude * 2, p.seaLevel) + clearance(s) + margin) return;
     const ground = samplePlanetTerrain(p, s.position).collisionRadius;
     const agl = altitude + p.radius - ground - clearance(s);
-    if (agl < 250) this.warpIndex = 0;
+    if (agl < WARP_MIN_AGL) this.warpIndex = 0;
     if (agl <= 0) this.contact(ground, result);
   }
 
@@ -818,8 +789,8 @@ export class FlightController {
     s.speed = length(s.velocity);
     s.horizontalSpeed = Math.sqrt(Math.max(0, dot(s.velocity, s.velocity) - s.verticalSpeed ** 2));
     s.atmosphericDensity = density(p, s.altitudeASL);
-    s.solarPanelDeployed = !s.landed && s.dockingPhase !== 'DOCKED' && s.atmosphericDensity < 0.005
-      && s.altitudeAGL > 120 && this.jump.phase === 'IDLE';
+    s.solarPanelDeployed = !s.landed && s.dockingPhase !== 'DOCKED' && s.atmosphericDensity < 0.002
+      && s.altitudeAGL > 2_000 && this.jump.phase === 'IDLE';
     s.solarPanelProgress = clamp(s.solarPanelProgress + dt * (s.solarPanelDeployed ? 0.65 : -1.1));
     if (s.solarPanelProgress > 0.02) {
       s.solarPanelAngle = (s.solarPanelAngle + dt * 0.55 * s.solarPanelProgress) % (2 * Math.PI);

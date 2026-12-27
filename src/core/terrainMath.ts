@@ -141,15 +141,16 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
   }
 
   const s = planet.seed;
-  // Base continental & mountain frequencies
+  // Base continental, mountain range, and local hill frequencies
   const cont = fbm3D(nx * 2.1, ny * 2.1, nz * 2.1, s, 5);
-  const detail = fbm3D(nx * 8.5, ny * 8.5, nz * 8.5, s + 77, 4) * 0.22;
-  const ridges = ridged3D(nx * 4.2, ny * 4.2, nz * 4.2, s + 313, 4);
+  const detail = fbm3D(nx * 10.5, ny * 10.5, nz * 10.5, s + 77, 4) * 0.2;
+  const localHills = fbm3D(nx * 64.0, ny * 64.0, nz * 64.0, s + 521, 3) * 0.035;
+  const ridges = ridged3D(nx * 4.6, ny * 4.6, nz * 4.6, s + 313, 4);
 
   let elevation: number;
   switch (planet.biome) {
     case 'volcanic': {
-      elevation = cont * 0.55 + ridges * 0.42 + detail;
+      elevation = cont * 0.55 + ridges * 0.42 + detail + localHills;
       break;
     }
     case 'barren':
@@ -157,36 +158,36 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
       // Cratered / faceted highlands
       const craterField = Math.abs(valueNoise3D(nx * 5.2, ny * 5.2, nz * 5.2, s + 999));
       const craterBowl = craterField < 0.22 ? -Math.pow(1 - craterField / 0.22, 2) * 0.45 : 0;
-      elevation = cont * 0.5 + ridges * 0.3 + detail + craterBowl;
+      elevation = cont * 0.5 + ridges * 0.3 + detail + localHills + craterBowl;
       break;
     }
     case 'desert': {
       const dunes = Math.sin((nx * 18 + nz * 14) + detail * 6) * 0.05;
-      elevation = cont * 0.6 + Math.max(0, ridges) * 0.35 + detail + dunes;
+      elevation = cont * 0.6 + Math.max(0, ridges) * 0.35 + detail + localHills + dunes;
       break;
     }
     case 'oceanic': {
-      elevation = cont * 0.85 + ridges * 0.22 + detail - 0.16;
+      elevation = cont * 0.85 + ridges * 0.22 + detail + localHills - 0.16;
       break;
     }
     case 'ice': {
-      elevation = cont * 0.55 + Math.abs(ridges) * 0.35 + detail * 0.8;
+      elevation = cont * 0.55 + Math.abs(ridges) * 0.35 + detail * 0.8 + localHills;
       break;
     }
     default: {
       // temperate, jungle, toxic
       const mountainMask = Math.max(0, cont + 0.12);
-      elevation = cont * 0.68 + mountainMask * ridges * 0.48 + detail;
+      elevation = cont * 0.68 + mountainMask * ridges * 0.48 + detail + localHills;
       break;
     }
   }
 
-  // Launchpad flattening pad around planet.launchpadDir (angular radius ~0.045 rad -> ~108m on 2400m planet)
+  // Launchpad flattening pad around planet.launchpadDir (physical ~85 m flat deck, ~450 m smooth ramp)
   const lp = planet.launchpadDir;
   const dotLP = nx * lp.x + ny * lp.y + nz * lp.z;
   const angleFromLP = Math.acos(Math.max(-1, Math.min(1, dotLP)));
-  const flatCore = 0.022;
-  const flatBlend = 0.058;
+  const flatCore = Math.max(85 / Math.max(1000, planet.radius), 0.00014);
+  const flatBlend = Math.max(480 / Math.max(1000, planet.radius), flatCore * 4.5);
   let isLaunchpad = false;
 
   // Target elevation for the launchpad is safely above sea level

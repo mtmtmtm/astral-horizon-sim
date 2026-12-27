@@ -138,8 +138,8 @@ export class GameEngine {
     this.camera = new THREE.PerspectiveCamera(
       BASE_FOV,
       width / height,
-      0.15,
-      160000
+      0.2,
+      80_000_000
     );
     this.scene.add(this.camera);
 
@@ -523,7 +523,7 @@ export class GameEngine {
       const groundBlend =
         jump.tunnelIntensity > 0.05 || ship.dockingPhase !== 'FREE'
           ? 0
-          : THREE.MathUtils.clamp(1 - ship.altitudeAGL / 450, 0, 1);
+          : THREE.MathUtils.clamp(1 - ship.altitudeAGL / 3_500, 0, 1);
 
       const basisUp = this.tmpUp
         .clone()

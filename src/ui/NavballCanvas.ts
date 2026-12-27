@@ -29,7 +29,7 @@ const CARDINALS = ['N', 'E', 'S', 'W'] as const;
 const MIN_MARKER_SPEED = 0.5;
 /** The pad target shows inside this range; closer in, the ship is over the pad. */
 const PAD_TARGET_MIN_M = 15;
-const PAD_TARGET_MAX_M = 3500;
+const PAD_TARGET_MAX_M = 35_000;
 
 function negate(v: Vec3): Vec3 {
   return { x: -v.x, y: -v.y, z: -v.z };

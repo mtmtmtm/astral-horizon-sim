@@ -49,8 +49,9 @@ export function getQualityProfile(): QualityProfile {
       bloomSamples: 0,
       bloomResolutionScale: 0.5,
       bloomEnabled: true,
-      terrainMaxDepth: 4,
-      terrainSplitsPerFrame: 4,
+      // Depth 12 on 600 km planets yields ~20 m surface triangles right under the ship
+      terrainMaxDepth: 12,
+      terrainSplitsPerFrame: 10,
     };
   }
 
@@ -62,7 +63,8 @@ export function getQualityProfile(): QualityProfile {
     bloomSamples: 4,
     bloomResolutionScale: 1.0,
     bloomEnabled: true,
-    terrainMaxDepth: 6,
-    terrainSplitsPerFrame: 8,
+    // Depth 14 on 600 km planets yields ~5 m surface triangles right under the landing gear
+    terrainMaxDepth: 14,
+    terrainSplitsPerFrame: 16,
   };
 }

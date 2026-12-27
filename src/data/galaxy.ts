@@ -249,6 +249,10 @@ function makePlanet(
   };
 }
 
+/**
+ * KSP-scale planetary catalog (Aurelia Prime = 600 km radius, 70 km atmosphere,
+ * ~150 km low orbit at ~2.17 km/s).
+ */
 const FEATURED_WORLDS: PlanetDef[] = [
   makePlanet({
     id: GALAXY_CONSTANTS.HOMEWORLD_ID,
@@ -260,14 +264,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 104729,
     featured: true,
     description:
-      'Temperate cradle world of the Astral Horizon Initiative. Blue oceans, alpine ridges, and Launchpad Alpha on the northern plateau.',
+      'Temperate 600 km cradle world of the Astral Horizon Initiative. Deep oceans, 3.8 km alpine ranges, a 70 km atmosphere, and Launchpad Alpha.',
     galaxyPos: { x: 0.08, y: 0.04, z: 0.0 },
-    radius: 2400,
-    terrainAmplitude: 135,
+    radius: 600_000,
+    terrainAmplitude: 3_800,
     surfaceGravity: 9.81,
-    rotationPeriod: 900,
-    atmosphereHeight: 620,
-    atmosphereScaleHeight: 145,
+    rotationPeriod: 21_600,
+    atmosphereHeight: 70_000,
+    atmosphereScaleHeight: 11_000,
     atmosphereDensity: 1.225,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -286,12 +290,12 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 204811,
     featured: true,
     description:
-      'Airless silver-grey moon scarred by ancient impact basins. Low gravity makes orbital insertion and precision landings effortless.',
+      'Airless 220 km silver-grey moon scarred by ancient impact basins. Low gravity yields ~0.65 km/s orbits and crisp lunar landings.',
     galaxyPos: { x: 0.13, y: 0.07, z: 0.02 },
-    radius: 1400,
-    terrainAmplitude: 110,
+    radius: 220_000,
+    terrainAmplitude: 2_600,
     surfaceGravity: 2.4,
-    rotationPeriod: 1400,
+    rotationPeriod: 48_000,
     atmosphereHeight: 0,
     atmosphereScaleHeight: 1,
     atmosphereDensity: 0,
@@ -312,14 +316,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 339917,
     featured: true,
     description:
-      'Tidally stressed basalt world split by glowing magma trenches under a dense ember haze. High surface gravity demands disciplined burns.',
+      'Tidally stressed 660 km basalt world split by glowing magma trenches under an 82 km ember haze. High gravity demands disciplined burns.',
     galaxyPos: { x: 0.42, y: 0.26, z: -0.02 },
-    radius: 2600,
-    terrainAmplitude: 175,
+    radius: 660_000,
+    terrainAmplitude: 5_200,
     surfaceGravity: 12.2,
-    rotationPeriod: 780,
-    atmosphereHeight: 700,
-    atmosphereScaleHeight: 160,
+    rotationPeriod: 18_400,
+    atmosphereHeight: 82_000,
+    atmosphereScaleHeight: 13_000,
     atmosphereDensity: 1.5,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -337,14 +341,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 441209,
     featured: true,
     description:
-      'Crystalline glacial world encircled by pale ice rings. Thin, frigid nitrogen skies yield breathtaking orbital sunrises.',
+      'Crystalline 520 km glacial world encircled by pale ice rings. Thin, frigid 58 km nitrogen skies yield breathtaking orbital sunrises.',
     galaxyPos: { x: -0.56, y: 0.38, z: 0.03 },
-    radius: 2150,
-    terrainAmplitude: 145,
+    radius: 520_000,
+    terrainAmplitude: 4_100,
     surfaceGravity: 7.4,
-    rotationPeriod: 1100,
-    atmosphereHeight: 520,
-    atmosphereScaleHeight: 125,
+    rotationPeriod: 28_000,
+    atmosphereHeight: 58_000,
+    atmosphereScaleHeight: 9_800,
     atmosphereDensity: 0.85,
     hasRings: true,
     ringInnerRatio: 1.45,
@@ -362,14 +366,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 558813,
     featured: true,
     description:
-      'Sun-scorched ochre world of endless sandstone mesas and amber dust skies. Ideal for low-altitude canyon runs.',
+      'Sun-scorched 560 km ochre world of endless sandstone mesas and amber dust skies. Ideal for high-speed canyon runs.',
     galaxyPos: { x: 0.34, y: -0.44, z: -0.01 },
-    radius: 2300,
-    terrainAmplitude: 150,
+    radius: 560_000,
+    terrainAmplitude: 4_400,
     surfaceGravity: 8.6,
-    rotationPeriod: 960,
-    atmosphereHeight: 580,
-    atmosphereScaleHeight: 140,
+    rotationPeriod: 24_200,
+    atmosphereHeight: 62_000,
+    atmosphereScaleHeight: 10_200,
     atmosphereDensity: 1.0,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -387,14 +391,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 662107,
     featured: true,
     description:
-      'Archipelago ocean world with turquoise shallows, towering storm clouds, and rare volcanic island landing pads.',
+      'Archipelago 640 km ocean world with turquoise shallows, towering storm clouds, and volcanic island landing pads.',
     galaxyPos: { x: -0.22, y: -0.52, z: 0.02 },
-    radius: 2550,
-    terrainAmplitude: 125,
+    radius: 640_000,
+    terrainAmplitude: 3_600,
     surfaceGravity: 10.1,
-    rotationPeriod: 840,
-    atmosphereHeight: 650,
-    atmosphereScaleHeight: 155,
+    rotationPeriod: 20_500,
+    atmosphereHeight: 74_000,
+    atmosphereScaleHeight: 11_800,
     atmosphereDensity: 1.35,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -412,14 +416,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 774319,
     featured: true,
     description:
-      'Lush emerald biosphere wrapped in thick humid air and teal seas. High atmospheric drag assists steep reentry braking.',
+      'Lush 610 km emerald biosphere wrapped in thick humid air and teal seas. High atmospheric drag assists steep reentry braking.',
     galaxyPos: { x: 0.64, y: 0.12, z: 0.01 },
-    radius: 2450,
-    terrainAmplitude: 140,
+    radius: 610_000,
+    terrainAmplitude: 3_900,
     surfaceGravity: 9.4,
-    rotationPeriod: 880,
-    atmosphereHeight: 680,
-    atmosphereScaleHeight: 165,
+    rotationPeriod: 22_000,
+    atmosphereHeight: 78_000,
+    atmosphereScaleHeight: 12_600,
     atmosphereDensity: 1.45,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -437,14 +441,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 881923,
     featured: true,
     description:
-      'Luminous violet mineral world orbiting a pale blue star at the edge of the Outer Halo, framed by twin amethyst rings.',
+      'Luminous 460 km violet mineral world orbiting a pale blue star at the edge of the Outer Halo, framed by twin amethyst rings.',
     galaxyPos: { x: -0.78, y: -0.34, z: 0.04 },
-    radius: 1950,
-    terrainAmplitude: 160,
+    radius: 460_000,
+    terrainAmplitude: 4_500,
     surfaceGravity: 6.2,
-    rotationPeriod: 1250,
-    atmosphereHeight: 490,
-    atmosphereScaleHeight: 120,
+    rotationPeriod: 32_000,
+    atmosphereHeight: 54_000,
+    atmosphereScaleHeight: 9_200,
     atmosphereDensity: 0.72,
     hasRings: true,
     ringInnerRatio: 1.38,
@@ -462,14 +466,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 993101,
     featured: true,
     description:
-      'Colossal golden-ochre gas giant with sweeping planetary rings. Non-landable — skim the upper cloud deck or maintain high orbital velocity.',
+      'Colossal 1,800 km golden-ochre gas giant with sweeping planetary rings. Non-landable — orbit at ~4.5 km/s or skim its upper cloud deck.',
     galaxyPos: { x: -0.44, y: 0.62, z: -0.03 },
-    radius: 4600,
+    radius: 1_800_000,
     terrainAmplitude: 0,
     surfaceGravity: 14.5,
-    rotationPeriod: 520,
-    atmosphereHeight: 920,
-    atmosphereScaleHeight: 220,
+    rotationPeriod: 12_800,
+    atmosphereHeight: 180_000,
+    atmosphereScaleHeight: 28_000,
     atmosphereDensity: 2.2,
     hasRings: true,
     ringInnerRatio: 1.35,
@@ -487,14 +491,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 112233,
     featured: true,
     description:
-      'Sulfur-gold super-terrestrial world shrouded in dense acidic clouds. Strong gravity and thick atmosphere challenge reentry pilots.',
+      'Sulfur-gold 680 km super-terrestrial world shrouded in dense 88 km acidic clouds. Strong gravity challenges reentry pilots.',
     galaxyPos: { x: 0.14, y: -0.68, z: -0.02 },
-    radius: 2700,
-    terrainAmplitude: 145,
+    radius: 680_000,
+    terrainAmplitude: 4_200,
     surfaceGravity: 11.4,
-    rotationPeriod: 1050,
-    atmosphereHeight: 740,
-    atmosphereScaleHeight: 175,
+    rotationPeriod: 26_000,
+    atmosphereHeight: 88_000,
+    atmosphereScaleHeight: 14_500,
     atmosphereDensity: 1.9,
     hasRings: false,
     ringInnerRatio: 1.4,
@@ -512,12 +516,12 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 129911,
     featured: true,
     description:
-      'Shadowed dark-slate rogue planetoid on the galactic fringe. Ultra-low gravity and crisp starlight with zero atmosphere.',
+      'Shadowed 190 km dark-slate rogue planetoid on the galactic fringe. Ultra-low gravity and crisp starlight with zero atmosphere.',
     galaxyPos: { x: 0.82, y: -0.26, z: 0.05 },
-    radius: 1250,
-    terrainAmplitude: 130,
+    radius: 190_000,
+    terrainAmplitude: 2_800,
     surfaceGravity: 1.95,
-    rotationPeriod: 1600,
+    rotationPeriod: 52_000,
     atmosphereHeight: 0,
     atmosphereScaleHeight: 1,
     atmosphereDensity: 0,
@@ -543,14 +547,14 @@ const FEATURED_WORLDS: PlanetDef[] = [
     seed: 145521,
     featured: true,
     description:
-      'Ringed sapphire garden world near the galactic core. Ideal for testing orbital transfers between ring plane and surface.',
+      'Ringed 620 km sapphire garden world near the galactic core. Ideal for orbital transfers between ring plane and surface.',
     galaxyPos: { x: -0.11, y: 0.14, z: 0.01 },
-    radius: 2500,
-    terrainAmplitude: 130,
+    radius: 620_000,
+    terrainAmplitude: 3_700,
     surfaceGravity: 9.2,
-    rotationPeriod: 920,
-    atmosphereHeight: 610,
-    atmosphereScaleHeight: 145,
+    rotationPeriod: 22_800,
+    atmosphereHeight: 72_000,
+    atmosphereScaleHeight: 11_400,
     atmosphereDensity: 1.18,
     hasRings: true,
     ringInnerRatio: 1.48,
@@ -696,22 +700,22 @@ function generateGalaxy(): PlanetDef[] {
 
     const isGas = biome === 'gas_giant';
     const radius = isGas
-      ? Math.round(3600 + rng() * 1800)
+      ? Math.round((1_300 + rng() * 900) * 1000)
       : biome === 'barren'
-        ? Math.round(1150 + rng() * 1150)
-        : Math.round(1700 + rng() * 1300);
+        ? Math.round((160 + rng() * 240) * 1000)
+        : Math.round((420 + rng() * 340) * 1000);
 
     const surfaceGravity = isGas
       ? Number((11.5 + rng() * 6.5).toFixed(2))
       : biome === 'barren'
-        ? Number((1.6 + rng() * 4.2).toFixed(2))
-        : Number((4.5 + rng() * 8.5).toFixed(2));
+        ? Number((1.6 + rng() * 3.8).toFixed(2))
+        : Number((4.8 + rng() * 8.2).toFixed(2));
 
     const hasAtmosphere = preset.hasAtmosphere;
     const atmosphereHeight = hasAtmosphere
-      ? Math.round(radius * (isGas ? 0.22 : 0.22 + rng() * 0.08))
+      ? Math.round(radius * (isGas ? 0.11 : 0.1 + rng() * 0.04))
       : 0;
-    const atmosphereScaleHeight = hasAtmosphere ? Math.round(atmosphereHeight * 0.24) : 1;
+    const atmosphereScaleHeight = hasAtmosphere ? Math.round(atmosphereHeight * 0.16) : 1;
     const atmosphereDensity = hasAtmosphere
       ? Number((0.55 + rng() * (biome === 'toxic' || isGas ? 1.5 : 0.95)).toFixed(2))
       : 0;
@@ -750,9 +754,9 @@ function generateGalaxy(): PlanetDef[] {
         description,
         galaxyPos: { x: gx, y: gy, z: gz },
         radius,
-        terrainAmplitude: isGas ? 0 : Math.round(radius * (0.045 + rng() * 0.032)),
+        terrainAmplitude: isGas ? 0 : Math.round(radius * (0.0055 + rng() * 0.004)),
         surfaceGravity,
-        rotationPeriod: Math.round(600 + rng() * 1200),
+        rotationPeriod: Math.round(14_000 + rng() * 34_000),
         atmosphereHeight,
         atmosphereScaleHeight,
         atmosphereDensity,
