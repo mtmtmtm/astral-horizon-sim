@@ -437,13 +437,13 @@ export class MissionManager {
       return {
         id: 'campaign-liftoff',
         title: 'Maiden Flight',
-        subtitle: 'Lift off from Launchpad Alpha and test atmospheric flight',
+        subtitle: 'Take off and test atmospheric flight',
         rewardCredits: 300,
         recommendedPlanetId: null,
         evaluate: ({ ship, flags }) => [
           {
             id: 'liftoff',
-            label: 'Lift off from the pad (hold SPACE / VTOL LIFT)',
+            label: ship.gearMode === 'WHEELS' ? 'Take off from the runway (L / TAKEOFF)' : 'Lift off from the pad (hold SPACE / VTOL LIFT)',
             done: flags.liftedOff,
           },
           {

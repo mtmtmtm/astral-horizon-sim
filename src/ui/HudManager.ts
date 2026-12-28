@@ -95,7 +95,7 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['U', 'Select wheels or landing pads'],
   ['G / H', 'Gear / hover assist'],
   ['F', 'Ship spotlight on/off'],
-  ['L', 'Auto-land on pads or runway'],
+  ['L', 'Auto-land / runway takeoff or abort'],
   ['K', 'Station Docking / Undock'],
   ['1–9', 'SAS modes (incl. Normal/Radial)'],
   ['T', 'Next SAS mode'],
@@ -119,7 +119,7 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['WINGS', 'Deploy / fold for extra lift'],
   ['AIRBRAKE', 'Toggle aerodynamic braking'],
   ['LIGHT', 'Ship spotlight on/off'],
-  ['LAND', 'Auto-land on pads or runway'],
+  ['LAND / TAKEOFF', 'Auto-land or depart on wheels'],
   ['DOCK', 'Station Docking / Undock'],
   ['NRM / RAD', 'SAS: orbit normal / radial'],
   ['Drag view', 'Orbit camera'],
@@ -1218,13 +1218,16 @@ export class HudManager {
     const compact = this.layout !== 'wide';
     setText(this.cameraButton.firstElementChild as HTMLElement, compact ? 'CAM' : `CAM: ${camera}`);
     const jumping = jump.phase !== 'IDLE';
-    this.orbitButton.disabled = jumping;
     setPressed(this.orbitButton, ship.orbitAssist);
     setText(
       this.orbitButton.firstElementChild as HTMLElement,
       ship.orbitAssist ? (compact ? 'BURN…' : 'ORBITING…') : compact ? 'ORBIT' : 'ORBIT BURN'
     );
+    const runway = ship.gearMode === 'WHEELS';
+    setText(this.resetButton, compact ? 'RESET' : runway ? 'RUNWAY RESET' : 'LANDPAD RESET');
+    this.resetButton.title = runway ? 'Line up at the start of runway 09' : 'Return to Launchpad Alpha';
     this.resetButton.disabled = jumping || !planet.landable;
+    this.orbitButton.disabled = jumping || ship.takeoffStage === 'ABORT';
     setText(this.muteButton, compact ? (audioMuted ? 'MUTED' : 'AUDIO') : audioMuted ? 'AUDIO OFF' : 'AUDIO ON');
     setPressed(this.muteButton, !audioMuted);
   }
@@ -1308,10 +1311,14 @@ export class HudManager {
     setData(this.gearButton, 'busy', String(moving));
     setPressed(this.hoverButton, ship.hoverAssist);
     setPressed(this.lightButton, ship.spotlightOn);
-    setPressed(this.landButton, ship.autoLandAssist);
-    // An engaged computer can always be switched off
-    this.landButton.disabled =
-      !ship.autoLandAssist && (!planet.landable || ship.landed || jump.phase !== 'IDLE');
+    const runway = wheels && ship.landed;
+    const rolling = runway && !!ship.takeoffStage;
+    const action = rolling ? 'ABORT' : runway ? 'TAKEOFF' : 'LAND';
+    setText(this.landButton.firstElementChild as HTMLElement, action);
+    this.landButton.title = rolling ? 'Abort takeoff and brake [L]' : runway ? 'Take off on runway 09 [L]' : 'Auto-land [L]';
+    setPressed(this.landButton, ship.autoLandAssist || rolling);
+    this.landButton.disabled = !ship.autoLandAssist && (!planet.landable || (ship.landed && !wheels)
+      || ship.takeoffStage === 'ABORT' || jump.phase !== 'IDLE');
 
     const { dockingPhase } = ship;
     const free = dockingPhase === 'FREE';
@@ -1365,7 +1372,7 @@ export class HudManager {
   private updateApproach({ ship, planet, jump }: GameSnapshot): void {
     const visible =
       planet.landable &&
-      !ship.landed &&
+      !ship.landed && !ship.takeoffStage &&
       jump.phase === 'IDLE' &&
       (ship.altitudeAGL < APPROACH_AGL_M || ship.autoLandAssist);
     if (visible && this.approach.hidden) this.foldCompactMission();
@@ -1576,13 +1583,22 @@ function flightPrompt(
   if (ship.dockingPhase === 'DOCKED') {
     return [`Docked at ${station.name} — Propellant ${Math.round(clamp01(ship.fuel) * 100)}%. ${docked}`, 'ready'];
   }
+  if (ship.takeoffStage) {
+    const speed = formatSpeed(ship.horizontalSpeed);
+    if (ship.takeoffStage === 'ABORT') return [`Takeoff cancelled · Braking · ${speed}`, 'warn'];
+    if (ship.takeoffStage === 'CLIMB') return ['Climbing out · Gear retracts at 60 m', 'ready'];
+    const phase = ship.takeoffStage === 'ROTATE' ? 'Nose up' : 'Takeoff roll';
+    return [`Runway 09 · ${phase} · ${speed} · ${touch ? 'Tap ABORT' : 'B or X to abort'}`, 'ready'];
+  }
   if (ship.landed) {
     if (ship.gearMode === 'WHEELS') {
       const brake = touch ? 'BRAKE' : 'B';
       if (ship.landingStage === 'ROLLOUT') {
         return [`Runway 09 · Braking automatically · Hold ${brake} for stronger braking`, 'ready'];
       }
-      return [`Wheels down · Throttle to taxi, hold ${brake} to stop or ${lift} to lift off`, 'ready'];
+      return [ship.speed > 0.1 ? `Taxi · Hold ${brake} to stop · Full throttle to take off`
+        : touch ? 'Tap TAKEOFF for flight or ORBIT for ascent · Low throttle to taxi'
+        : 'L or Z to take off · O for orbit · Low throttle to taxi', 'ready'];
     }
     if (ship.landingScore) {
       return [

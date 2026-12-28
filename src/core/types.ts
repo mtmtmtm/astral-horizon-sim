@@ -246,6 +246,7 @@ export interface ShipState {
   fuel: number; // 0..1 normalized propellant (auto-refuels when landed or docked)
   gearMode: 'PADS' | 'WHEELS';
   wheelAngle: number;
+  takeoffStage: 'ROLL' | 'ROTATE' | 'CLIMB' | 'ABORT' | null;
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
   spotlightOn: boolean; // Forward/downward high-beam hull spotlights (F / LIGHT)

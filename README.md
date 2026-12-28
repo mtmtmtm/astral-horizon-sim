@@ -28,9 +28,17 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `,` / `.` | Decrease / increase orbital time warp |
 | `C` | Cycle camera (`CHASE` / `COCKPIT` / `ORBITAL`) |
 | `M` | Open / close Galaxy Map (2,001 worlds) |
-| `O` | Start or cancel orbital ascent. Starting the burn stows wings and airbrakes. |
-| `L` | Start or cancel auto-landing using the selected gear |
+| `O` | Start or cancel orbital ascent. On wheels, the ship takes off down the runway before the orbital burn. |
+| `L` | Take off or abort on wheels while grounded. Start or cancel auto-landing in flight. |
 | Mouse Drag / Wheel | Orbit & zoom camera |
+
+### Runway takeoff
+
+Select **WHEELS** with `U` while parked on Launchpad Alpha to line up on runway 09. Switching back before moving returns you to the pad. After a runway landing you can take off from your stopping point. **RUNWAY RESET** returns you to the threshold.
+
+- Press `L` / **TAKEOFF** or use full throttle (`Z` / **MAX**) for a rolling takeoff. The ship accelerates, lifts its nose and climbs. Wings extend automatically in air. On airless worlds, the pitched main drive supplies lift.
+- At 60 m the gear retracts and you take control. Use `O` / **ORBIT** from the runway to continue automatically into orbit.
+- During the ground roll, press `L` / **ABORT**, brake (`B`) or cut throttle (`X`) to stop. Low throttle is for taxiing. Vertical takeoff with `Space` / **VTOL LIFT** remains available.
 
 ### Landing and ground handling
 
@@ -41,7 +49,7 @@ Choose the landing mode with `U`, then press `L` or LAND.
 - **WHEELS** routes to runway 09 beside the starport on each landable world. The ship lines up, follows a 3.5° glide path, lowers its wheels and flares over the threshold. It touches down at about 75 m/s forward speed and brakes automatically. Hold `B` for stronger braking. Applying throttle or steering takes over the rollout.
 - **PADS** uses the selected landing site or the current descent path. The ship switches to vertical descent for the last 25 m and stops on contact. Any custom site stays saved while you use wheels.
 
-On wheels, use throttle to taxi, `A` / `D` to steer, `X` to cut power and `B` to stop. Use VTOL for takeoff.
+On wheels, use throttle to taxi, `A` / `D` to steer, `X` to cut power and `B` to stop. Use full throttle for another runway departure.
 
 ### Mobile / iPhone Touch Controls
 - Automatically enabled on phones & tablets (toggleable via the **TOUCH** HUD button):

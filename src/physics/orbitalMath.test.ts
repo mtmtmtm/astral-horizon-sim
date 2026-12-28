@@ -1050,6 +1050,80 @@ describe('landing sites and spotlights', () => {
 });
 
 describe('landing gear and automatic flight surfaces', () => {
+  it('lines up at the threshold from the starting pad and uses the selected gear on reset', () => {
+    const flight = new FlightController(home);
+    const frame = runwayFrame(home);
+    const select = { ...neutral, toggleGearMode: true };
+    flight.step(0, select);
+    const ready = flight.getShipState();
+    const runway = runwayCoordinates(frame, unit(ready.position));
+    expect(runway.lateral).toBeCloseTo(0, 4);
+    expect(runway.along).toBeGreaterThan(RUNWAY.start);
+    expect(runway.along).toBeLessThan(RUNWAY.start + 100);
+    expect(ready.speed).toBe(0);
+    flight.step(0, select);
+    expect(flight.getShipState().distanceToPad).toBeLessThan(5);
+    flight.step(2, { ...select, setThrottle: 0.5 });
+    flight.resetToSurface();
+    expect(flight.getShipState()).toMatchObject({ position: ready.position, takeoffStage: null, speed: 0 });
+  });
+
+  it.each([home, moon])('rolls, rotates and climbs clear of the runway on $name', planet => {
+    const flight = new FlightController(planet);
+    const frame = runwayFrame(planet);
+    flight.step(0, { ...neutral, toggleGearMode: true, toggleAutoLand: true });
+    flight.step(5, neutral);
+    const rolling = flight.getShipState();
+    expect(rolling).toMatchObject({
+      takeoffStage: 'ROLL', landed: true, gearProgress: 1, vtolThrottle: 0,
+      wingsDeployed: planet.hasAtmosphere, airbrakeDeployed: false,
+    });
+    expect(rolling.horizontalSpeed).toBeGreaterThan(45);
+    expect(rolling.wheelAngle).not.toBe(0);
+    let noseUp = false;
+    for (let i = 0; i < 300 && flight.getShipState().landed; i++) {
+      flight.step(0.02, neutral);
+      const s = flight.getShipState();
+      noseUp ||= s.landed && s.takeoffStage === 'ROTATE' && dot(rotate(s.orientation, FORWARD), unit(s.position)) > 0.04;
+    }
+    expect(noseUp).toBe(true);
+    const liftoff = flight.getShipState();
+    expect(liftoff).toMatchObject({ landed: false, takeoffStage: 'CLIMB', gearDeployed: true, vtolThrottle: 0 });
+    expect(dot(liftoff.velocity, frame.forward)).toBeGreaterThan(75);
+    const runway = runwayCoordinates(frame, unit(liftoff.position));
+    expect(Math.abs(runway.lateral)).toBeLessThan(1);
+    expect(runway.along).toBeGreaterThan(RUNWAY.start + 250);
+    expect(runway.along).toBeLessThan(RUNWAY.end);
+    expect(flight.step(7, neutral).justLanded).toBe(false);
+    const climb = flight.getShipState();
+    expect(climb).toMatchObject({ takeoffStage: null, gearProgress: 0, orbitAssist: false });
+    expect(climb.altitudeAGL).toBeGreaterThan(60);
+    expect(climb.verticalSpeed).toBeGreaterThan(0);
+  });
+
+  it.each([{ retroBrake: true }, { setThrottle: 0 }, { toggleAutoLand: true }, { quickOrbitAssist: true }])(
+    'brakes to a stop after rejecting a runway departure with %o', command => {
+      const flight = new FlightController(home);
+      flight.step(5, { ...neutral, toggleGearMode: true, quickOrbitAssist: true });
+      flight.step(0.1, { ...neutral, ...command });
+      expect(flight.getShipState()).toMatchObject({ takeoffStage: 'ABORT', orbitAssist: false, throttle: 0 });
+      flight.step(6, neutral);
+      expect(flight.getShipState()).toMatchObject({ takeoffStage: null, landed: true, speed: 0 });
+    }
+  );
+
+  it('continues a rolling departure into orbit without a vertical launch', () => {
+    const flight = new FlightController(home);
+    flight.step(3, { ...neutral, toggleGearMode: true, quickOrbitAssist: true });
+    expect(flight.getShipState()).toMatchObject({ landed: true, orbitAssist: true, takeoffStage: 'ROLL' });
+    for (let i = 0; i < 160 && flight.getShipState().orbitAssist; i++) {
+      flight.step(1, neutral);
+      expect(flight.getShipState().orbitStage).not.toBe('LAUNCH');
+    }
+    expect(flight.getOrbitElements().isStableOrbit).toBe(true);
+    expect(flight.getShipState()).toMatchObject({ landed: false, orbitAssist: false, gearDeployed: false, wingsDeployed: false });
+  });
+
   it('taxis on wheels, inhibits a rolling changeover and stops with wheel brakes', () => {
     const flight = new FlightController(home);
     const select = { ...neutral, toggleGearMode: true };
@@ -1136,6 +1210,10 @@ describe('landing gear and automatic flight surfaces', () => {
     expect(Math.abs(stop.lateral)).toBeLessThan(2);
     expect(stop.along).toBeGreaterThan(touchdown.along + 500);
     expect(stop.along).toBeLessThan(RUNWAY.end);
+    flight.step(0, { ...neutral, setThrottle: 1 });
+    expect(flight.getShipState()).toMatchObject({ position: stopped.position, takeoffStage: 'ROLL' });
+    flight.step(10, neutral);
+    expect(flight.getShipState()).toMatchObject({ landed: false, takeoffStage: 'CLIMB' });
   });
 
   it('flies a circuit after local liftoff and keeps the custom pad target available', () => {

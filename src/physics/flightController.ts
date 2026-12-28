@@ -43,7 +43,8 @@ const idleJump = (): JumpState => ({
 });
 function clearance(s: ShipState) {
   if (!s.gearDeployed) return S.HULL_RADIUS;
-  if (s.landingStage !== 'FLARE' && s.landingStage !== 'ROLLOUT') return S.GEAR_HEIGHT;
+  if (s.landingStage !== 'FLARE' && s.landingStage !== 'ROLLOUT'
+    && s.takeoffStage !== 'ROTATE' && s.takeoffStage !== 'CLIMB' && s.takeoffStage !== 'ABORT') return S.GEAR_HEIGHT;
   // During rotation about the rear axle the centre of mass rides higher.
   const sine = clamp(dot(rotate(s.orientation, FORWARD), unit(s.position)));
   return S.WHEEL_RADIUS + (S.GEAR_HEIGHT - S.WHEEL_RADIUS) * Math.sqrt(1 - sine ** 2) + S.REAR_AXLE * sine;
@@ -56,7 +57,7 @@ function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolea
     ...(landed ? createLandedState(planet) : traffic.captureState()),
     angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0,
     subEngineAngle: landed ? Math.PI / 2 : 0, subEngineThrottle: 0, retroBrake: false, fuel: 1,
-    gearMode: 'PADS', wheelAngle: 0,
+    gearMode: 'PADS', wheelAngle: 0, takeoffStage: null,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, spotlightOn: true, hoverAssist: false, autoLandAssist: false,
     landingStage: null, orbitAssist: false, orbitStage: null, dockingAssist: false, dockingPhase: 'FREE',
     wingsDeployed: false, wingProgress: 0, airbrakeDeployed: false, airbrakeProgress: 0,
@@ -162,6 +163,41 @@ function updateAttitude(
       ...scale(s.angularVelocity, Math.sin(halfAngle) / rate), w: Math.cos(halfAngle),
     });
   }
+}
+
+const LINE_UP = RUNWAY.start + 45;
+const TAKEOFF_ROLL_POWER = 0.13;
+
+function runwayStart(planet: PlanetDef) {
+  const frame = runwayFrame(planet);
+  const up = runwayDirection(frame, LINE_UP);
+  return {
+    position: scale(up, frame.radius + S.GEAR_HEIGHT),
+    velocity: zero(),
+    orientation: facing(cross(up, frame.right), up),
+  };
+}
+
+/** Ease into rotation as the wings load up. On thin-air and airless
+ * departures the pitched main drive supplies the missing lift. */
+function takeoffGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, g: number, rho: number) {
+  const frame = runwayFrame(planet);
+  const { lateral } = runwayCoordinates(frame, radial);
+  const forward = unit(cross(radial, frame.right));
+  const speed = dot(s.velocity, forward);
+  const rotationSpeed = rho ? clamp(Math.sqrt(g / (0.0014 * rho)), 65, 90) : 75;
+  if (speed >= rotationSpeed && s.landed) s.takeoffStage = 'ROTATE';
+  const rotation = s.landed ? smoothStep((speed - rotationSpeed) / 22) : 1;
+  const pitch = rotation * 0.26;
+  const climbPower = clamp((g + 5) / (S.MAIN_ENGINE_ACCEL * Math.sin(0.26)), 0.3, 0.9);
+  // Reduce engine power progressively as the wings begin supporting the ship.
+  const wingSupport = smoothStep((0.5 * rho * speed ** 2 - 4000) / 8000) * s.wingProgress;
+  const power = climbPower + (0.18 - climbPower) * wingSupport;
+  s.throttle = TAKEOFF_ROLL_POWER + rotation * (power - TAKEOFF_ROLL_POWER);
+  s.wingsDeployed = rho > 0;
+  s.airbrakeDeployed = false;
+  const course = unit(add(forward, scale(frame.right, clamp(-lateral / 130, -0.1, 0.1))));
+  return facing(add(scale(course, Math.cos(pitch)), scale(radial, Math.sin(pitch))), radial);
 }
 
 interface OrbitGuidance {
@@ -957,6 +993,7 @@ export class FlightController {
     s.fuel = Math.max(s.fuel, 0.5);
     s.gearDeployed = false;
     s.gearProgress = 0;
+    s.takeoffStage = null;
     s.wingsDeployed = s.airbrakeDeployed = false;
     s.wingProgress = s.airbrakeProgress = 0;
     s.hoverAssist = false;
@@ -979,6 +1016,7 @@ export class FlightController {
     this.clearLandingTarget();
     this.traffic = new OrbitalTraffic(this.planet);
     this.ship = { ...initialState(this.planet, this.traffic, landed), gearMode: this.ship.gearMode };
+    if (landed && this.ship.gearMode === 'WHEELS') Object.assign(this.ship, runwayStart(this.planet));
     this.clearingPort = false;
     this.touchdownBurst = 0;
     this.jump = idleJump();
@@ -1106,6 +1144,41 @@ export class FlightController {
     s.orientation = facing(scale(station.dockPortNormal, -1), unit(station.position));
   }
 
+  /** Only arm the roll on usable pavement. A stopped ship can be turned
+   * onto the centreline, but never redirect a moving ship instantaneously. */
+  private startTakeoff(result: StepResult) {
+    const s = this.ship;
+    const frame = runwayFrame(this.planet);
+    const up = unit(s.position);
+    const { along, lateral } = runwayCoordinates(frame, up);
+    const forward = unit(cross(up, frame.right));
+    const aligned = dot(rotate(s.orientation, FORWARD), forward) > 0.996;
+    if (along < RUNWAY.start || along > RUNWAY.end - 850 || Math.abs(lateral) > RUNWAY.halfWidth - 12
+      || (!aligned && length(s.velocity) > 0.1) || !s.fuel) {
+      s.orbitAssist = false;
+      s.throttle = 0;
+      result.statusEvent = 'Takeoff unavailable · Use Runway Reset to line up on 09';
+      return;
+    }
+    s.landingStage = null;
+    s.landingScore = null;
+    s.takeoffStage = 'ROLL';
+    s.hoverAssist = false;
+    s.sasMode = 'STAB';
+    s.gearDeployed = true;
+    s.throttle = TAKEOFF_ROLL_POWER;
+    result.statusEvent = s.orbitAssist ? 'Runway 09 · Takeoff to orbit' : 'Runway 09 · Takeoff roll';
+  }
+
+  private cancelTakeoff(result: StepResult) {
+    const s = this.ship;
+    s.orbitAssist = false;
+    s.orbitStage = null;
+    s.takeoffStage = s.landed && length(s.velocity) > 0 ? 'ABORT' : null;
+    if (s.landed) s.throttle = 0;
+    result.statusEvent = s.landed ? 'Takeoff cancelled · Braking' : 'Takeoff assist released';
+  }
+
   step(dt: number, input: FlightInput): StepResult {
     const result: StepResult = {
       justLanded: false, touchdownSpeed: 0, justArrivedPlanet: null, statusEvent: null,
@@ -1133,6 +1206,14 @@ export class FlightController {
           s.gearMode = s.gearMode === 'PADS' ? 'WHEELS' : 'PADS';
           if (s.autoLandAssist && s.landingStage !== 'DEORBIT') s.landingStage = 'TRAJECTORY';
           result.statusEvent = s.gearMode === 'WHEELS' ? 'Wheels selected · Auto-land uses runway 09' : 'Landing pads selected';
+          // At the starting stand, gear selection also selects the departure point.
+          if (s.landed && s.gearMode === 'WHEELS' && s.distanceToPad <= S.STARPORT_PAD_RADIUS) {
+            Object.assign(s, runwayStart(this.planet));
+            s.throttle = 0;
+            result.statusEvent = 'Runway 09 · TAKEOFF for flight or ORBIT for ascent';
+          } else if (s.landed && s.gearMode === 'PADS' && length(difference(s.position, runwayStart(this.planet).position)) < 0.1) {
+            Object.assign(s, createLandedState(this.planet));
+          }
         }
       }
       if (input.toggleWings || input.toggleAirbrake) {
@@ -1153,7 +1234,7 @@ export class FlightController {
           }
         }
       }
-      if (input.quickOrbitAssist && s.dockingPhase !== 'DOCKED') {
+      if (input.quickOrbitAssist && s.dockingPhase !== 'DOCKED' && s.takeoffStage !== 'ABORT') {
         s.orbitAssist = !s.orbitAssist;
         if (s.orbitAssist) {
           s.wingsDeployed = s.airbrakeDeployed = false;
@@ -1185,7 +1266,24 @@ export class FlightController {
           ? s.throttle
           : clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
       }
-      if (input.toggleAutoLand && s.dockingPhase === 'FREE') {
+      const wheelGround = s.landed && s.gearMode === 'WHEELS';
+      const runwayCommand = wheelGround && input.toggleAutoLand;
+      if (s.takeoffStage === 'ABORT') {
+        s.throttle = 0;
+      } else if (s.takeoffStage) {
+        const manual = input.retroBrake || input.vtolBoost || input.vtolDescend || s.gearMode !== 'WHEELS'
+          || input.toggleWings || input.toggleAirbrake || input.toggleHoverAssist || input.toggleGear
+          || input.setThrottle === 0 || input.throttleDelta < 0 || input.toggleAutoLand
+          || Math.abs(input.pitch) > 0.1 || Math.abs(input.roll) > 0.1 || Math.abs(input.yaw) > 0.1;
+        if (manual || (input.quickOrbitAssist && !s.orbitAssist)) {
+          this.cancelTakeoff(result);
+          if (!s.landed && input.setThrottle !== null) s.throttle = clamp(input.setThrottle);
+        }
+      } else if (wheelGround && !input.vtolBoost && !input.retroBrake
+        && (runwayCommand || s.orbitAssist || s.throttle >= 0.95)) {
+        this.startTakeoff(result);
+      }
+      if (input.toggleAutoLand && !runwayCommand && s.dockingPhase === 'FREE') {
         if (!this.planet.landable) result.statusEvent = 'Auto-land unavailable on gas giants';
         else if (s.landed) result.statusEvent = 'Auto-land unavailable while landed';
         else {
@@ -1229,7 +1327,7 @@ export class FlightController {
       }
       const pilotOrbitOverride =
         pilotOverride || input.vtolDescend || Math.abs(input.pitch) > 0.35 || Math.abs(input.yaw) > 0.35;
-      if (s.orbitAssist && pilotOrbitOverride) {
+      if (s.orbitAssist && pilotOrbitOverride && !s.takeoffStage) {
         s.orbitAssist = false;
         s.orbitStage = null;
         s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
@@ -1294,7 +1392,20 @@ export class FlightController {
       s.throttle = 0;
       result.statusEvent = 'Orbit maneuver stopped — fuel depleted';
     }
-    const orbitGuid = s.orbitAssist ? orbitGuidance(s, p, radial, r) : null;
+    if (s.takeoffStage === 'CLIMB' && r - runwayFrame(p).radius - S.GEAR_HEIGHT > 60) {
+      s.takeoffStage = null;
+      s.gearDeployed = false;
+      if (s.orbitAssist) {
+        s.wingsDeployed = false;
+        s.orbitStage = 'GRAVITY_TURN';
+      } else {
+        result.statusEvent = 'Positive climb · Gear up · You have control';
+      }
+    }
+    const departing = s.takeoffStage && s.takeoffStage !== 'ABORT';
+    const rho = density(p, r - p.radius);
+    const departureTarget = departing ? takeoffGuidance(s, p, radial, g, rho) : null;
+    const orbitGuid = s.orbitAssist && !departing ? orbitGuidance(s, p, radial, r) : null;
     if (orbitGuid) {
       if (orbitGuid.done) {
         s.orbitAssist = false;
@@ -1325,10 +1436,10 @@ export class FlightController {
     const autoTarget =
       maneuverTarget ??
       docking?.target ??
+      departureTarget ??
       orbitGuid?.targetOrientation ??
       guidance?.targetOrientation ??
       undefined;
-    const rho = density(p, r - p.radius);
     if (!rho) {
       s.wingsDeployed = s.airbrakeDeployed = false;
     } else if (guidance && guidance.stage !== 'DEORBIT') {
@@ -1367,7 +1478,9 @@ export class FlightController {
       s.subEngineThrottle = clamp(length(docking.thrust) / (S.MAIN_ENGINE_ACCEL * 1.4));
       s.retroBrake = localFwd < -2;
     }
-    const lifting = dot(thrust, radial) > g;
+    const rotating = s.takeoffStage === 'ROTATE';
+    const groundForce = departing && s.landed ? add(thrust, aerodynamicForce(s.velocity, rho, s).force) : thrust;
+    const lifting = dot(groundForce, radial) > g && s.takeoffStage !== 'ROLL' && s.takeoffStage !== 'ABORT';
     const speed = length(s.velocity);
     // Pronounced atmospheric reentry heating across upper/mid entry speeds (> 220 m/s)
     const heat = rho > 0 && speed > 220
@@ -1375,8 +1488,13 @@ export class FlightController {
       : 0;
     s.reentryHeat += (heat - s.reentryHeat) * (1 - Math.exp(-dt * 2.2));
     if (s.landed && !lifting) {
-      if (s.gearMode === 'WHEELS') this.rollOnWheels(dt, radial, input.retroBrake);
+      if (s.gearMode === 'WHEELS') this.rollOnWheels(dt, radial, input.retroBrake, groundForce);
       return;
+    }
+    if (s.landed && rotating) {
+      s.takeoffStage = 'CLIMB';
+      // Keep the vertical velocity gained by rotating around the rear wheels.
+      s.velocity = add(s.velocity, scale(radial, Math.max(0, s.angularVelocity.x) * S.REAR_AXLE));
     }
     s.landed = false;
     s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + Math.max(s.vtolThrottle, s.subEngineThrottle * 0.6)) * dt);
@@ -1433,16 +1551,22 @@ export class FlightController {
 
   /** Wheel rollout follows the local tangent. Low-speed taxi uses main
    * throttle and yaw, with friction brakes independent of reverse thrust. */
-  private rollOnWheels(dt: number, radial: Vec3, braking: boolean) {
+  private rollOnWheels(dt: number, radial: Vec3, braking: boolean, force: Vec3) {
     const s = this.ship;
     const nose = rotate(s.orientation, FORWARD);
     const forward = unit(difference(nose, scale(radial, dot(nose, radial))));
     const speed = dot(s.velocity, forward);
-    const drive = braking || !s.fuel ? 0 : s.throttle * 6 * clamp(1 - speed / 40);
+    const departing = s.takeoffStage === 'ROLL' || s.takeoffStage === 'ROTATE';
+    const stopping = braking || s.takeoffStage === 'ABORT';
+    const taxi = s.throttle * 6 * clamp(1 - speed / 40);
+    const drive = stopping || !s.fuel ? 0 : departing ? dot(force, forward) : taxi;
     const rolling = speed + drive * dt;
-    const decel = braking ? 12 : s.landingStage === 'ROLLOUT' ? 4.5 : 0.7;
+    const decel = stopping ? 12 : s.landingStage === 'ROLLOUT' ? 4.5 : 0.7;
     const next = Math.sign(rolling) * Math.max(0, Math.abs(rolling) - decel * dt);
-    if (!next) s.landingStage = null;
+    if (!next) {
+      s.landingStage = null;
+      if (s.takeoffStage === 'ABORT') s.takeoffStage = null;
+    }
     if (!next && !speed) return;
     const distance = (speed + next) * dt / 2;
     const newUp = unit(add(s.position, scale(forward, distance)));
@@ -1450,12 +1574,14 @@ export class FlightController {
     s.surfaceNormal = sampleSurfaceNormal(this.planet, newUp).normal;
     const tangent = unit(difference(forward, scale(s.surfaceNormal, dot(forward, s.surfaceNormal))));
     // Settle the front axle over the first two seconds of braking.
-    const pitch = s.landingStage === 'ROLLOUT' ? Math.max(0, Math.asin(clamp(dot(nose, radial))) - 0.065 * dt) : 0;
+    const currentPitch = Math.asin(clamp(dot(nose, radial)));
+    const pitch = departing ? currentPitch : s.landingStage === 'ROLLOUT' || stopping ? Math.max(0, currentPitch - 0.065 * dt) : 0;
     s.orientation = facing(add(scale(tangent, Math.cos(pitch)), scale(s.surfaceNormal, Math.sin(pitch))), s.surfaceNormal);
     s.position = scale(newUp, ground + clearance(s));
     s.velocity = scale(unit(difference(forward, scale(newUp, dot(newUp, forward)))), next);
     s.wheelAngle = (s.wheelAngle - distance / S.WHEEL_RADIUS) % (2 * Math.PI);
-    s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * drive / S.MAIN_ENGINE_ACCEL * dt);
+    const power = departing ? s.throttle : drive / S.MAIN_ENGINE_ACCEL;
+    s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * power * dt);
   }
 
   private contact(ground: number, result: StepResult) {
@@ -1489,6 +1615,7 @@ export class FlightController {
       s.velocity = s.gearMode === 'WHEELS' && Math.abs(roll) > 0.1 ? scale(tangent, roll) : zero();
       s.airbrakeDeployed = false;
       s.landed = true;
+      s.takeoffStage = null;
       s.dockingAssist = false;
       s.dockingPhase = 'FREE';
       this.touchdownBurst = 1;

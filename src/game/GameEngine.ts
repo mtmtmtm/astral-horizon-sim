@@ -353,7 +353,8 @@ export class GameEngine {
         this.sound.playUiClick();
         this.flight.resetToSurface();
         this.cameraInitialized = false;
-        this.showStatus('Returned to Launchpad Alpha');
+        this.showStatus(this.flight.getShipState().gearMode === 'WHEELS'
+          ? 'Runway 09 · Ready for takeoff' : 'Returned to Launchpad Alpha');
       },
       onToggleMute: () => {
         this.sound.unlock();
@@ -1022,7 +1023,7 @@ export class GameEngine {
 
     if (prevLanded && !ship.landed) {
       // Visceral liftoff rumble burst right as the ship breaks pad contact!
-      this.shakeImpulse = Math.max(this.shakeImpulse, 0.72);
+      this.shakeImpulse = Math.max(this.shakeImpulse, ship.takeoffStage === 'CLIMB' ? 0.12 : 0.72);
     }
     if (ship.gearDeployed !== prevGear) {
       this.sound.playGearToggle(ship.gearDeployed);
