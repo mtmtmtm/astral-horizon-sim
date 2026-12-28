@@ -82,7 +82,10 @@ export class InputManager {
   private modalOpen = false;
 
   /** Active pointers currently dragging/pinching the camera view. */
-  private readonly pointers = new Map<number, { x: number; y: number; type: string }>();
+  private readonly pointers = new Map<
+    number,
+    { x: number; y: number; startX: number; startY: number; type: string; rightBtn: boolean; dragging: boolean }
+  >();
   private orbitDx = 0;
   private orbitDy = 0;
   private zoomDelta = 0;
@@ -305,15 +308,23 @@ export class InputManager {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (this.modalOpen || isInteractiveUiTarget(e.target)) return;
-    // The right button picks manoeuvre and landing points; it must not nudge the camera
-    if (e.button === 2) return;
+    const rightBtn = e.button === 2;
     // Clear any stale mouse pointer so a missed mouseup can never lock out orbiting
     if (e.pointerType === 'mouse') {
       for (const [id, p] of this.pointers) {
         if (p.type === 'mouse') this.pointers.delete(id);
       }
     }
-    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    // Right button waits until dragged past 6px before moving camera so orbital right-click picks stay rock-steady
+    this.pointers.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+      type: e.pointerType,
+      rightBtn,
+      dragging: !rightBtn,
+    });
     this.cancelLongPress();
     if (e.pointerType === 'touch' && this.pointers.size === 1) this.armLongPress(e);
   };
@@ -353,6 +364,13 @@ export class InputManager {
     pointer.y = e.clientY;
 
     if (this.pointers.size === 1) {
+      if (!pointer.dragging) {
+        if (Math.hypot(e.clientX - pointer.startX, e.clientY - pointer.startY) >= 6) {
+          pointer.dragging = true;
+        } else {
+          return;
+        }
+      }
       this.orbitDx += e.clientX - x;
       this.orbitDy += e.clientY - y;
     } else if (this.pointers.size === 2) {

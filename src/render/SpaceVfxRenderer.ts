@@ -70,15 +70,28 @@ const RETICLE_EMERALD = 0x4be89a;
 const RETICLE_AMBER = 0xffba49;
 const RETICLE_CORAL = 0xff5a6e;
 
+// Match the scene's logarithmic depth even for nearby particles and shells.
+// The output chunks only transform color when drawing directly to the canvas.
+const VFX_OUTPUT = /* glsl */ `
+  #include <logdepthbuf_fragment>
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
 const NEBULA_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 varying vec3 vDir;
 void main() {
   vDir = normalize(position);
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const NEBULA_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 varying vec3 vDir;
 
@@ -126,7 +139,7 @@ void main() {
   float dustLane = smoothstep(0.38, 0.72, fbm(d * 7.5 + galN * 3.0));
   float clouds = smoothstep(0.40, 0.80, n * 0.62 + n2 * 0.38);
 
-  vec3 deep = vec3(0.012, 0.018, 0.045);
+  vec3 deep = vec3(0.002, 0.004, 0.009);
   vec3 sapphire = vec3(0.10, 0.28, 0.52);
   vec3 teal = vec3(0.08, 0.42, 0.46);
   vec3 magenta = vec3(0.46, 0.12, 0.42);
@@ -136,17 +149,18 @@ void main() {
   vec3 outer = mix(sapphire, teal, n2);
   outer = mix(outer, mix(magenta, violet, n), smoothstep(-0.15, 0.55, n3));
   vec3 col = deep;
-  col += outer * clouds * (0.22 + band * 0.55);
-  col += mix(teal, magenta, n) * band * 0.28;
-  col += gold * coreBand * (0.55 + 0.45 * max(along, 0.0)) * (0.65 + 0.35 * n);
+  col += outer * clouds * (0.065 + band * 0.16);
+  col += mix(teal, magenta, n) * band * 0.065;
+  col += gold * coreBand * (0.07 + 0.085 * max(along, 0.0)) * (0.65 + 0.35 * n);
   col *= 1.0 - dustLane * band * 0.62;
-  col += vec3(0.04, 0.07, 0.12) * n2 * 0.35;
+  col += vec3(0.04, 0.07, 0.12) * n2 * 0.07;
 
   gl_FragColor = vec4(col, 1.0);
-}
-`;
+` + VFX_OUTPUT;
 
 const STAR_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 attribute float aSize;
 attribute float aPhase;
 attribute float aHero;
@@ -163,13 +177,15 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   float dist = max(1.0, -mvPosition.z);
   float px = aSize * uScale / dist;
-  if (aHero > 0.5) px *= 4.2;
+  if (aHero > 0.5) px *= 3.2;
   gl_PointSize = clamp(px, 1.0, 48.0);
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const STAR_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 varying vec3 vColor;
 varying float vTwinkle;
 varying float vHero;
@@ -185,54 +201,49 @@ void main() {
     float hy = exp(-abs(p.y) * 22.0) * exp(-p.x * p.x * 2.8);
     spike = (hx + hy) * 0.85;
   }
-  float lum = (core * 1.55 + halo + spike) * vTwinkle;
+  float lum = (core * 0.92 + halo * 0.55 + spike * 0.55) * vTwinkle;
   vec3 col = vColor * lum;
   if (vHero > 0.5) col += vec3(1.15, 1.12, 1.05) * core * 0.55;
   float alpha = clamp(lum, 0.0, 1.0);
   if (alpha < 0.02) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
-const SUN_VERT = /* glsl */ `
+const UV_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 varying vec2 vUv;
 void main() {
   vUv = uv;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const SUN_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uColor;
 varying vec2 vUv;
 void main() {
   vec2 p = vUv * 2.0 - 1.0;
-  p.x *= 0.42;
+  p.x *= 2.35; // Undo the wide flare quad's aspect ratio for a circular disc.
   float r = length(p);
-  float disc = smoothstep(0.20, 0.07, r);
-  float corona = exp(-r * 3.2) * 0.95;
-  float glow = exp(-r * 1.25) * 0.42;
+  float disc = 1.0 - smoothstep(0.16, 0.21, r);
+  float corona = exp(-r * 4.8) * 0.58;
+  float glow = exp(-r * 2.6) * 0.18;
   vec2 q = vUv * 2.0 - 1.0;
   float streak = exp(-abs(q.y) * 28.0) * exp(-abs(q.x) * 1.15);
   float streakCore = exp(-abs(q.y) * 70.0) * exp(-abs(q.x) * 0.85);
   vec3 streakCol = mix(vec3(0.35, 0.85, 1.15), vec3(1.25, 0.92, 0.55), 0.45 + 0.55 * (1.0 - abs(q.x)));
   vec3 col = uColor * (disc * 2.4 + corona * 1.15) + vec3(1.15, 1.02, 0.82) * glow;
-  col += streakCol * (streak * 1.35 + streakCore * 1.8);
-  float alpha = clamp(disc + corona + glow + streak * 0.85 + streakCore, 0.0, 1.0);
+  col += streakCol * (streak * 0.21 + streakCore * 0.46);
+  float alpha = clamp(disc + corona + glow + streak * 0.28 + streakCore * 0.35, 0.0, 1.0);
   if (alpha < 0.008) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
-
-const WARP_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
+` + VFX_OUTPUT;
 
 const WARP_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uIntensity;
 uniform float uTime;
 varying vec2 vUv;
@@ -240,18 +251,19 @@ void main() {
   vec2 p = vUv * 2.0 - 1.0;
   float r = length(p);
   float pulse = 0.82 + 0.18 * sin(uTime * 9.0);
-  float core = exp(-r * r * 7.2);
-  float ring = exp(-pow((r - 0.26) * 7.0, 2.0));
+  float core = exp(-r * r * 32.0);
+  float ring = exp(-pow(abs(r - 0.26) * 13.0, 2.0));
   float flash = exp(-r * r * 2.4) * pulse;
-  vec3 col = vec3(1.35, 1.45, 1.55) * core * 2.1
-    + vec3(0.35, 0.95, 1.35) * ring * 1.4
-    + vec3(0.55, 1.15, 1.45) * flash * 1.6;
-  float alpha = (core * 0.95 + ring * 0.45 + flash * 0.55) * uIntensity;
+  vec3 col = vec3(0.95, 1.55, 2.2) * core * 1.25
+    + vec3(0.35, 0.95, 1.35) * ring * 0.52
+    + vec3(0.25, 0.58, 1.0) * flash * 0.28;
+  float alpha = min(1.0, core + ring * 0.35 + flash * 0.22) * uIntensity;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const PLUME_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 attribute float aSize;
 attribute float aAlpha;
 uniform float uScale;
@@ -261,10 +273,12 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   gl_PointSize = clamp(aSize * uScale / max(0.4, -mvPosition.z), 3.0, 420.0);
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const PLUME_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uColor;
 uniform sampler2D uMap;
 varying float vAlpha;
@@ -278,10 +292,11 @@ void main() {
   if (a < 0.01) discard;
   vec3 col = uColor * (0.78 + 0.34 * tex.r);
   gl_FragColor = vec4(col, a);
-}
-`;
+` + VFX_OUTPUT;
 
 const SPARK_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 attribute float aSize;
 attribute float aAlpha;
 uniform float uScale;
@@ -291,10 +306,12 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   gl_PointSize = clamp(aSize * uScale / max(0.4, -mvPosition.z), 1.5, 48.0);
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const SPARK_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 varying float vAlpha;
 void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
@@ -306,8 +323,7 @@ void main() {
   if (a < 0.02) discard;
   vec3 col = mix(vec3(1.35, 0.72, 0.28), vec3(1.45, 1.28, 0.92), core);
   gl_FragColor = vec4(col, a);
-}
-`;
+` + VFX_OUTPUT;
 
 const PLASMA_NOISE = /* glsl */ `
 float hash(vec3 p) {
@@ -340,7 +356,9 @@ float fbm(vec3 p) {
 }
 `;
 
-const BOW_SHOCK_VERT = /* glsl */ `
+const FLOW_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 varying vec2 vUv;
 varying vec3 vNormal;
 varying vec3 vView;
@@ -350,10 +368,12 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   vView = -mvPosition.xyz;
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const BOW_SHOCK_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 uniform float uHeat;
 varying vec2 vUv;
@@ -367,11 +387,11 @@ void main() {
   float n = fbm(flow);
   float n2 = fbm(flow * 2.35 + vec3(3.1, -uTime * 1.8, 1.7));
   float turb = n * 0.62 + n2 * 0.38;
-  float stag = exp(-t * t * 22.0);
+  float stag = exp(-t * t * 65.0);
   float shear = smoothstep(0.12, 0.95, t);
   float flicker = 0.78 + 0.22 * sin(uTime * 19.0 + n * 14.0 + ang * 3.0);
 
-  vec3 whiteGold = vec3(2.72, 2.38, 1.78);
+  vec3 whiteGold = vec3(2.5, 1.38, 0.48);
   vec3 amber = vec3(2.28, 1.05, 0.22);
   vec3 orange = vec3(1.95, 0.46, 0.08);
   vec3 crimson = vec3(1.62, 0.14, 0.42);
@@ -386,34 +406,25 @@ void main() {
 
   vec3 nrm = normalize(vNormal);
   vec3 view = normalize(vView);
-  float fres = pow(1.0 - abs(dot(nrm, view)), 1.55);
+  float fres = pow(max(0.0, 1.0 - abs(dot(nrm, view))), 1.55);
   col += mix(amber, violet, t) * fres * (0.7 + 0.55 * uHeat);
   col += whiteGold * fres * stag * 0.65;
 
   float heat = pow(max(uHeat, 0.0), 0.52);
   float body = 0.18 + stag * 0.82 + shear * (0.28 + 0.42 * turb) + fres * 0.38;
-  float alpha = heat * flicker * body * (0.55 + 0.45 * (1.0 - smoothstep(0.68, 1.0, t)));
+  float alpha = heat * flicker * body * (1.0 - smoothstep(0.65, 1.0, t));
   alpha = clamp(alpha, 0.0, 1.0);
   if (alpha < 0.012) discard;
-  vec3 hdr = col * (0.72 + heat * 1.45);
-  gl_FragColor = vec4(hdr, alpha);
-}
-`;
-
-const WAKE_VERT = /* glsl */ `
-varying vec2 vUv;
-varying vec3 vNormal;
-varying vec3 vView;
-void main() {
-  vUv = uv;
-  vNormal = normalize(normalMatrix * normal);
-  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-  vView = -mvPosition.xyz;
-  gl_Position = projectionMatrix * mvPosition;
-}
-`;
+  // Only the stagnation point should reach HDR. Fade the shell near the lens,
+  // especially when the cockpit sits inside it at high angles of attack.
+  float visibility = smoothstep(1.0, 9.0, length(vView));
+  visibility *= mix(smoothstep(0.0, 0.12, t), 1.0, smoothstep(5.0, 10.0, length(vView)));
+  vec3 hdr = col * (0.18 + heat * 0.22);
+  gl_FragColor = vec4(hdr, alpha * visibility);
+` + VFX_OUTPUT;
 
 const WAKE_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 uniform float uHeat;
 varying vec2 vUv;
@@ -439,27 +450,22 @@ void main() {
   col *= 0.68 + 0.7 * turb;
   col += gold * (1.0 - along) * (0.55 + 0.45 * n2);
 
-  float fres = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 1.35);
+  float fres = pow(max(0.0, 1.0 - abs(dot(normalize(vNormal), normalize(vView)))), 1.35);
   col += mix(orange, magenta, along) * fres * 0.7;
 
   float heat = pow(max(uHeat, 0.0), 0.55);
-  float fade = (1.0 - along) * (1.0 - along * 0.35);
+  float fade = smoothstep(0.0, 0.09, along) * (1.0 - along) * (1.0 - along * 0.35);
   float alpha = heat * flicker * fade * (0.28 + 0.62 * turb + fres * 0.22);
   alpha = clamp(alpha, 0.0, 1.0);
   if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col * (0.78 + heat * 1.35), alpha);
-}
-`;
-
-const PULSE_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
+  // Two nested wakes, each visible from both sides, can cross the chase camera.
+  float visibility = smoothstep(2.0, 16.0, length(vView));
+  float filaments = smoothstep(0.25, 0.75, turb + 0.18 * sin(ang * 13.0 + n2 * 6.0));
+  gl_FragColor = vec4(col * (0.06 + heat * 0.12), alpha * visibility * filaments);
+` + VFX_OUTPUT;
 
 const PULSE_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uColor;
 uniform float uTime;
 varying vec2 vUv;
@@ -467,29 +473,16 @@ void main() {
   vec2 p = vUv * 2.0 - 1.0;
   float r = length(p);
   float core = exp(-r * r * 8.0);
-  float ring = exp(-pow((r - 0.42) * 9.0, 2.0));
+  float ring = exp(-pow(abs(r - 0.42) * 9.0, 2.0));
   float pulse = 0.75 + 0.25 * sin(uTime * 6.0);
   vec3 col = uColor * (core * 1.8 + ring * 1.1) * pulse + vec3(1.2) * core * 0.45;
   float alpha = clamp((core + ring * 0.7) * pulse, 0.0, 1.0);
   if (alpha < 0.02) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
-
-const VAPOR_VERT = /* glsl */ `
-varying vec2 vUv;
-varying vec3 vNormal;
-varying vec3 vView;
-void main() {
-  vUv = uv;
-  vNormal = normalize(normalMatrix * normal);
-  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-  vView = -mvPosition.xyz;
-  gl_Position = projectionMatrix * mvPosition;
-}
-`;
+` + VFX_OUTPUT;
 
 const VAPOR_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 uniform float uIntensity;
 varying vec2 vUv;
@@ -505,20 +498,21 @@ void main() {
   float shimmer = n * 0.58 + n2 * 0.42;
   float radial = 0.55 + 0.45 * sin(ang * 9.0 + uTime * 7.5 + shimmer * 6.0);
   float rim = smoothstep(0.08, 0.42, t) * (1.0 - smoothstep(0.72, 1.0, t));
-  float disc = exp(-pow((t - 0.38) * 4.6, 2.0));
+  float disc = exp(-pow(abs(t - 0.38) * 4.6, 2.0));
   vec3 ice = vec3(1.35, 1.48, 1.62);
   vec3 white = vec3(1.55, 1.58, 1.62);
   vec3 col = mix(white, ice, shimmer) * (0.72 + 0.55 * radial);
-  float fres = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 1.45);
+  float fres = pow(max(0.0, 1.0 - abs(dot(normalize(vNormal), normalize(vView)))), 1.45);
   col += ice * fres * 0.55;
   float alpha = uIntensity * (0.18 + disc * 0.72 + rim * 0.38 + fres * 0.22) * (0.55 + 0.45 * shimmer);
-  alpha = clamp(alpha, 0.0, 0.88);
+  alpha = min(alpha * 0.32, 0.32) * smoothstep(0.4, 4.5, length(vView));
   if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col * (0.85 + uIntensity * 0.95), alpha);
-}
-`;
+  gl_FragColor = vec4(col * 0.44, alpha);
+` + VFX_OUTPUT;
 
 const CONTRAIL_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 attribute float aAge;
 varying float vAge;
 varying vec2 vUv;
@@ -526,10 +520,12 @@ void main() {
   vAge = aAge;
   vUv = uv;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const CONTRAIL_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 varying float vAge;
 varying vec2 vUv;
@@ -539,13 +535,14 @@ void main() {
   float fade = pow(max(0.0, 1.0 - vAge), 1.45);
   float silk = 0.78 + 0.22 * sin(vUv.y * 18.0 + uTime * 2.4);
   vec3 col = mix(vec3(0.72, 0.95, 1.12), vec3(1.18, 1.22, 1.28), body);
-  float alpha = fade * body * silk * 0.62;
+  float alpha = fade * body * silk * 0.26;
   if (alpha < 0.012) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const SKY_BODY_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 varying vec3 vNormal;
 varying vec3 vView;
 void main() {
@@ -553,10 +550,12 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   vView = -mvPosition.xyz;
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const SKY_BODY_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uAlbedo;
 uniform vec3 uAtmo;
 uniform vec3 uSunDir;
@@ -575,16 +574,16 @@ void main() {
   float continents = fbm(n * 3.4 + vec3(uSeed));
   float grain = fbm(n * 11.0 - vec3(uSeed * 0.37, uTime * 0.01, 0.0));
   vec3 albedo = uAlbedo * (0.78 + 0.28 * continents + 0.12 * grain);
-  vec3 night = albedo * vec3(0.10, 0.14, 0.22) + vec3(0.03, 0.045, 0.08);
-  vec3 col = mix(night, albedo * (0.16 + 1.05 * wrap), day);
-  float fres = pow(1.0 - abs(dot(n, view)), 2.15);
-  col += uAtmo * fres * (0.22 + 0.78 * day) * (0.35 + 0.65 * uHasAtmo);
+  vec3 night = albedo * vec3(0.04, 0.065, 0.12) + vec3(0.006, 0.009, 0.018);
+  vec3 col = mix(night, albedo * (0.09 + 0.75 * wrap), day);
+  float fres = pow(max(0.0, 1.0 - abs(dot(n, view))), 2.15);
+  col += uAtmo * fres * (0.08 + 0.36 * day) * (0.35 + 0.65 * uHasAtmo);
   col += vec3(0.55, 0.72, 1.05) * fres * 0.08;
   gl_FragColor = vec4(col, 1.0);
-}
-`;
+` + VFX_OUTPUT;
 
 const SKY_GLOW_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uAtmo;
 uniform vec3 uSunDir;
 varying vec3 vNormal;
@@ -592,15 +591,15 @@ varying vec3 vView;
 void main() {
   vec3 n = normalize(vNormal);
   vec3 view = normalize(vView);
-  float fres = pow(1.0 - abs(dot(n, view)), 1.65);
+  float fres = pow(max(0.0, 1.0 - abs(dot(n, view))), 1.65);
   float lit = 0.35 + 0.65 * smoothstep(-0.2, 0.45, dot(n, uSunDir));
-  float alpha = fres * 0.72 * lit;
+  float alpha = fres * 0.38 * lit;
   if (alpha < 0.012) discard;
   gl_FragColor = vec4(uAtmo * (0.85 + 0.55 * lit), alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const SKY_RING_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uRingColor;
 uniform vec3 uSunDir;
 varying vec3 vNormal;
@@ -608,21 +607,13 @@ varying vec3 vView;
 void main() {
   vec3 n = normalize(vNormal);
   float lit = 0.28 + 0.72 * abs(dot(n, uSunDir));
-  float fres = pow(1.0 - abs(dot(n, normalize(vView))), 1.2);
+  float fres = pow(max(0.0, 1.0 - abs(dot(n, normalize(vView)))), 1.2);
   vec3 col = uRingColor * (0.35 + 0.85 * lit) + vec3(0.9, 0.86, 0.72) * fres * 0.25;
   gl_FragColor = vec4(col, 0.62);
-}
-`;
-
-const COMET_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
+` + VFX_OUTPUT;
 
 const COMET_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 uniform float uKind;
 varying vec2 vUv;
@@ -642,11 +633,11 @@ void main() {
   if (uKind < 0.5) alpha *= 0.92;
   else alpha *= 0.78;
   if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col * (1.15 + core * 0.85), clamp(alpha, 0.0, 1.0));
-}
-`;
+  gl_FragColor = vec4(col * (0.25 + core * 0.21), clamp(alpha, 0.0, 1.0));
+` + VFX_OUTPUT;
 
 const PULSAR_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 varying vec2 vUv;
 void main() {
@@ -656,29 +647,29 @@ void main() {
   float beam = exp(-pow(abs(p.x * cos(spin) + p.y * sin(spin)) * 14.0, 1.4));
   float core = exp(-r * r * 18.0);
   float halo = exp(-r * r * 4.2) * 0.55;
-  vec3 col = vec3(0.55, 0.85, 1.45) * (core * 2.2 + halo) + vec3(0.85, 0.55, 1.35) * beam * 1.4;
+  vec3 col = vec3(0.55, 0.85, 1.45) * (core * 1.45 + halo * 0.55) + vec3(0.85, 0.55, 1.35) * beam * 0.54;
   float alpha = clamp(core + halo + beam * 0.7, 0.0, 1.0);
   if (alpha < 0.02) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const JET_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 uniform vec3 uColor;
 varying vec2 vUv;
 void main() {
   float along = clamp(vUv.y, 0.0, 1.0);
   float radial = abs(vUv.x * 2.0 - 1.0);
-  float body = pow(1.0 - radial, 1.6) * (1.0 - along * 0.72);
+  float body = pow(max(0.0, 1.0 - radial), 1.6) * (1.0 - along * 0.72);
   float pulse = 0.78 + 0.22 * sin(uTime * 11.0 - along * 18.0);
-  float alpha = body * pulse * 0.85;
+  float alpha = body * pulse * 0.32;
   if (alpha < 0.015) discard;
   gl_FragColor = vec4(uColor * (1.1 + (1.0 - along) * 0.8), alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const CORONA_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform vec3 uColor;
 uniform float uTime;
 varying vec2 vUv;
@@ -687,17 +678,18 @@ void main() {
   float r = length(p);
   float ang = atan(p.y, p.x);
   float flare = 0.55 + 0.45 * sin(ang * 5.0 + uTime * 0.7) * sin(ang * 3.0 - uTime * 0.45);
-  float corona = exp(-r * 2.15) * (0.55 + 0.45 * flare);
-  float prominence = exp(-pow((r - 0.28) * 7.5, 2.0)) * (0.35 + 0.65 * max(0.0, sin(ang * 4.0 + uTime)));
-  float halo = exp(-r * 1.05) * 0.38;
-  vec3 col = uColor * (corona * 1.35 + prominence * 1.6) + vec3(1.2, 0.85, 0.45) * halo;
+  float corona = exp(-r * 4.35) * (0.55 + 0.45 * flare);
+  float prominence = exp(-pow(abs(r - 0.19) * 16.0, 2.0)) * (0.35 + 0.65 * max(0.0, sin(ang * 4.0 + uTime)));
+  float halo = exp(-r * 2.8) * 0.14;
+  vec3 col = uColor * (corona * 0.48 + prominence * 0.38) + vec3(1.2, 0.85, 0.45) * halo;
   float alpha = clamp(corona + prominence * 0.8 + halo, 0.0, 1.0);
   if (alpha < 0.01) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const BELT_VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 attribute float aSize;
 attribute float aPhase;
 uniform float uTime;
@@ -709,10 +701,12 @@ void main() {
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   gl_PointSize = clamp(aSize * uScale * tw / max(1.0, -mvPosition.z), 1.0, 18.0);
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
 }
 `;
 
 const BELT_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 varying float vGlint;
 void main() {
   vec2 p = gl_PointCoord * 2.0 - 1.0;
@@ -720,13 +714,13 @@ void main() {
   if (r > 1.0) discard;
   float core = exp(-r * r * 8.5);
   vec3 col = mix(vec3(0.72, 0.62, 0.48), vec3(1.25, 1.18, 0.95), core) * vGlint;
-  float alpha = core * vGlint;
+  float alpha = core * vGlint * 0.65;
   if (alpha < 0.03) discard;
   gl_FragColor = vec4(col, alpha);
-}
-`;
+` + VFX_OUTPUT;
 
 const LZ_BEAM_FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime;
 varying vec2 vUv;
 void main() {
@@ -736,9 +730,8 @@ void main() {
   vec3 col = mix(vec3(0.35, 1.25, 0.72), vec3(1.25, 0.95, 0.38), along * 0.55);
   float alpha = fade * pulse * 0.62;
   if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col * (1.15 + core * 0.55), alpha);
-}
-`;
+  gl_FragColor = vec4(col, alpha);
+` + VFX_OUTPUT;
 
 function hashString(s: string): number {
   let h = 2166136261;
@@ -1233,7 +1226,7 @@ export class SpaceVfxRenderer {
     };
     const sunMat = new THREE.ShaderMaterial({
       uniforms: this.sunUniforms,
-      vertexShader: SUN_VERT,
+      vertexShader: UV_VERT,
       fragmentShader: SUN_FRAG,
       transparent: true,
       depthWrite: false,
@@ -1267,7 +1260,7 @@ export class SpaceVfxRenderer {
       new THREE.PlaneGeometry(1, 1),
       new THREE.ShaderMaterial({
         uniforms: this.orbitPulseUniforms,
-        vertexShader: PULSE_VERT,
+        vertexShader: UV_VERT,
         fragmentShader: PULSE_FRAG,
         transparent: true,
         depthWrite: false,
@@ -1358,7 +1351,7 @@ export class SpaceVfxRenderer {
     this.warpUniforms = { uIntensity: { value: 0 }, uTime: { value: 0 } };
     const warpMat = new THREE.ShaderMaterial({
       uniforms: this.warpUniforms,
-      vertexShader: WARP_VERT,
+      vertexShader: UV_VERT,
       fragmentShader: WARP_FRAG,
       transparent: true,
       depthWrite: false,
@@ -1673,7 +1666,7 @@ export class SpaceVfxRenderer {
       makeBowShockGeometry(),
       new THREE.ShaderMaterial({
         uniforms: this.bowShockUniforms,
-        vertexShader: BOW_SHOCK_VERT,
+        vertexShader: FLOW_VERT,
         fragmentShader: BOW_SHOCK_FRAG,
         transparent: true,
         depthWrite: false,
@@ -1695,7 +1688,7 @@ export class SpaceVfxRenderer {
     };
     const wakeMat = new THREE.ShaderMaterial({
       uniforms: this.wakeUniforms,
-      vertexShader: WAKE_VERT,
+      vertexShader: FLOW_VERT,
       fragmentShader: WAKE_FRAG,
       transparent: true,
       depthWrite: false,
@@ -1704,7 +1697,7 @@ export class SpaceVfxRenderer {
     });
     const wakeCoreMat = new THREE.ShaderMaterial({
       uniforms: this.wakeCoreUniforms,
-      vertexShader: WAKE_VERT,
+      vertexShader: FLOW_VERT,
       fragmentShader: WAKE_FRAG,
       transparent: true,
       depthWrite: false,
@@ -1755,7 +1748,7 @@ export class SpaceVfxRenderer {
         opacity: 0,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
-        depthTest: false,
+        depthTest: true,
       })
     );
     this.reentrySparks.frustumCulled = false;
@@ -1772,12 +1765,12 @@ export class SpaceVfxRenderer {
       makeVaporConeGeometry(),
       new THREE.ShaderMaterial({
         uniforms: this.vaporUniforms,
-        vertexShader: VAPOR_VERT,
+        vertexShader: FLOW_VERT,
         fragmentShader: VAPOR_FRAG,
         transparent: true,
         depthWrite: false,
         side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
+        blending: THREE.NormalBlending,
       })
     );
     this.vaporCone.frustumCulled = false;
@@ -1836,7 +1829,7 @@ export class SpaceVfxRenderer {
       new THREE.PlaneGeometry(1, 1),
       new THREE.ShaderMaterial({
         uniforms: this.coronaUniforms,
-        vertexShader: SUN_VERT,
+        vertexShader: UV_VERT,
         fragmentShader: CORONA_FRAG,
         transparent: true,
         depthWrite: false,
@@ -1906,7 +1899,7 @@ export class SpaceVfxRenderer {
       new THREE.CylinderGeometry(1, 1.35, 1, 20, 1, true),
       new THREE.ShaderMaterial({
         uniforms: this.lzBeamUniforms,
-        vertexShader: COMET_VERT,
+        vertexShader: UV_VERT,
         fragmentShader: LZ_BEAM_FRAG,
         transparent: true,
         depthWrite: false,
@@ -1980,12 +1973,13 @@ export class SpaceVfxRenderer {
       sun.z * SUN_DISTANCE - cameraWorldPos.z
     );
     const sunDist = this.sunSprite.position.length();
-    const sunScale = Math.max(1_200_000, sunDist * 0.085);
+    const sunScale = sunDist * 0.085;
     this.sunSprite.scale.set(sunScale * 2.35, sunScale, 1);
     this.sunSprite.lookAt(0, 0, 0);
+    this.sunSprite.visible = jump.tunnelIntensity <= 0.01;
     if (this.coronaMesh && this.coronaUniforms) {
       this.coronaMesh.position.copy(this.sunSprite.position);
-      this.coronaMesh.scale.set(sunScale * 4.4, sunScale * 3.6, 1);
+      this.coronaMesh.scale.set(sunScale * 2.6, sunScale * 2.6, 1);
       this.coronaMesh.lookAt(0, 0, 0);
       this.coronaUniforms.uTime.value = elapsedTime;
       this.coronaMesh.visible = jump.tunnelIntensity <= 0.01;
@@ -2115,11 +2109,13 @@ export class SpaceVfxRenderer {
     const pz = az + (bz - az) * t;
     this.orbitPulse.position.set(px, py, pz);
     const dist = Math.hypot(px, py, pz);
-    const pulseScale = THREE.MathUtils.clamp(dist * 0.028, 8, dist * 0.08);
+    // A fixed minimum in metres can put a screen-sized additive quad inside
+    // the cockpit. Keep the projected area of path markers distance-independent.
+    const pulseScale = dist * 0.028;
     this.orbitPulse.scale.set(pulseScale, pulseScale, 1);
     this.orbitPulse.lookAt(0, 0, 0);
     this.orbitPulseUniforms.uTime.value = elapsedTime;
-    this.orbitPulse.visible = true;
+    this.orbitPulse.visible = dist > 0.2;
 
     void cameraMode;
     this.placeMarker(this.apSprite, orbitPath.apoapsisPoint, cameraWorldPos, !ship.landed);
@@ -2136,7 +2132,7 @@ export class SpaceVfxRenderer {
     const z = point.z - cameraWorldPos.z;
     sprite.position.set(x, y, z);
     const dist = Math.hypot(x, y, z);
-    const scale = THREE.MathUtils.clamp(dist * 0.048, 12, dist * 0.08);
+    const scale = dist * 0.048;
     sprite.scale.set(scale, scale, 1);
     sprite.visible = true;
   }
@@ -2158,7 +2154,7 @@ export class SpaceVfxRenderer {
     this.chargeFilaments.visible = charging;
     for (const ring of this.chargeRings) ring.visible = charging;
     const streakMat = this.streaks.material as THREE.LineBasicMaterial;
-    streakMat.opacity = intensity * 0.95;
+    streakMat.opacity = intensity * 0.47;
     this.warpUniforms.uIntensity.value = intensity;
     this.warpUniforms.uTime.value = elapsedTime;
 
@@ -2211,7 +2207,7 @@ export class SpaceVfxRenderer {
       originY + this.tmpForward.y * 18,
       originZ + this.tmpForward.z * 18
     );
-    const coreScale = 12 + intensity * 28;
+    const coreScale = 10 + intensity * 16;
     this.warpCore.scale.set(coreScale, coreScale, 1);
     this.warpCore.lookAt(0, 0, 0);
 
@@ -2425,7 +2421,7 @@ export class SpaceVfxRenderer {
       this.orientFlush(this.impactRing, impact.x / ilen, impact.y / ilen, impact.z / ilen);
       const dist = Math.hypot(ix, iy, iz);
       const pulse = 0.9 + 0.12 * Math.sin(elapsedTime * 5.6);
-      const scale = THREE.MathUtils.clamp(dist * 0.034, 10, dist * 0.08) * pulse;
+      const scale = dist * 0.034 * pulse;
       this.impactRing.scale.setScalar(scale);
       this.impactRingMat.opacity = 0.62 + 0.28 * pulse;
       this.impactInnerMat.opacity = 0.5 + 0.3 * pulse;
@@ -2442,7 +2438,7 @@ export class SpaceVfxRenderer {
     const az = entry.z - cameraWorldPos.z;
     this.atmoMarker.position.set(ax, ay, az);
     const dist = Math.hypot(ax, ay, az);
-    const scale = THREE.MathUtils.clamp(dist * 0.03, 9, dist * 0.08);
+    const scale = dist * 0.03;
     this.atmoMarker.scale.setScalar(scale);
     this.atmoMarker.lookAt(0, 0, 0);
     this.atmoSprite.position.set(0, -1.55, 0);
@@ -2504,9 +2500,9 @@ export class SpaceVfxRenderer {
     const dustR = mid[0] * 0.78 + 0.22;
     const dustG = mid[1] * 0.78 + 0.18;
     const dustB = mid[2] * 0.78 + 0.14;
-    const steamR = 1.12;
-    const steamG = 1.08;
-    const steamB = 1.02;
+    const steamR = 0.42;
+    const steamG = 0.48;
+    const steamB = 0.54;
     this.plumeUniforms.uColor.value.setRGB(
       THREE.MathUtils.lerp(dustR, steamR, padBlend),
       THREE.MathUtils.lerp(dustG, steamG, padBlend),
@@ -2538,7 +2534,7 @@ export class SpaceVfxRenderer {
       this.plumePositions[i * 3 + 1] = gy + ty * radius + this.tmpNormal.y * height;
       this.plumePositions[i * 3 + 2] = gz + tz * radius + this.tmpNormal.z * height;
       this.plumeSizes[i] = diameter * (0.85 + life * 0.35);
-      this.plumeAlphas[i] = (1 - life) * (1 - life * 0.25) * fade * (0.28 + intensity * 0.58);
+      this.plumeAlphas[i] = (1 - life) * (1 - life * 0.25) * fade * (0.18 + intensity * 0.34);
     }
     (this.plumeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
@@ -2568,7 +2564,7 @@ export class SpaceVfxRenderer {
     this.orientFlush(this.groundWash, this.tmpNormal.x, this.tmpNormal.y, this.tmpNormal.z);
     const washScale = 1.6 + intensity * 4.6 + padBlend * 1.4;
     this.groundWash.scale.setScalar(washScale);
-    this.groundWashMat.opacity = fade * (0.28 + intensity * 0.46);
+    this.groundWashMat.opacity = fade * (0.05 + intensity * 0.15);
   }
 
   private hideReentry(): void {
@@ -2645,7 +2641,7 @@ export class SpaceVfxRenderer {
       this.reentryFlow.y * (3.4 + heat * 1.6),
       this.reentryFlow.z * (3.4 + heat * 1.6)
     );
-    this.reentryLight.intensity = 28 * heat;
+    this.reentryLight.intensity = 9 * heat;
     this.reentryLight.distance = 48 + heat * 36;
 
     const sparkOn = heat > REENTRY_SPARK_ON;
@@ -2656,7 +2652,7 @@ export class SpaceVfxRenderer {
       return;
     }
 
-    sparkMat.opacity = THREE.MathUtils.clamp(0.35 + heat * 0.7, 0.35, 1);
+    sparkMat.opacity = 0.18 + heat * 0.34;
     this.tmpRight.set(this.reentryFlow.y, -this.reentryFlow.x, 0);
     if (this.tmpRight.lengthSq() < 1e-6) this.tmpRight.set(1, 0, 0);
     this.tmpRight.normalize();
@@ -3066,6 +3062,8 @@ export class SpaceVfxRenderer {
   }
 
   private buildPhenomena(planet: PlanetDef, system: StarSystemDef): void {
+    // Anchor crossed quads at their source before scaling to astronomical lengths.
+    const rayGeometry = () => new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0);
     const rng = mulberry32(hashString(system.id) ^ (planet.seed >>> 0));
 
     this.cometUniforms = { uTime: { value: 0 }, uKind: { value: 0 } };
@@ -3074,7 +3072,7 @@ export class SpaceVfxRenderer {
     const cometMat = (uniforms: Record<string, THREE.IUniform>) =>
       new THREE.ShaderMaterial({
         uniforms,
-        vertexShader: COMET_VERT,
+        vertexShader: UV_VERT,
         fragmentShader: COMET_FRAG,
         transparent: true,
         depthWrite: false,
@@ -3086,25 +3084,21 @@ export class SpaceVfxRenderer {
     const coma = new THREE.Mesh(
       new THREE.SphereGeometry(1, 20, 14),
       new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.35, 1.42, 1.55),
+        color: new THREE.Color(0.82, 1.02, 1.25),
         transparent: true,
         opacity: 0.92,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       })
     );
-    const ion = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(ionUniforms));
-    const ionCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(ionUniforms));
-    const dust = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(dustUniforms));
-    const dustCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(dustUniforms));
-    ion.position.set(0, 0.5, 0);
-    ionCross.position.set(0, 0.5, 0);
+    const ion = new THREE.Mesh(rayGeometry(), cometMat(ionUniforms));
+    const ionCross = new THREE.Mesh(rayGeometry(), cometMat(ionUniforms));
+    const dust = new THREE.Mesh(rayGeometry(), cometMat(dustUniforms));
+    const dustCross = new THREE.Mesh(rayGeometry(), cometMat(dustUniforms));
     ionCross.rotation.y = Math.PI / 2;
-    dust.position.set(0.18, 0.42, 0);
     dust.rotation.z = 0.38;
-    dustCross.position.set(0.18, 0.42, 0);
     dustCross.rotation.z = 0.38;
-    dustCross.rotation.y = Math.PI / 2;
+    dustCross.rotateY(Math.PI / 2);
     this.cometGroup.add(coma, ion, ionCross, dust, dustCross);
     this.cometGroup.userData.comaScale = 180_000 + rng() * 90_000;
     this.cometGroup.userData.ionLen = 3_400_000 + rng() * 1_600_000;
@@ -3182,7 +3176,7 @@ export class SpaceVfxRenderer {
         new THREE.PlaneGeometry(1, 1),
         new THREE.ShaderMaterial({
           uniforms: this.pulsarUniforms,
-          vertexShader: PULSE_VERT,
+          vertexShader: UV_VERT,
           fragmentShader: PULSAR_FRAG,
           transparent: true,
           depthWrite: false,
@@ -3192,25 +3186,21 @@ export class SpaceVfxRenderer {
       const jetMat = (color: THREE.Color) =>
         new THREE.ShaderMaterial({
           uniforms: { uTime: this.pulsarUniforms!.uTime, uColor: { value: color } },
-          vertexShader: COMET_VERT,
+          vertexShader: UV_VERT,
           fragmentShader: JET_FRAG,
           transparent: true,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
           side: THREE.DoubleSide,
         });
-      const jetA = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
-      const jetACross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
-      const jetB = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
-      const jetBCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
-      jetA.position.y = 0.5;
-      jetACross.position.y = 0.5;
+      const jetA = new THREE.Mesh(rayGeometry(), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
+      const jetACross = new THREE.Mesh(rayGeometry(), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
+      const jetB = new THREE.Mesh(rayGeometry(), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
+      const jetBCross = new THREE.Mesh(rayGeometry(), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
       jetACross.rotation.y = Math.PI / 2;
-      jetB.position.y = -0.5;
       jetB.rotation.z = Math.PI;
-      jetBCross.position.y = -0.5;
       jetBCross.rotation.z = Math.PI;
-      jetBCross.rotation.y = Math.PI / 2;
+      jetBCross.rotateY(Math.PI / 2);
       this.pulsarGroup = new THREE.Group();
       this.pulsarGroup.frustumCulled = false;
       this.pulsarGroup.add(core, jetA, jetACross, jetB, jetBCross);
@@ -3344,7 +3334,7 @@ export class SpaceVfxRenderer {
     this.maneuverGroup.position.set(x, y, z);
     const dist = Math.hypot(x, y, z);
     const orbitalBoost = cameraMode === 'ORBITAL' ? 1.35 : 1;
-    const scale = THREE.MathUtils.clamp(dist * 0.042, 14, dist * 0.09) * orbitalBoost;
+    const scale = dist * 0.042 * orbitalBoost;
     this.maneuverGroup.scale.setScalar(scale);
     this.maneuverGroup.lookAt(0, 0, 0);
     this.maneuverSprite.position.set(0, -1.85, 0);
@@ -3391,7 +3381,7 @@ export class SpaceVfxRenderer {
     const pulse = 0.82 + 0.18 * Math.sin(elapsedTime * 5.8);
     const reticle = this.lzGroup.children[0];
     this.orientFlush(reticle, target.normal.x, target.normal.y, target.normal.z);
-    const reticleScale = THREE.MathUtils.clamp(dist * 0.028, 12, dist * 0.07) * pulse;
+    const reticleScale = dist * 0.028 * pulse;
     reticle.scale.setScalar(reticleScale);
     this.lzRingMat.opacity = 0.62 + 0.3 * pulse;
     this.lzInnerMat.opacity = 0.5 + 0.32 * pulse;
@@ -3402,7 +3392,7 @@ export class SpaceVfxRenderer {
     this.tmpQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.tmpNormal);
     this.lzBeam.quaternion.copy(this.tmpQuat);
     const beamH = Math.max(LZ_BEAM_HEIGHT, planet.radius * 0.12);
-    const beamR = THREE.MathUtils.clamp(dist * 0.012, 18, dist * 0.035);
+    const beamR = dist * 0.012;
     this.lzBeam.scale.set(beamR, beamH, beamR);
     this.lzBeam.position.set(
       this.tmpNormal.x * beamH * 0.5,

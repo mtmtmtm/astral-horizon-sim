@@ -435,7 +435,7 @@ const BEAM_FRAGMENT = /* glsl */ `
     float facing = clamp(abs(dot(normalize(vRadial), normalize(vToEye + 1e-5))), 0.0, 1.0);
     float fade = pow(clamp(1.0 - vT, 0.0, 1.0), 2.2) / (1.0 + 7.0 * vT);
     // Looking along the shaft both walls cover the view, so they have to thin out.
-    float a = pow(facing, 1.8) * fade * uPower * mix(1.0, 0.12, vEndOn * vEndOn);
+    float a = pow(facing, 1.8) * fade * uPower * mix(1.0, 0.04, vEndOn * vEndOn);
     gl_FragColor = vec4(uHot * a, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -445,7 +445,7 @@ const BEAM_FRAGMENT = /* glsl */ `
 /**
  * The planet's surface shaders do their own lighting and never see THREE lights. They can
  * spread these uniforms into their materials, include SHIP_SPOTLIGHT_GLSL and add
- * `albedo * shipSpotlight(vEyePos, n)` to be lit by the ship. Positions and directions are
+ * `albedo * shipSpotlight(vEyePos, n, daylight)` to be lit by the ship. Positions and directions are
  * in scene space (world axes, camera at the origin). ShipRenderer.update() keeps them current.
  */
 export const SHIP_SPOTLIGHT_UNIFORMS = {
@@ -459,7 +459,7 @@ export const SHIP_SPOTLIGHT_GLSL = /* glsl */ `
 uniform vec3 uShipSpotPos[2];
 uniform vec3 uShipSpotDir[2];
 uniform vec3 uShipSpotCone[2];
-vec3 shipSpotlight(vec3 p, vec3 n) {
+vec3 shipSpotlight(vec3 p, vec3 n, float daylight) {
   float sum = 0.0;
   for (int i = 0; i < 2; i++) {
     if (uShipSpotCone[i].z <= 0.0) continue;
@@ -471,11 +471,13 @@ vec3 shipSpotlight(vec3 p, vec3 n) {
     float range = d / 420.0;
     range *= range;
     // Eased falloff and grazing angles: flat ground stays readable from 5 m to 250 m.
-    float falloff = (1.0 - range * range) / (1.0 + pow(d / 110.0, 1.35));
+    float falloff = (1.0 - range * range) / (1.0 + pow(d / 90.0, 1.6));
     float ndl = dot(n, l);
     sum += uShipSpotCone[i].z * cone * falloff * smoothstep(-0.12, 0.1, ndl) * (0.3 + 0.7 * max(ndl, 0.0));
   }
-  return sum * vec3(1.0, 0.905, 0.73);
+  // Smoothly compress overlapping beams and let direct sunlight dominate by day.
+  float pool = sum / (1.0 + sum) * mix(1.0, 0.18, daylight);
+  return pool * vec3(1.0, 0.65, 0.36);
 }
 `;
 
@@ -540,7 +542,7 @@ const SHOCK_FRAGMENT = /* glsl */ `
     vec3 cool = vec3(1.2, 0.16, 0.05);
     vec3 col = mix(cool, mid, smoothstep(0.1, 0.6, front));
     col = mix(col, hot, smoothstep(0.65, 1.0, front) * (0.35 + 0.65 * uHeat) * (1.0 - uLayer * 0.6));
-    gl_FragColor = vec4(col * a * mix(1.0, 0.32, uLayer), 1.0);
+    gl_FragColor = vec4(col * a * mix(0.62, 0.18, uLayer), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -676,12 +678,12 @@ const BELLY_Y = -1.25;
 /** Headlamp pods on the prow of each mandible, mirrored to port. */
 const HEADLAMP: Triple = [1.5, 0.37, -6.98];
 /** Both beams, in ship axes. The headlamps share one light, centred between them. */
-const SPOT_COLOR = 0xfff4de;
+const SPOT_COLOR = 0xffe4bd;
 const SPOT_RANGE = 420;
 const SPOT_DECAY = 1.35;
 const SPOT_PENUMBRA = 0.55;
-const NOSE_SPOT = { pos: v3(0, 0.3, -7.3), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 2.9 };
-const BELLY_SPOT = { pos: v3(0, BELLY_Y - 0.3, -1), dir: v3(0, -0.993, -0.12), angle: 0.95, surfacePower: 1.6 };
+const NOSE_SPOT = { pos: v3(0, 0.3, -7.3), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 1.65 };
+const BELLY_SPOT = { pos: v3(0, BELLY_Y - 0.3, -1), dir: v3(0, -0.993, -0.12), angle: 0.95, surfacePower: 0.95 };
 /** The pilot's eye, where the cockpit group sits. */
 const COCKPIT_EYE = v3(0, 1.15, -1.9);
 
@@ -1038,8 +1040,8 @@ export class ShipRenderer {
     });
     const throat = 0.35 + drive * 1.7;
     this.throatMat.color.setRGB(0.28 * throat, 0.85 * throat, 1.1 * throat);
-    this.coilMat.emissiveIntensity = 0.8 + drive * 1.7;
-    this.engineLight.intensity = 1.2 + drive * 13 + jump * 22;
+    this.coilMat.emissiveIntensity = 0.52 + drive * 1.05;
+    this.engineLight.intensity = 0.85 + drive * 8 + jump * 9;
     this.engineLight.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.7);
   }
 
@@ -1082,9 +1084,9 @@ export class ShipRenderer {
     const throat = 0.1 + lit * (0.55 + power * 1.4);
     this.subThroatMat.color.setRGB(lerp(0.55, 1.6, retro) * throat, lerp(0.9, 0.85, retro) * throat, lerp(1.15, 0.45, retro) * throat);
     this.subCoilMat.emissive.setRGB(lerp(0.22, 1, retro), lerp(0.86, 0.56, retro), lerp(1, 0.16, retro));
-    this.subCoilMat.emissiveIntensity = 0.35 + lit * (0.9 + power * 1.6);
-    this.gimbalMat.emissiveIntensity = 1.5 + 0.3 * Math.sin(t * 2.1) + power * 1.2;
-    this.subLight.intensity = power * 20;
+    this.subCoilMat.emissiveIntensity = 0.25 + lit * (0.65 + power * 0.9);
+    this.gimbalMat.emissiveIntensity = 0.86 + 0.18 * Math.sin(t * 2.1) + power * 0.62;
+    this.subLight.intensity = power * 11;
     this.subLight.color.setRGB(lerp(0.35, 1, retro), lerp(0.72, 0.55, retro), lerp(1, 0.22, retro));
     // Outside the hull on whichever side the exhaust leaves
     this.subLight.position.set(0, -Math.sin(angle) * 2.6, 0.2 + Math.cos(angle) * 7.4);
@@ -1146,7 +1148,7 @@ export class ShipRenderer {
   /** Hatches open, the root tubes run out, the blanket boxes swing square, then the accordion draws out. */
   private updateSolarWings(progress: number, angle: number, t: number): void {
     const live = smoothstep(progress, 0.8, 1);
-    this.solarTrimMat.emissiveIntensity = live * (1.15 + 0.3 * Math.sin(t * 2.4));
+    this.solarTrimMat.emissiveIntensity = live * (0.75 + 0.2 * Math.sin(t * 2.4));
 
     // The wings only turn once the boxes are square, and are level again before they fold
     const tracking = smoothstep(progress, 0.56, 1);
@@ -1205,10 +1207,9 @@ export class ShipRenderer {
     const level = this.spotLevel;
     const on = level > 0;
 
-    // Enough for what the beams reach: bases a few metres off must not burn out to white,
-    // nor should a station alongside, while from high up the ground needs all there is.
-    const height = Math.max(0, ship.altitudeAGL);
-    const intensity = level * (height > 2_000 ? 620 : Math.min(2_800, 240 + 13 * height));
+    // PBR lamps only light nearby hardware. The surface shader handles long range.
+    // Ground clearance can be kilometres even when a station is metres away.
+    const intensity = level * 38;
     this.noseSpot.intensity = this.cockpitFloodlight.intensity = intensity;
     this.bellySpot.intensity = this.cockpitBellySpot.intensity = intensity * 0.6;
 
@@ -1219,14 +1220,14 @@ export class ShipRenderer {
       uShipSpotCone.value[i].set(Math.cos(spot.angle), Math.cos(spot.angle * (1 - SPOT_PENUMBRA)), spot.surfacePower * level);
     });
 
-    this.spotLensMat.color.setRGB(0.05 + 4.2 * level, 0.055 + 3.9 * level, 0.065 + 3.3 * level);
+    this.spotLensMat.color.setRGB(0.05 + 1.5 * level, 0.055 + 1.2 * level, 0.065 + 0.8 * level);
     for (const beam of this.spotBeams) {
       beam.mesh.visible = on;
       beam.power.value = beam.strength * level;
     }
     for (const halo of this.spotHalos) {
       halo.visible = on;
-      halo.material.opacity = 0.75 * level;
+      halo.material.opacity = 0.26 * level;
     }
   }
 
@@ -1235,14 +1236,14 @@ export class ShipRenderer {
     this.ringMembrane.visible = jump > 0.01;
     const breathe = 0.5 + 0.5 * Math.sin(t * 1.7);
     const surge = jump * (0.9 + 0.1 * Math.sin(t * (14 + jump * 30)));
-    this.ringHalo.material.opacity = 0.03 + breathe * 0.025 + surge * 0.4;
+    this.ringHalo.material.opacity = 0.03 + breathe * 0.025 + surge * 0.19;
     this.ringHalo.material.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.9);
     this.ringHalo.scale.setScalar(7 + jump * 9);
     this.ringCoilMat.emissive.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.6);
-    this.ringCoilMat.emissiveIntensity = 0.8 + surge * 6;
+    this.ringCoilMat.emissiveIntensity = 0.52 + surge * 2.4;
     const core = 0.9 + breathe * 0.7 + jump * 1.6;
     this.coreMat.color.setRGB(0.3 * core + jump * 0.6, 0.95 * core, 1.2 * core);
-    this.mats.vent.emissiveIntensity = 1.25 + breathe * 0.7 + jump * 1.6;
+    this.mats.vent.emissiveIntensity = 0.8 + breathe * 0.34 + jump * 0.85;
 
     this.dishYaw.rotation.y = Math.sin(t * 0.19) * 1.1 + Math.sin(t * 0.053) * 0.8 - 0.5;
     this.dishPitch.rotation.x = 0.55 + Math.sin(t * 0.27 + 1.2) * 0.28;
@@ -1319,7 +1320,7 @@ export class ShipRenderer {
         metalnessMap: maps.ormMap,
         aoMap: maps.ormMap,
         roughness: 1,
-        metalness: 1,
+        metalness: 0.86,
         vertexColors: true,
         envMap,
         envMapIntensity: env,
@@ -1334,15 +1335,15 @@ export class ShipRenderer {
     thermal.emissiveMap = thermal.map;
     thermal.emissiveIntensity = 0;
     return {
-      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.85, 0.75),
-      mech: surface(createSurfaceMaps('mech', 512, 23), 1, 1.1, 0xd4dae2),
+      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.85, 0.6),
+      mech: surface(createSurfaceMaps('mech', 512, 23), 1, 0.78, 0xd4dae2),
       thermal,
-      metal: solid(0x8b8f96, 0.92, 0.34, 0.8),
-      chrome: solid(0xd8dee6, 1, 0.14, 1),
+      metal: solid(0x8b8f96, 0.84, 0.4, 0.65),
+      chrome: solid(0xd8dee6, 0.93, 0.28, 0.72),
       void: solid(0x0a0c0f, 0.3, 0.85, 0.15),
-      cyan: lamp(0x38dcff, 2),
+      cyan: lamp(0x38dcff, 1.25),
       vent: lamp(0x22cfff, 1.5),
-      warm: lamp(0xffb765, 1.9),
+      warm: lamp(0xffb765, 1.22),
     };
   }
 
@@ -1910,9 +1911,9 @@ export class ShipRenderer {
     const cellMat = new THREE.MeshStandardMaterial({
       map: cellMap,
       metalness: 0.55,
-      roughness: 0.24,
+      roughness: 0.36,
       envMap: metal.envMap,
-      envMapIntensity: 1.3,
+      envMapIntensity: 0.76,
       // A trace of glow keeps the cells blue instead of black on the night side
       emissive: 0xffffff,
       emissiveMap: cellMap,
@@ -2048,10 +2049,10 @@ export class ShipRenderer {
       // Slightly toed out, so that the two shafts read as separate headlamps
       const dir = v3(side * 0.05, NOSE_SPOT.dir.y, NOSE_SPOT.dir.z).normalize();
       const lens = v3(HEADLAMP[0] * side, HEADLAMP[1], HEADLAMP[2]).addScaledVector(dir, 0.2);
-      beam(lens, dir, 42, 0.13, 9, 0.3);
+      beam(lens, dir, 42, 0.13, 9, 0.095);
       this.spotHalos.push(this.glow(0xfff0d0, 1.5, [lens.x, lens.y, lens.z]));
     }
-    beam(v3(0, BELLY_Y - 0.28, -1), BELLY_SPOT.dir, 22, 0.24, 9, 0.16);
+    beam(v3(0, BELLY_Y - 0.28, -1), BELLY_SPOT.dir, 22, 0.24, 9, 0.055);
     this.spotHalos.push(this.glow(0xfff0d0, 1.3, [0, BELLY_Y - 0.34, -1]));
   }
 

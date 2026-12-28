@@ -29,7 +29,11 @@ import { MissionManager } from './MissionManager.ts';
 const CAMERA_MODES: readonly CameraMode[] = ['CHASE', 'COCKPIT', 'ORBITAL'];
 
 const BASE_FOV = 62;
-const BASE_BLOOM_STRENGTH = 0.55;
+// Bloom sees linear HDR before OutputPass. Keep its gain fixed even at peak heat
+// and warp, where the effects already animate their own radiance and coverage.
+const BLOOM_STRENGTH = 0.22;
+const BLOOM_RADIUS = 0.2;
+const BLOOM_THRESHOLD = 1.35;
 
 export class GameEngine {
   private readonly canvas: HTMLCanvasElement;
@@ -69,6 +73,8 @@ export class GameEngine {
   private chaseDistance = 28;
   private cockpitYaw = 0;
   private cockpitPitch = 0;
+  private cockpitTargetYaw = 0;
+  private cockpitTargetPitch = 0;
   private cockpitFov = BASE_FOV;
   private orbitalYaw = 0.65;
   private orbitalPitch = 0.38;
@@ -151,7 +157,7 @@ export class GameEngine {
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 0.84;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     // 2. Scene & Floating-Origin Camera (always stays at (0,0,0) in scene space)
@@ -189,13 +195,15 @@ export class GameEngine {
         const bloomH = Math.max(1, Math.floor(height * this.quality.bloomResolutionScale));
         bloomPass = new UnrealBloomPass(
           new THREE.Vector2(bloomW, bloomH),
-          BASE_BLOOM_STRENGTH,
-          0.48,
-          0.95
+          BLOOM_STRENGTH,
+          BLOOM_RADIUS,
+          BLOOM_THRESHOLD
         );
         const outputPass = new OutputPass();
         composer.addPass(renderPass);
         composer.addPass(bloomPass);
+        // addPass resets the pass to full composer resolution, including on mobile.
+        bloomPass.setSize(bloomW, bloomH);
         composer.addPass(outputPass);
       } catch {
         composer?.dispose();
@@ -362,6 +370,7 @@ export class GameEngine {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('orientationchange', this.onResize);
     canvas.addEventListener('contextmenu', this.onCanvasContextMenu);
+    canvas.addEventListener('dblclick', this.onCanvasDoubleClick);
     canvas.addEventListener('webglcontextlost', this.onContextLost, false);
     canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
@@ -383,6 +392,7 @@ export class GameEngine {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('orientationchange', this.onResize);
     this.canvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
+    this.canvas.removeEventListener('dblclick', this.onCanvasDoubleClick);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.input.dispose();
@@ -441,10 +451,22 @@ export class GameEngine {
     if (this.cameraMode === 'COCKPIT') {
       this.cockpitYaw = 0;
       this.cockpitPitch = 0;
+      this.cockpitTargetYaw = 0;
+      this.cockpitTargetPitch = 0;
       this.cockpitFov = BASE_FOV;
+      this.showStatus('Camera: COCKPIT — Drag to look around · Double-click to center', 3.4);
+      return;
     }
     this.showStatus(`Camera: ${this.cameraMode}`, 2.2);
   }
+
+  private onCanvasDoubleClick = (): void => {
+    if (this.cameraMode !== 'COCKPIT' || this.galaxyMapOpen || this.titleScreenOpen) return;
+    this.cockpitTargetYaw = 0;
+    this.cockpitTargetPitch = 0;
+    this.cockpitFov = BASE_FOV;
+    this.sound.playUiClick();
+  };
 
   private startGame(): void {
     if (!this.titleScreenOpen) return;
@@ -699,15 +721,15 @@ export class GameEngine {
           );
         }
       } else if (this.cameraMode === 'COCKPIT') {
-        this.cockpitYaw = THREE.MathUtils.clamp(
-          this.cockpitYaw - orbitDelta.dx * 0.0045,
-          -1.25,
-          1.25
+        this.cockpitTargetYaw = THREE.MathUtils.clamp(
+          this.cockpitTargetYaw - orbitDelta.dx * 0.0055,
+          -2.55,
+          2.55
         );
-        this.cockpitPitch = THREE.MathUtils.clamp(
-          this.cockpitPitch - orbitDelta.dy * 0.004,
-          -0.75,
-          0.85
+        this.cockpitTargetPitch = THREE.MathUtils.clamp(
+          this.cockpitTargetPitch - orbitDelta.dy * 0.005,
+          -1.32,
+          1.42
         );
         if (orbitDelta.zoomDelta !== 0) {
           this.cockpitFov = THREE.MathUtils.clamp(
@@ -751,6 +773,9 @@ export class GameEngine {
     );
 
     if (this.cameraMode === 'COCKPIT') {
+      const lookBlend = 1 - Math.exp(-18 * dt);
+      this.cockpitYaw += (this.cockpitTargetYaw - this.cockpitYaw) * lookBlend;
+      this.cockpitPitch += (this.cockpitTargetPitch - this.cockpitPitch) * lookBlend;
       this.cameraWorldPos.x =
         ship.position.x + this.tmpForward.x * 1.9 + this.tmpUp.x * 1.15;
       this.cameraWorldPos.y =
@@ -927,21 +952,13 @@ export class GameEngine {
       }
     }
 
-    // Dynamic hyperspace FOV stretch & HDR bloom boost (ramps smoothly across 3s warp charge!)
+    // Dynamic hyperspace FOV stretch.
     const baseFov = this.cameraMode === 'COCKPIT' ? this.cockpitFov : BASE_FOV;
     const chargeFov = jump.phase === 'CHARGING' ? jump.phaseProgress * 6 : 0;
     const targetFov = baseFov + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();
-    }
-    if (this.bloomPass) {
-      const chargeBloom = jump.phase === 'CHARGING' ? jump.phaseProgress * 0.28 : 0;
-      this.bloomPass.strength =
-        BASE_BLOOM_STRENGTH +
-        chargeBloom +
-        jump.tunnelIntensity * 0.35 +
-        ship.reentryHeat * 0.18;
     }
   }
 

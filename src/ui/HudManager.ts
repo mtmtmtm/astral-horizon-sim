@@ -97,7 +97,7 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['O', 'Orbit maneuver burn'],
   ['C', 'Camera'],
   ['M / N', 'Galaxy / solar system map'],
-  ['Drag / wheel', 'Orbit / zoom camera'],
+  ['Drag / wheel', 'Look / orbit / zoom camera'],
   ['Right-click', 'Orbital view: plan burn / set LZ'],
 ];
 
@@ -1088,6 +1088,16 @@ export class HudManager {
   }
 
   private updateHint({ cameraMode, jump, maneuverNode, landingTarget }: GameSnapshot): void {
+    if (cameraMode === 'COCKPIT' && jump.phase === 'IDLE') {
+      setHidden(this.hint, false);
+      setText(
+        this.hint,
+        this.touch
+          ? 'Drag view to look around cockpit · Pinch to zoom'
+          : 'Drag to look around cockpit · Double-click to center · Scroll to zoom'
+      );
+      return;
+    }
     // Once both are set, the pilot knows how
     const visible = cameraMode === 'ORBITAL' && jump.phase === 'IDLE' && !(maneuverNode && landingTarget);
     setHidden(this.hint, !visible);

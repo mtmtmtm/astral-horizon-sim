@@ -196,12 +196,17 @@ float dusk(float sun) { return exp(-56.0 * sun * sun); }
 vec3 sunlight(float sun) {
   return mix(uStar, uSunsetColor, dusk(sun) * min(1.0, uDensity) * 0.87);
 }
+// Preserve hue as broad reflectors approach display white. Small emissive
+// details are added separately so only they can enter the HDR bloom pass.
+vec3 reflected(vec3 col) {
+  return col / (1.0 + max(0.0, max3(col) - 0.35));
+}
 vec3 airlight(vec3 col, vec3 up, float sun) {
   float grazing = 1.0 - saturate(dot(up, normalize(-vEyePos)));
   float distanceFog = 1.0 - exp(-length(vEyePos) / max(1.0, uScaleHeight * 2.8));
-  float amount = distanceFog * (0.028 + 0.6 * pow4(grazing)) * min(1.3, uDensity);
-  vec3 haze = uAtmoColor * (0.01 + 0.85 * smoothstep(-0.23, 0.42, sun));
-  return mix(col, haze + uSunsetColor * dusk(sun) * 0.75, amount);
+  float amount = distanceFog * (0.02 + 0.43 * pow4(grazing)) * min(1.3, uDensity);
+  vec3 haze = uAtmoColor * (0.008 + 0.46 * smoothstep(-0.23, 0.42, sun));
+  return mix(col, haze + uSunsetColor * dusk(sun) * 0.44, amount);
 }
 `;
 
@@ -218,7 +223,7 @@ varying vec3 vNormal;
 varying float vHeight;
 uniform float uAmplitude, uSea;
 uniform bool uCities, uVolcanic, uGlints, uGas;
-uniform vec3 uPad;
+uniform vec3 uPad, uOutpost;
 
 // Surface gradients from three orthogonal sections of the noise volume.
 vec4 triplanar(vec3 p, vec3 n) {
@@ -260,7 +265,9 @@ void main() {
   float day = smoothstep(-0.055, 0.09, sun);
   float cliff = smoothstep(0.012, 0.17, 1.0 - dot(n, up));
   float elevation = vHeight / max(uAmplitude, 1.0);
-  vec3 albedo = vBase;
+  // Give high-albedo polar ice cool, shaded facets even above the near-detail LOD.
+  vec3 albedo = vBase * mix(vec3(1.0), vec3(0.56, 0.72, 0.92),
+                            smoothstep(0.55, 0.85, min(vBase.r, min(vBase.g, vBase.b))));
   vec3 emission = vec3(0.0);
 
   if (uGas) {
@@ -273,7 +280,7 @@ void main() {
     float ranges = noise3(up * 8.4);
     vec4 rock = field(vPlanet * 0.31);
     vec4 grain = triplanar(vPlanet * 5.3, n) + 0.56 * triplanar(vPlanet * 37.0, n);
-    float broad = noise3(vPlanet * 0.028) * 0.42 + continent * 0.78 + ranges * 0.36;
+    float broad = noise3(vPlanet * 0.002) * 0.65 + noise3(vPlanet * 0.028) * 0.42 + continent * 0.78 + ranges * 0.36;
     vec3 bump = (rock.xyz * 0.26 + grain.xyz * (0.34 + 0.35 * cliff)) * nearDetail;
     n = normalize(n - bump + n * dot(n, bump));
     float strata = elevation * 16.0 + broad * 6.0 + rock.a * 1.7;
@@ -287,7 +294,7 @@ void main() {
                     * (1.0 - smoothstep(0.13, 0.28, elevation)) * (1.0 - cliff);
       lowland *= smoothstep(72.0, 140.0, length(up - uPad) * uRadius);
       float night = 1.0 - smoothstep(-0.24, -0.025, sun);
-      emission = vec3(1.0, 0.52, 0.145) * streets(vPlanet, up) * night * lowland;
+      emission = vec3(1.0, 0.52, 0.145) * min(1.45, streets(vPlanet, up)) * night * lowland;
     }
     if (uVolcanic) {
       float basin = 1.0 - smoothstep(-0.31, -0.065, elevation);
@@ -301,31 +308,30 @@ void main() {
       vec3 h = normalize(eye + uSunDir);
       float facet = pow(saturate(dot(n, h)), 245.0);
       float sparkle = smoothstep(0.12, 0.35, rock.a + grain.a);
-      emission = day * vec3(0.77, 0.91, 1.0) * facet * (0.22 + 2.4 * sparkle);
+      emission = day * vec3(0.77, 0.91, 1.0) * facet * (0.08 + 0.42 * sparkle);
     }
   }
   float diffuse = max(0.0, dot(n, uSunDir)) * day;
   vec3 bounce = vec3(0.012, 0.016, 0.028) + uAtmoColor * min(1.0, uDensity)
-              * (0.013 + 0.16 * smoothstep(-0.18, 0.45, sun)) * (1.0 - cliff * 0.52);
+              * (0.01 + 0.095 * smoothstep(-0.18, 0.45, sun)) * (1.0 - cliff * 0.52);
   // Night-side fill: readable starlight/moonlight so ridges, craters and grain
   // stay visible after landing on the dark hemisphere.
   float night = 1.0 - smoothstep(-0.24, 0.10, sun);
-  float nightFill = mix(0.16, 0.22, saturate(0.35 + uDensity * 0.55));
+  float nightFill = mix(0.14, 0.19, saturate(uDensity));
   vec3 starlight = vec3(0.20, 0.30, 0.52);
   float hemiSky = 0.40 + 0.60 * saturate(dot(n, up) * 0.5 + 0.5);
   float horizonFill = 0.50 + 0.50 * (1.0 - abs(dot(n, up)));
   vec3 nightLit = starlight * nightFill * hemiSky
                 + mix(uAtmoColor, starlight, 0.45) * 0.055 * horizonFill
-                + albedo * 0.062;
+                + albedo * 0.026;
   bounce += nightLit * night;
   float padArc = length(up - uPad) * uRadius;
-  float padFlood = exp(-padArc * padArc / 52000.0);
-  float outFlood = exp(-pow(padArc - 320.0, 2.0) / 22000.0);
-  vec3 flood = night * (
-      vec3(1.12, 0.64, 0.28) * padFlood * 0.48
-    + vec3(0.20, 0.78, 1.05) * outFlood * 0.34
-  );
-  vec3 col = albedo * (bounce + sunlight(sun) * diffuse * 1.18) + emission + flood + albedo * shipSpotlight(vEyePos, n);
+  float outArc = length(up - uOutpost) * uRadius;
+  float padFlood = exp(-padArc * padArc / 2600.0);
+  float outFlood = exp(-outArc * outArc / 1150.0);
+  vec3 flood = night * (vec3(0.34, 0.21, 0.09) * padFlood + vec3(0.055, 0.18, 0.25) * outFlood);
+  vec3 incident = bounce + sunlight(sun) * diffuse * 0.86 + flood + shipSpotlight(vEyePos, n, day);
+  vec3 col = reflected(albedo * incident) + emission;
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
 
@@ -348,7 +354,7 @@ void main() {
   vec3 lagoon = uOceanColor * vec3(0.86, 1.46, 1.0);
   vec3 water = mix(uDeepColor * 0.48, lagoon, shallow);
   float fresnel = 0.025 + 0.975 * pow(1.0 - saturate(dot(n, eye)), 5.0);
-  vec3 sky = mix(uAtmoColor * uAtmoColor * 0.58, uAtmoColor + 0.17, fresnel);
+  vec3 sky = mix(uAtmoColor * uAtmoColor * 0.36, uAtmoColor * 0.62, fresnel);
   sky = mix(sky, uSunsetColor, dusk(sun) * 0.83);
   float dist = length(vEyePos);
   float orbitView = smoothstep(1800.0, 28000.0, dist);
@@ -360,16 +366,17 @@ void main() {
   float specWide = pow(nh, mix(72.0, 42.0, orbitView));
   float specTight = pow(nh, mix(2400.0, 780.0, orbitView));
   float specOrbit = pow(nh, mix(180.0, 96.0, orbitView));
-  float path = specWide * (0.42 + 0.22 * nearView)
-             + specTight * (5.4 + 11.5 * sparkle) * (0.72 + 0.55 * nearView)
-             + specOrbit * (1.15 + 2.4 * sparkle) * orbitView;
+  float path = specWide * (0.045 + 0.055 * nearView)
+             + specTight * (0.24 + 0.52 * sparkle) * (0.65 + 0.35 * nearView)
+             + specOrbit * (0.08 + 0.14 * sparkle) * orbitView;
   float night = 1.0 - light;
-  vec3 nightFill = vec3(0.035, 0.055, 0.095) + water * 0.09 + uAtmoColor * 0.04;
+  vec3 nightFill = vec3(0.009, 0.018, 0.036) + water * 0.055 + uAtmoColor * 0.017;
   vec3 col = water * (0.028 + light * (0.17 + 0.84 * max(dot(n, uSunDir), 0.0)));
   col += nightFill * night;
   col = mix(col, sky * (0.018 + light), fresnel);
-  col += (water + 0.05) * shipSpotlight(vEyePos, n);
+  col += (water + 0.05) * shipSpotlight(vEyePos, n, light);
   col += sunlight(sun) * path * light * (0.92 + 0.28 * sparkle);
+  col = reflected(col);
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
 
@@ -406,8 +413,8 @@ void main() {
     vec3 tint = mix(uAtmoColor * uAtmoColor, uSunsetColor, amber);
     vec3 glow = mix(uStar, uSunsetColor, amber);
     float weight = density * stepSize / uScaleHeight;
-    scatter += weight * (lit * (tint * rayleigh * 0.66 + glow * mie * 0.064)
-                       + amber * uSunsetColor * 0.55 + uAtmoColor * 0.003);
+    scatter += weight * (lit * (tint * rayleigh * 0.54 + glow * mie * 0.018)
+                       + amber * uSunsetColor * 0.36 + uAtmoColor * 0.003);
     optical += weight;
   }
   float depth = optical * min(1.65, uDensity);
@@ -416,8 +423,7 @@ void main() {
   float alpha = (1.0 - exp(-3.9 * depth)) * mix(0.14, 1.0, twilight);
   vec3 col = scatter / max(0.001, optical);
   float horizon = 1.0 - exp(-0.52 * depth);
-  col *= 0.34 + 0.78 * horizon;
-  col += horizon * max3(col) * 0.13;
+  col = reflected(col * (0.31 + 0.57 * horizon));
   gl_FragColor = vec4(col, alpha);
 ` + OUTPUT;
 
@@ -452,9 +458,9 @@ void main() {
   float silver = pow(saturate(dot(normalize(vEyePos), uSunDir)), 12.0);
   float top = 0.69 + 0.35 * body + 0.15 * rim + 0.32 * wisps - 0.36 * shade;
   top *= mix(0.71, 1.0, smoothstep(-0.2, 0.2, facing));
-  vec3 col = uCloudColor * (vec3(0.034, 0.046, 0.078) + day * sunlight(sun) * top);
-  col += (0.5 * dusk(sun) * uSunsetColor + 1.2 * silver * day * uStar) * (1.08 - body * 0.6);
-  float alpha = min(0.93, body * 0.83 + high) * (0.43 + 0.57 * day);
+  vec3 col = uCloudColor * (vec3(0.034, 0.046, 0.078) + day * sunlight(sun) * top * 0.68);
+  col += (0.28 * dusk(sun) * uSunsetColor + 0.38 * silver * day * uStar) * (1.08 - body * 0.6);
+  float alpha = min(0.82, body * 0.72 + high) * (0.43 + 0.57 * day);
   alpha *= smoothstep(0.0, 0.19, abs(facing)) * smoothstep(1.0, 28.0, length(vEyePos));
   if (uGas) alpha *= 0.37;
   gl_FragColor = vec4(col, alpha);
@@ -484,7 +490,7 @@ void main() {
   vec3 grain = mix(uRingColor, uStar, 0.2 + dust * 0.45);
   vec3 col = grain * (0.025 + lit * ((0.49 + direct) * (1.0 - back * 0.38)
            + scatter * (0.72 + 1.2 * back) + fine * 0.28));
-  gl_FragColor = vec4(col, min(0.96, density * (1.08 - 0.37 * abs(view.y))));
+  gl_FragColor = vec4(reflected(col), min(0.96, density * (1.08 - 0.37 * abs(view.y))));
 ` + OUTPUT;
 
 // Draw the inlaid lights, panel joints and paint on the actual contact plane.
@@ -539,14 +545,13 @@ void main() {
   vec3 eye = normalize(-vEyePos);
   float glint = pow(saturate(dot(uPad, normalize(eye + uSunDir))), 48.0);
   float flood = exp(-0.027 * dot(q - vec2(9.5, 21.5), q - vec2(9.5, 21.5)));
-  vec3 col = metal * (0.23 + 0.16 * night + 1.08 * sun * uStar + 0.96 * flood * vec3(0.69, 0.87, 1.0));
-  col += night * vec3(0.18, 0.42, 0.62) * (0.22 + 0.55 * flood);
-  col += metal * shipSpotlight(vEyePos, uPad);
-  col += uStar * glint * sun * (0.35 + 0.24 * scuff);
+  vec3 incident = vec3(0.14) + 0.82 * sun * uStar + night * flood * vec3(0.34, 0.48, 0.65);
+  incident += shipSpotlight(vEyePos, uPad, 1.0 - night);
+  vec3 col = reflected(metal * incident + uStar * glint * sun * (0.12 + 0.08 * scuff));
   float lamp = stripe(r - 14.5, 0.14);
   lamp = max(lamp, stripe(q.x - 3.53, 0.085) * stripe(q.y - 18.82, 3.48));
   lamp = max(lamp, stripe(r - 5.4, 0.065) * step(1.26, q.x));
-  col += vec3(0.045, 0.82, 1.0) * (lamp * 2.55 + 0.31 * exp(-3.6 * abs(r - 14.5)));
+  col += vec3(0.045, 0.82, 1.0) * (lamp * 0.88 + 0.085 * exp(-3.6 * abs(r - 14.5)));
   gl_FragColor = vec4(col, 1.0);
 ` + OUTPUT;
 
@@ -585,13 +590,13 @@ void main() {
   float heightFade = smoothstep(0.0, 0.14, h) * (1.0 - smoothstep(0.58, 1.0, h));
   float curtain = folds * (0.38 + 0.92 * rays) * shimmer;
   vec3 col = mix(uLow, uHigh, smoothstep(0.28, 0.96, h));
-  col *= curtain * (1.15 + 0.85 * rays);
+  col *= (0.45 + 0.42 * rays);
   float sun = dot(normalize(vPlanet), uSunDir);
   float night = 1.0 - smoothstep(-0.18, 0.38, sun);
-  float alpha = heightFade * curtain * (0.28 + 0.72 * night);
-  alpha *= smoothstep(0.0, 0.08, abs(dot(normalize(vPlanet), normalize(-vEyePos))) + 0.35);
+  // Four curtains per pole can overlap along the limb.
+  float alpha = heightFade * curtain * night * 0.38;
   if (alpha < 0.012) discard;
-  gl_FragColor = vec4(col * (1.25 + 1.65 * night), clamp(alpha, 0.0, 0.92));
+  gl_FragColor = vec4(col, alpha);
   #include <logdepthbuf_fragment>
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -664,7 +669,7 @@ export class PlanetRenderer {
   private readonly time = { value: 0 };
   private terrainMat!: THREE.ShaderMaterial;
   private oceanMat: THREE.ShaderMaterial | null = null;
-  private sunLight = new THREE.DirectionalLight(0xffffff, 2.15);
+  private sunLight = new THREE.DirectionalLight(0xffffff, 1.85);
   private hemiLight = new THREE.HemisphereLight(0x88aacc, 0x243044, 0.42);
   private ambientLight = new THREE.AmbientLight(0x2a3c58, 0.22);
   private decor = new THREE.Group();
@@ -720,13 +725,17 @@ export class PlanetRenderer {
     );
     this.sunLight.target.position.copy(planetCam);
     this.sunLight.target.updateMatrixWorld();
-    const camR = planetCam.length();
+    // Light the ship independently of the orbital camera. At altitude the sun
+    // remains visible below the local horizontal until it meets the planet limb.
+    const shipR = Math.max(1, hypot3(shipPos.x, shipPos.y, shipPos.z));
     const inside = this.planet.hasAtmosphere
-      ? 1 - THREE.MathUtils.smoothstep(camR, this.planet.radius, this.planet.radius + this.planet.atmosphereHeight)
+      ? 1 - THREE.MathUtils.smoothstep(shipR, this.planet.radius, this.planet.radius + this.planet.atmosphereHeight)
       : 0;
-    const sunDot = -(planetCam.x * sun.x + planetCam.y * sun.y + planetCam.z * sun.z) / Math.max(camR, 1);
+    const sunDot = (shipPos.x * sun.x + shipPos.y * sun.y + shipPos.z * sun.z) / shipR;
+    const horizon = -Math.sqrt(Math.max(0, 1 - (this.planet.radius / shipR) ** 2));
     const day = THREE.MathUtils.smoothstep(sunDot, -0.2, 0.55);
     const night = 1 - day;
+    this.sunLight.intensity = 1.85 * THREE.MathUtils.smoothstep(sunDot, horizon - 0.06, horizon + 0.06);
     const atmo = this.planet.atmosphereColor;
     this.hemiLight.color.setRGB(
       THREE.MathUtils.lerp(0.38, atmo[0], day),
@@ -738,15 +747,15 @@ export class PlanetRenderer {
       THREE.MathUtils.lerp(0.12, 0.13, day),
       THREE.MathUtils.lerp(0.18, 0.10, day)
     );
-    this.hemiLight.intensity = 0.34 + night * 0.18 + inside * (0.20 * night + 0.72 * day);
+    this.hemiLight.intensity = 0.36 + inside * (0.24 * night + 0.44 * day);
     this.ambientLight.color.setRGB(
       THREE.MathUtils.lerp(0.16, 0.13, day),
       THREE.MathUtils.lerp(0.22, 0.20, day),
       THREE.MathUtils.lerp(0.34, 0.27, day)
     );
-    this.ambientLight.intensity = 0.18 + night * 0.10 + inside * (0.10 * night + 0.22 * day);
+    this.ambientLight.intensity = 0.15 + inside * 0.14;
     if (this.beaconMat) {
-      this.beaconMat.emissiveIntensity = 1.8 + 4.8 * Math.pow(0.5 + 0.5 * Math.sin(elapsedTime * 4.6), 6);
+      this.beaconMat.emissiveIntensity = 0.95 + 2.5 * Math.pow(0.5 + 0.5 * Math.sin(elapsedTime * 4.6), 6);
     }
     void dt;
   }
@@ -1157,6 +1166,7 @@ export class PlanetRenderer {
         uVolcanic: { value: p.biome === 'volcanic' },
         uGlints: { value: p.biome === 'crystal' || p.biome === 'ice' },
         uPad: { value: new THREE.Vector3(pad.x, pad.y, pad.z) },
+        uOutpost: { value: new THREE.Vector3() },
       },
     });
     if (p.hasOcean) {
@@ -1296,8 +1306,8 @@ export class PlanetRenderer {
     const dark = new THREE.MeshStandardMaterial({ color: 0x273844, metalness: 0.4, roughness: 0.59 });
     const ceramic = new THREE.MeshStandardMaterial({ color: 0xd8e1df, metalness: 0.22, roughness: 0.31 });
     const safety = new THREE.MeshStandardMaterial({ color: 0xff8029, metalness: 0.2, roughness: 0.49 });
-    const strip = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.05, 2.4, 3.7) });
-    const flood = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 5.0, 5.8) });
+    const strip = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.035, 0.94, 1.35) });
+    const flood = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.9, 1.12, 1.32) });
     this.beaconMat = new THREE.MeshStandardMaterial({ color: 0xff8822, emissive: 0xff4109 });
 
     // Bake static hardware by finish. Hundreds of individual fins, lamps and
@@ -1497,7 +1507,7 @@ export class PlanetRenderer {
       const mast = new THREE.Mesh(mastGeo, mastMat);
       mast.position.y = 0.68;
       const mat = new THREE.MeshBasicMaterial({
-        color: i % 2 === 0 ? new THREE.Color(0.18, 2.4, 3.2) : new THREE.Color(0.22, 2.6, 1.35),
+        color: i % 2 === 0 ? new THREE.Color(0.09, 1.08, 1.52) : new THREE.Color(0.11, 1.15, 0.6),
         transparent: true,
         opacity: 0.95,
         blending: THREE.AdditiveBlending,
@@ -1512,6 +1522,7 @@ export class PlanetRenderer {
 
     const outGuess = this.offsetFromPad(tangent, 320);
     const outPose = this.sampleSurfacePose(outGuess);
+    this.terrainMat.uniforms.uOutpost.value.copy(outPose.position).normalize();
     const outpost = this.buildScienceOutpost();
     outpost.position.copy(outPose.position);
     outpost.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), outPose.normal);
@@ -1525,9 +1536,9 @@ export class PlanetRenderer {
     const ceramic = new THREE.MeshStandardMaterial({ color: 0xd5e0de, metalness: 0.22, roughness: 0.34 });
     const armor = new THREE.MeshStandardMaterial({ color: 0x6d7f8c, metalness: 0.48, roughness: 0.4 });
     const dark = new THREE.MeshStandardMaterial({ color: 0x24323c, metalness: 0.42, roughness: 0.55 });
-    const windowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.35, 1.55, 0.55) });
+    const windowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.18, 0.66, 0.21) });
     const cyanGlow = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.25, 2.2, 2.8),
+      color: new THREE.Color(0.12, 0.9, 1.24),
       transparent: true,
       opacity: 0.92,
       blending: THREE.AdditiveBlending,
@@ -1600,7 +1611,7 @@ export class PlanetRenderer {
       depthWrite: false,
     });
     const cyanMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.2, 2.3, 2.9),
+      color: new THREE.Color(0.12, 1.12, 1.55),
       transparent: true,
       opacity: 0.9,
       blending: THREE.AdditiveBlending,

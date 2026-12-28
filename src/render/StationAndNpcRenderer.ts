@@ -50,7 +50,7 @@ function disposeTree(root: THREE.Object3D): void {
   });
 }
 
-function std(color: number, metal = 0.62, rough = 0.38): THREE.MeshStandardMaterial {
+function std(color: number, metal = 0.58, rough = 0.44): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
     color,
     metalness: metal,
@@ -60,7 +60,8 @@ function std(color: number, metal = 0.62, rough = 0.38): THREE.MeshStandardMater
 
 function glow(color: number, opacity: number, intensity = 1): THREE.MeshBasicMaterial {
   const c = new THREE.Color(color);
-  c.multiplyScalar(intensity);
+  // A transparent marker's front and back faces add together at close range.
+  c.multiplyScalar(intensity * 0.68);
   return new THREE.MeshBasicMaterial({
     color: c,
     transparent: true,
@@ -169,8 +170,8 @@ export class StationAndNpcRenderer {
     this.stationRoot.name = 'OrbitalStation';
     this.group.add(this.stationRoot);
 
-    this.windowMat = emissive(WINDOW, 1.5);
-    this.reactorMat = emissive(0x66e8ff, 1.65);
+    this.windowMat = emissive(WINDOW, 0.85);
+    this.reactorMat = emissive(0x66e8ff, 1.1);
     this.dockRingMat = glow(CYAN, 0.92, 1.35);
     this.dockCrossMat = new THREE.LineBasicMaterial({
       color: EMERALD,
@@ -217,8 +218,8 @@ export class StationAndNpcRenderer {
     this.stationRoot.quaternion.copy(this.tmpQuat);
 
     this.habitat.rotation.z = elapsedTime * HABITAT_SPIN;
-    this.reactorMat.emissiveIntensity = 1.45 + 0.35 * Math.sin(elapsedTime * 3.4);
-    this.windowMat.emissiveIntensity = 1.5 + 0.12 * Math.sin(elapsedTime * 1.7);
+    this.reactorMat.emissiveIntensity = 1.1 + 0.25 * Math.sin(elapsedTime * 3.4);
+    this.windowMat.emissiveIntensity = 0.85 + 0.09 * Math.sin(elapsedTime * 1.7);
 
     for (let i = 0; i < this.strobes.length; i++) {
       const phase = (elapsedTime * 1.85 + i / STROBE_COUNT) % 1;
@@ -235,7 +236,7 @@ export class StationAndNpcRenderer {
       const flare = this.strobeFlares[i];
       if (flareMat && flare) {
         const burst = on ? 1 : Math.max(0, 1 - phase * 4.2);
-        flareMat.opacity = burst * 0.72;
+        flareMat.opacity = burst * 0.38;
         const scale = 0.85 + burst * 1.35;
         flare.scale.setScalar(scale);
       }
@@ -647,7 +648,7 @@ export class StationAndNpcRenderer {
       const flicker = 0.88 + 0.12 * Math.sin(elapsedTime * 28 + npc.position.x * 0.01);
       for (const mat of inst.engineMats) {
         mat.color.setRGB(ar * 1.55 * flicker, ag * 1.55 * flicker, ab * 1.55 * flicker);
-        mat.opacity = 0.55 + 0.35 * flicker;
+        mat.opacity = 0.38 + 0.26 * flicker;
       }
       inst.wakeMat.color.setRGB(ar * 1.55, ag * 1.55, ab * 1.55);
 
@@ -681,7 +682,7 @@ export class StationAndNpcRenderer {
       }
       (inst.wakeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
       (inst.wakeGeom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
-      inst.wakeMat.opacity = THREE.MathUtils.clamp(0.42 + speed * 0.006, 0.42, 0.95);
+      inst.wakeMat.opacity = THREE.MathUtils.clamp(0.22 + speed * 0.004, 0.22, 0.58);
     }
 
     for (const [id, inst] of this.npcPool) {
@@ -701,7 +702,7 @@ export class StationAndNpcRenderer {
     const glassMat = new THREE.MeshStandardMaterial({
       color: 0x7ec8e8,
       metalness: 0.15,
-      roughness: 0.12,
+      roughness: 0.32,
       emissive: 0x1a4a66,
       emissiveIntensity: 0.55,
       transparent: true,
