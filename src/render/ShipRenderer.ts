@@ -628,30 +628,6 @@ const MANDIBLE_OUTLINE: readonly Point2[] = orient([
 const AFT_Y = 0.15;
 const RING_Z = 5.35;
 const RING_RADIUS = 2.1;
-/**
- * Shoulder drums of the solar wings, mirrored to port: above the outrigger pylons, between
- * the lidar turrets and the tracking dish. The wings turn about this axis (local X).
- */
-const SOLAR_AXIS: Triple = [2.05, 1.22, 0.5];
-/** Inner end of the drum to its outboard hatch; everything stows within this length. */
-const SOLAR_DRUM_LENGTH = 1.65;
-const SOLAR_DRUM_RADIUS = 0.43;
-/** Distance of the blanket hinge from the axis origin: folded in the drum, and clear of the nacelles. */
-const SOLAR_HINGE_STOWED = 1.38;
-const SOLAR_HINGE_OUT = 4.3;
-/** Each wing carries two blankets of this many hinged panels. */
-const SOLAR_PANELS = 14;
-const SOLAR_PANEL_LENGTH = 0.52;
-/** Chordwise start and width of a blanket, measured from its hinge. */
-const SOLAR_CHORD_START = 0.13;
-const SOLAR_CHORD = 1.3;
-/** Hinge line of a blanket, either side of the mast. */
-const SOLAR_HINGE_OFFSET = 0.1;
-/** First panel hinge outboard of the blanket hinge, just past the lid of the box. */
-const SOLAR_STACK_START = 0.05;
-/** Accordion pitch per panel: a closed stack, and drawn out with a slight zigzag left. */
-const SOLAR_PITCH_STOWED = 0.007;
-const SOLAR_PITCH_OUT = SOLAR_PANEL_LENGTH * Math.cos(0.09);
 const ENGINE_EXIT_Z = 6.3;
 const ENGINE_POSITIONS: readonly Point2[] = [
   [0.86, AFT_Y + 0.72],
@@ -670,7 +646,8 @@ const SUB_ENGINE_MOUNTS = [
 /** Distance from the gimbal axis to the nozzle lip; nothing on a nacelle reaches further out. */
 const SUB_ENGINE_REACH = 1.14;
 /** Half-width of a nacelle along its gimbal axis. */
-const SUB_ENGINE_HALF_WIDTH = 0.38;
+const SUB_ENGINE_SCALE = 1.15;
+const SUB_ENGINE_HALF_WIDTH = 0.38 * SUB_ENGINE_SCALE;
 /** Differential pitch trim of the front against the rear pair at full pitch command (rad). */
 const SUB_ENGINE_TRIM = 0.14;
 const BELLY_Y = -1.25;
@@ -729,64 +706,6 @@ interface SubEngine {
   mid: Plume;
   core: Plume;
   halo: THREE.Sprite;
-}
-
-/** Face of one blanket panel: 8 x 3 sapphire cells, silver contact fingers and gold busbars. */
-function createSolarCellTexture(): THREE.Texture {
-  const [cols, rows, cell] = [8, 3, 128];
-  const canvas = document.createElement('canvas');
-  canvas.width = cols * cell;
-  canvas.height = rows * cell;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('2D canvas is not available');
-  const rng = createRng(77);
-  ctx.fillStyle = '#8c97a8';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const [x, y, s] = [col * cell + 3, row * cell + 3, cell - 6];
-      const hue = 224 + rng() * 12;
-      const light = 15 + rng() * 6;
-      const fill = ctx.createLinearGradient(x, y, x + s, y + s);
-      fill.addColorStop(0, `hsl(${hue - 8}, 84%, ${light + 10}%)`);
-      fill.addColorStop(0.5, `hsl(${hue}, 84%, ${light}%)`);
-      fill.addColorStop(1, `hsl(${hue + 12}, 74%, ${light - 5}%)`);
-      ctx.fillStyle = fill;
-      ctx.fillRect(x, y, s, s);
-      ctx.fillStyle = 'rgba(176, 200, 245, 0.2)';
-      for (let k = 1; k < 14; k++) ctx.fillRect(x + (k * s) / 14, y, 1, s);
-    }
-  }
-  // Busbars run along the blanket, across every hinge
-  for (let row = 0; row < rows; row++) {
-    for (const f of [0.28, 0.72]) {
-      ctx.fillStyle = '#d9a94a';
-      ctx.fillRect(0, (row + f) * cell - 1.5, canvas.width, 3);
-    }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 8;
-  return tex;
-}
-
-/** The moving parts of one solar wing; both wings always hold the same pose. */
-interface SolarWing {
-  /** Alpha gimbal: rotation.x tracks the sun, carrying everything outboard of the drum. */
-  gimbal: THREE.Group;
-  /** Toothed ring of the alpha joint, visible around the drum. */
-  race: THREE.Object3D;
-  /** The port wing is the starboard one turned round, so it has to turn the other way. */
-  spin: number;
-  /** Telescoping root tubes, unit length along +X. */
-  tubes: THREE.Object3D[];
-  /** Mast canister and hinge block at the end of the root tubes. */
-  canister: THREE.Object3D;
-  /** Crossbar at the far end of the lattice mast. */
-  tip: THREE.Object3D;
-  /** Blanket boxes: rotation.y swings them from along the mast to square with it. */
-  blankets: Array<{ swing: THREE.Group; lid: THREE.Object3D }>;
-  hatches: Array<{ pivot: THREE.Object3D; sign: number }>;
 }
 
 interface HullMaterials {
@@ -865,16 +784,7 @@ export class ShipRenderer {
   private readonly driveCyan = new THREE.Color(0x5fd8ff);
   private readonly driveViolet = new THREE.Color(0x7a3cff);
 
-  private readonly solarWings: SolarWing[] = [];
-  /** Accordion panels and mast bays; every wing shares one set of instance matrices per kind */
-  private readonly solarPanels: THREE.InstancedMesh[] = [];
-  private readonly solarBays: THREE.InstancedMesh[] = [];
-  private readonly solarPanelPoses = new THREE.InstancedBufferAttribute(new Float32Array(SOLAR_PANELS * 16), 16);
-  private readonly solarBayPoses = new THREE.InstancedBufferAttribute(new Float32Array(SOLAR_PANELS * 16), 16);
-  private readonly solarTrimMat: THREE.MeshStandardMaterial;
-  private solarPose = -1;
-  /** Whole turns to discount, so that the wings stow by the shortest way round */
-  private solarTurns = 0;
+  private readonly wings: { pivot: THREE.Group; brake: THREE.Group }[] = [];
 
   private readonly dishYaw = new THREE.Group();
   private readonly dishPitch = new THREE.Group();
@@ -907,8 +817,7 @@ export class ShipRenderer {
   private readonly tmpA = v3(0, 0, 0);
   private readonly tmpB = v3(0, 0, 0);
   private readonly tmpQ = new THREE.Quaternion();
-  private readonly tmpQ2 = new THREE.Quaternion();
-  private readonly tmpM = new THREE.Matrix4();
+
   private readonly up = v3(0, 1, 0);
 
   constructor() {
@@ -924,7 +833,6 @@ export class ShipRenderer {
     this.subCoilMat = this.mats.cyan.clone();
     this.gimbalMat = this.mats.cyan.clone();
     this.ringCoilMat = this.mats.cyan.clone();
-    this.solarTrimMat = this.mats.cyan.clone();
     this.plumeGeometry = new THREE.CylinderGeometry(1, 1, 1, 28, 28, true);
     this.plumeGeometry.translate(0, 0.5, 0);
 
@@ -934,7 +842,7 @@ export class ShipRenderer {
     this.buildBridge(batch);
     this.buildDorsalSystems(batch);
     this.buildAftBlock(batch);
-    this.buildSolarWings(batch);
+    this.buildWings(batch);
     this.buildSubEngines(batch);
     this.buildLandingGear(batch);
     this.buildRcs(batch);
@@ -998,13 +906,14 @@ export class ShipRenderer {
     this.updateRcs(ship.rcsThrust, elapsedTime);
     this.updateGear(clamp(ship.gearProgress, 0, 1));
     this.updateShockwave(ship);
-    this.updateSolarWings(clamp(ship.solarPanelProgress, 0, 1), ship.solarPanelAngle, elapsedTime);
+    for (const { pivot, brake } of this.wings) {
+      pivot.rotation.y = -THREE.MathUtils.degToRad(55) * (1 - smoothstep(ship.wingProgress, 0, 1));
+      brake.rotation.x = -THREE.MathUtils.degToRad(68) * smoothstep(ship.airbrakeProgress, 0, 1);
+    }
     this.updateAmbientSystems(jumpLevel, elapsedTime);
   }
 
   dispose(): void {
-    // Frees the instance buffers; the shared tree walk below frees the rest.
-    for (const mesh of [...this.solarPanels, ...this.solarBays]) mesh.dispose();
     for (const spot of SHIP_SPOTLIGHT_UNIFORMS.uShipSpotCone.value) spot.z = 0;
     disposeTree(this.group);
     disposeTree(this.cockpitGroup);
@@ -1070,7 +979,7 @@ export class ShipRenderer {
       // Firing aft, the front pair stops short of the rear pylons.
       const aftStop = e.front ? 2.0 : Infinity;
       const aft = Math.cos(a);
-      if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / aft - SUB_ENGINE_REACH);
+      if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / (aft * SUB_ENGINE_SCALE) - SUB_ENGINE_REACH);
       e.outer.set(on * (0.14 + power * 0.26), length, 0.3 + power * 0.05);
       e.mid.set(on * (0.16 + power * 0.28), length * 0.7, 0.22);
       e.core.set(on * (0.3 + power * 0.6) * flicker, length * 0.72, 0.13);
@@ -1143,60 +1052,6 @@ export class ShipRenderer {
       v.normalize().applyQuaternion(this.tmpQ.copy(this.group.quaternion).invert());
       this.shockWind.value.copy(v);
     }
-  }
-
-  /** Hatches open, the root tubes run out, the blanket boxes swing square, then the accordion draws out. */
-  private updateSolarWings(progress: number, angle: number, t: number): void {
-    const live = smoothstep(progress, 0.8, 1);
-    this.solarTrimMat.emissiveIntensity = live * (0.75 + 0.2 * Math.sin(t * 2.4));
-
-    // The wings only turn once the boxes are square, and are level again before they fold
-    const tracking = smoothstep(progress, 0.56, 1);
-    if (tracking === 0 || tracking === 1) this.solarTurns = Math.round(angle / TAU);
-    const alpha = (angle - this.solarTurns * TAU) * tracking;
-    for (const wing of this.solarWings) wing.gimbal.rotation.x = wing.race.rotation.x = alpha * wing.spin;
-
-    if (progress === this.solarPose) return;
-    this.solarPose = progress;
-
-    const hatch = smoothstep(progress, 0, 0.14) * 1.75;
-    const hinge = lerp(SOLAR_HINGE_STOWED, SOLAR_HINGE_OUT, smoothstep(progress, 0.06, 0.42));
-    const swing = (1 - smoothstep(progress, 0.3, 0.54)) * (-Math.PI / 2);
-    const pitch = lerp(SOLAR_PITCH_STOWED, SOLAR_PITCH_OUT, smoothstep(progress, 0.5, 1));
-    const reach = pitch * SOLAR_PANELS;
-    const deployed = progress > 0.002;
-
-    for (const wing of this.solarWings) {
-      wing.gimbal.visible = deployed;
-      for (const { pivot, sign } of wing.hatches) pivot.rotation.z = sign * hatch;
-      wing.tubes.forEach((tube, i) => {
-        // The inner tube starts half way along the outer one
-        const from = i === 0 ? 0.1 : hinge * 0.5;
-        tube.position.x = from;
-        tube.scale.x = i === 0 ? hinge * 0.56 - from : hinge - from;
-      });
-      wing.canister.position.x = hinge;
-      wing.tip.position.x = hinge + 0.1 + reach;
-      for (const { swing: pivot, lid } of wing.blankets) {
-        pivot.position.x = hinge;
-        pivot.rotation.y = swing;
-        lid.position.x = SOLAR_STACK_START + reach;
-      }
-    }
-    if (!deployed) return;
-
-    // Panels stand on edge in the stack and tip alternately flat as the pitch grows
-    const tilt = Math.acos(Math.min(1, pitch / SOLAR_PANEL_LENGTH));
-    for (let i = 0; i < SOLAR_PANELS; i++) {
-      const centre = SOLAR_STACK_START + (i + 0.5) * pitch;
-      this.tmpQ.setFromAxisAngle(this.tmpA.set(0, 0, 1), i % 2 ? tilt : -tilt);
-      this.tmpM.compose(this.tmpA.set(centre, 0, 0), this.tmpQ, this.tmpB.set(1, 1, 1));
-      this.tmpM.toArray(this.solarPanelPoses.array, i * 16);
-      this.tmpM.makeScale(pitch, 1, 1).setPosition(hinge + 0.1 + i * pitch, 0, 0);
-      this.tmpM.toArray(this.solarBayPoses.array, i * 16);
-    }
-    this.solarPanelPoses.needsUpdate = true;
-    this.solarBayPoses.needsUpdate = true;
   }
 
   /** Drives both sets of lamps, the visible beams and the light on the planet's surface. */
@@ -1847,174 +1702,75 @@ export class ShipRenderer {
     rotor.build(this.ringRotor);
   }
 
-  /** Twin accordion wings on shoulder drums; stowed, only the closed drums show. */
-  private buildSolarWings(batch: PartBatch): void {
-    const { armor, mech, metal, chrome, void: dark } = this.mats;
-    const [ax, ay, az] = SOLAR_AXIS;
-    const R = SOLAR_DRUM_RADIUS;
-    const end = SOLAR_DRUM_LENGTH;
-    const axial: PartOptions = { rot: [0, 0, -Math.PI / 2], mirror: true };
-    /** Open tube along X, given as [radius, x] from the inner end of the drum. */
-    const tube = (profile: ReadonlyArray<readonly [number, number]>, segments = 32): THREE.BufferGeometry => {
-      const g = latheZ(profile.map(([r, x]) => [r, x] as const), segments);
-      g.rotateY(Math.PI / 2);
-      return g;
-    };
-    const at: PartOptions = { pos: [ax, ay, az], mirror: true };
+  /** Variable-sweep wings. The shoulders sit above the nacelles' full gimbal envelope. */
+  private buildWings(batch: PartBatch): void {
+    const { armor, thermal, mech, metal, cyan, warm } = this.mats;
+    const root: Triple = [4.12, 1.62, -1.38];
+    batch.add(armor, loft([[2.84, -1.98], [4.22, -1.86], [4.53, -1.37], [4.1, -0.78], [2.95, -0.53]],
+      [[0.48, 0.12], [1.13, 0], [1.46, 0.15]]), { mirror: true, tint: TINT.steel });
+    batch.add(mech, new THREE.CylinderGeometry(0.44, 0.51, 0.49, 16),
+      { pos: root, mirror: true, tint: TINT.dark });
+    batch.add(metal, new THREE.CylinderGeometry(0.34, 0.37, 0.05, 16),
+      { pos: [root[0], 1.88, root[2]], mirror: true, tint: TINT.bronze });
 
-    // Fixed half: the drum in its saddle, faired into the shoulder of the carapace
-    batch.add(armor, tube([[0.3, 0], [R - 0.05, 0], [R, 0.06], [R, 0.62], [R - 0.04, 0.64]], 20), { ...at, tint: TINT.bone });
-    batch.add(armor, tube([[R - 0.04, 0.98], [R, 1.0], [R, end - 0.05], [R - 0.02, end], [R - 0.06, end], [R - 0.06, 0.98]], 20), { ...at, tint: TINT.white });
-    batch.add(armor, tube([[R + 0.005, 1.3], [R + 0.012, 1.31], [R + 0.012, 1.42], [R + 0.005, 1.43]], 20), { ...at, tint: TINT.orange });
-    batch.add(dark, new THREE.CylinderGeometry(0.31, 0.31, 0.04, 20), { ...axial, pos: [ax + 0.03, ay, az] });
-    batch.add(mech, new THREE.CylinderGeometry(0.16, 0.2, 0.1, 12), { ...axial, pos: [ax - 0.03, ay, az], tint: TINT.steel });
-    for (const x of [0.36, 1.2]) {
-      batch.add(armor, loft([[-0.12, -0.36], [0.12, -0.36], [0.12, 0.36], [-0.12, 0.36]], [[-0.75, -0.08], [-0.2, 0]]), {
-        pos: [ax + x, ay, az], mirror: true, tint: TINT.steel,
-      });
+    const foil = new PartBatch();
+    const plan: Point2[] = [[-0.28, -0.38], [0.48, -0.81], [7.36, 1.98],
+      [7.36, 3.06], [3.3, 2.12], [0, 0.57]];
+    foil.add(thermal, loft(plan, [[-0.16, 0.18], [-0.04, 0], [0.035, 0]]), { tint: TINT.slate });
+    foil.add(armor, loft(plan, [[0.035, 0.035], [0.115, 0.17]]), { tint: TINT.bone });
+    // Reinforced leading edge, high-visibility tip bands and segmented trailing edge.
+    const stripe = (x: number, width: number, tint: number): void => {
+      const leading = (u: number) => -0.81 + (u - 0.48) * 0.4055;
+      const trailing = (u: number) => 2.12 + (u - 3.3) * 0.2315;
+      foil.add(armor, loft([[x, leading(x) + 0.18], [x + width, leading(x + width) + 0.18],
+        [x + width, trailing(x + width) - 0.17], [x, trailing(x) - 0.17]],
+        [[0.108, 0], [0.123, 0]]), { tint });
+    };
+    stripe(6.18, 0.1, TINT.dark);
+    stripe(6.39, 0.48, TINT.orange);
+    stripe(6.96, 0.21, TINT.dark);
+    foil.beam(metal, v3(0.51, 0.079, -0.72), v3(7.22, 0.079, 2.0), 0.08, 0.09, { tint: TINT.slate });
+    foil.add(armor, loft([[0.56, -0.46], [3.68, 0.8], [2.06, 0.39], [0.66, 0.17]],
+      [[0.11, 0], [0.15, 0.027]]), { tint: TINT.steel });
+    for (let k = 0; k < 3; k++) {
+      const x = 3.35 + k * 0.92;
+      const z = 2.12 + (x - 3.3) * 0.2315;
+      foil.add(mech, loft([[x, z - 0.37], [x + 0.87, z - 0.17], [x + 0.87, z + 0.18], [x, z - 0.02]],
+        [[0.035, 0], [0.122, 0.035]]), { tint: TINT.slate });
+    }
+    foil.box(cyan, [0.055, 0.092, 0.66], { pos: [7.36, 0, 2.52] });
+
+    // Spoilers hinge up from the top skin, leaving their amber underside visible from chase.
+    const spoiler = new PartBatch();
+    spoiler.add(armor, loft([[0, 0], [2.7, 0], [2.6, 0.77], [0.22, 0.77]],
+      [[-0.035, 0], [0.035, 0], [0.062, 0.035]]), { tint: TINT.dark });
+    spoiler.box(armor, [2.34, 0.09, 0.14], { pos: [1.39, 0, 0.64], tint: TINT.orange });
+    spoiler.box(warm, [2.05, 0.022, 0.055], { pos: [1.39, -0.045, 0.64] });
+    for (const x of [0.32, 1.36, 2.43]) {
+      spoiler.box(metal, [0.08, 0.06, 0.54], { pos: [x, -0.05, 0.27], tint: TINT.steel });
+      spoiler.pipe(metal, v3(x - 0.12, 0, 0), v3(x + 0.12, 0, 0), 0.07, { tint: TINT.bronze });
     }
 
-    const stage = (parent: THREE.Object3D, build: (parts: PartBatch) => void): THREE.Group => {
-      const group = new THREE.Group();
-      const parts = new PartBatch(2);
-      build(parts);
-      parts.build(group);
-      parent.add(group);
-      return group;
-    };
-    /** The merged meshes of a part, repeated once per panel with shared poses. */
-    const repeat = (source: THREE.Group, poses: THREE.InstancedBufferAttribute, parent: THREE.Object3D, target: THREE.InstancedMesh[]): void => {
-      for (const child of source.children) {
-        const { geometry, material } = child as THREE.Mesh;
-        const mesh = new THREE.InstancedMesh(geometry, material, SOLAR_PANELS);
-        mesh.instanceMatrix = poses;
-        mesh.frustumCulled = false; // Instances move, so cached bounds would go stale.
-        parent.add(mesh);
-        target.push(mesh);
-      }
-    };
-    this.solarPanelPoses.setUsage(THREE.DynamicDrawUsage);
-    this.solarBayPoses.setUsage(THREE.DynamicDrawUsage);
-
-    // One hinged panel: a cell sheet, stiffened along its two hinge lines and its edges
-    const panel = new THREE.Group();
-    const frame = new PartBatch();
-    const middle = SOLAR_CHORD_START + SOLAR_CHORD / 2;
-    for (const x of [-0.5, 0.5]) {
-      frame.box(metal, [0.016, 0.018, SOLAR_CHORD + 0.03], { pos: [x * SOLAR_PANEL_LENGTH, 0, middle], tint: TINT.white });
-    }
-    for (const z of [0, SOLAR_CHORD]) {
-      frame.box(metal, [SOLAR_PANEL_LENGTH, 0.014, 0.022], { pos: [0, 0, SOLAR_CHORD_START + z], tint: TINT.steel });
-    }
-    frame.build(panel);
-    const cellMap = createSolarCellTexture();
-    const cellMat = new THREE.MeshStandardMaterial({
-      map: cellMap,
-      metalness: 0.55,
-      roughness: 0.36,
-      envMap: metal.envMap,
-      envMapIntensity: 0.76,
-      // A trace of glow keeps the cells blue instead of black on the night side
-      emissive: 0xffffff,
-      emissiveMap: cellMap,
-      emissiveIntensity: 0.1,
-    });
-    const sheet = new THREE.BoxGeometry(SOLAR_CHORD, SOLAR_PANEL_LENGTH, 0.008);
-    // Texture U along the chord, V along the wing
-    sheet.rotateX(-Math.PI / 2).rotateY(-Math.PI / 2).translate(0, 0, middle);
-    panel.add(new THREE.Mesh(sheet, cellMat));
-
-    // One bay of the coilable mast, unit length along X and squashed flat while it is stowed
-    const bay = new THREE.Group();
-    const lattice = new PartBatch();
-    const corners: ReadonlyArray<Point2> = [[-0.1, -0.1], [-0.1, 0.1], [0.1, 0.1], [0.1, -0.1]];
-    corners.forEach(([y, z], i) => {
-      const [ny, nz] = corners[(i + 1) % 4];
-      lattice.box(metal, [1, 0.022, 0.022], { pos: [0.5, y, z], tint: TINT.white });
-      lattice.box(metal, [0.03, Math.abs(ny - y) + 0.018, Math.abs(nz - z) + 0.018], { pos: [0, (y + ny) / 2, (z + nz) / 2], tint: TINT.steel });
-      lattice.beam(metal, v3(0, y, z), v3(1, ny, nz), 0.01, 0.01, { tint: TINT.bronze });
-    });
-    lattice.build(bay);
-
+    const wing = new THREE.Group();
+    foil.build(wing);
+    const hinge = new THREE.Group();
+    hinge.position.set(1.94, 0.197, 0.54);
+    hinge.rotation.y = -Math.atan(0.2315);
+    wing.add(hinge);
+    const flap = new THREE.Group();
+    flap.name = 'Airbrake';
+    spoiler.build(flap);
+    hinge.add(flap);
     for (const side of [1, -1]) {
       const mount = new THREE.Group();
-      mount.name = `SolarWing${side > 0 ? 'Starboard' : 'Port'}`;
-      mount.position.set(ax * side, ay, az);
-      if (side < 0) mount.rotation.y = Math.PI;
-      const gimbal = new THREE.Group();
-      mount.add(gimbal);
+      mount.position.set(root[0] * side, root[1], root[2]);
+      mount.scale.x = side;
       this.hull.add(mount);
-
-      // Alpha joint: a toothed race turning in the gap of the drum
-      const race = stage(mount, (p) => {
-        p.add(metal, tube([[R - 0.07, 0.65], [R - 0.035, 0.66], [R - 0.035, 0.96], [R - 0.07, 0.97]]), { smooth: true, tint: TINT.slate });
-        for (let k = 0; k < 16; k++) {
-          const a = (k * TAU) / 16;
-          p.box(k % 4 === 0 ? this.solarTrimMat : mech, [0.2, 0.05, 0.07], {
-            pos: [0.81, Math.cos(a) * (R - 0.03), Math.sin(a) * (R - 0.03)], rot: [a, 0, 0], tint: k % 2 ? TINT.bronze : TINT.steel,
-          });
-        }
-      });
-
-      const hatches = [1, -1].map((sign) => {
-        const pivot = stage(mount, (p) => {
-          // Half disc facing outboard, reaching from the hinge on its rim to the drum's axis
-          const half = new THREE.ExtrudeGeometry(new THREE.Shape().absarc(0, 0, R - 0.07, 0, Math.PI, false), {
-            depth: 0.035, bevelEnabled: false, curveSegments: 18,
-          });
-          half.rotateY(Math.PI / 2);
-          p.add(armor, half, { rot: [sign > 0 ? 0 : Math.PI, 0, 0], pos: [0, -sign * (R - 0.07), 0], tint: TINT.steel });
-          p.box(mech, [0.05, 0.05, 0.3], { tint: TINT.slate });
-        });
-        pivot.position.set(end - 0.02, sign * (R - 0.07), 0);
-        return { pivot, sign };
-      });
-
-      const tubes = [0.105, 0.075].map((r, i) =>
-        stage(gimbal, (p) => {
-          p.add(i ? chrome : metal, new THREE.CylinderGeometry(r, r, 1, 16), { smooth: true, rot: [0, 0, -Math.PI / 2], pos: [0.5, 0, 0], tint: i ? TINT.white : TINT.steel });
-        })
-      );
-      const canister = stage(gimbal, (p) => {
-        p.add(mech, new THREE.CylinderGeometry(0.15, 0.15, 0.24, 12), { rot: [0, 0, Math.PI / 2], tint: TINT.steel });
-        p.add(armor, new THREE.CylinderGeometry(0.165, 0.165, 0.05, 12), { rot: [0, 0, Math.PI / 2], pos: [0.08, 0, 0], tint: TINT.orange });
-        for (const z of [-SOLAR_HINGE_OFFSET, SOLAR_HINGE_OFFSET]) {
-          p.add(metal, new THREE.CylinderGeometry(0.05, 0.05, 0.42, 10), { pos: [0, 0, z], tint: TINT.steel });
-        }
-      });
-      const tip = stage(gimbal, (p) => {
-        p.box(metal, [0.05, 0.24, 0.24], { tint: TINT.steel });
-        p.box(armor, [0.035, 0.07, 0.62], { pos: [0.02, 0, 0], tint: TINT.bone });
-        p.box(this.solarTrimMat, [0.02, 0.03, 0.12], { pos: [0.045, 0, 0] });
-      });
-      repeat(bay, this.solarBayPoses, gimbal, this.solarBays);
-
-      const blankets = [1, -1].map((edge) => {
-        // Half a turn about the mast makes the second blanket out of the first
-        const holder = new THREE.Group();
-        if (edge < 0) holder.rotation.x = Math.PI;
-        gimbal.add(holder);
-        const swing = new THREE.Group();
-        swing.position.z = SOLAR_HINGE_OFFSET;
-        holder.add(swing);
-        const box = (p: PartBatch, x: number, tint: number): void => {
-          p.box(armor, [0.05, 0.5, SOLAR_CHORD + 0.06], { pos: [x, 0, middle], tint });
-          for (const z of [-0.5, 0, 0.5]) p.box(mech, [0.07, 0.1, 0.07], { pos: [x, 0, middle + z * SOLAR_CHORD], tint: TINT.slate });
-        };
-        stage(swing, (p) => {
-          box(p, 0.02, TINT.bone);
-          p.box(metal, [0.06, 0.08, 0.2], { pos: [0.02, 0, 0.06], tint: TINT.steel });
-        });
-        const lid = stage(swing, (p) => {
-          // Slimmer than the box: it is the end-cap of the drawn-out blanket
-          p.box(armor, [0.035, 0.16, SOLAR_CHORD + 0.06], { pos: [0.02, 0, middle], tint: TINT.bone });
-          p.box(metal, [0.05, 0.05, SOLAR_CHORD + 0.1], { pos: [0.03, 0, middle], tint: TINT.steel });
-          p.box(this.solarTrimMat, [0.02, 0.022, SOLAR_CHORD * 0.72], { pos: [0.058, 0, middle] });
-        });
-        repeat(panel, this.solarPanelPoses, swing, this.solarPanels);
-        return { swing, lid };
-      });
-      this.solarWings.push({ gimbal, race, tubes, canister, tip, blankets, hatches, spin: side });
+      const pivot = wing.clone();
+      pivot.name = side > 0 ? 'StarboardWing' : 'PortWing';
+      mount.add(pivot);
+      const brake = pivot.getObjectByName('Airbrake') as THREE.Group;
+      this.wings.push({ pivot, brake });
     }
   }
 
@@ -2069,6 +1825,7 @@ export class ShipRenderer {
         const pivot = new THREE.Group();
         pivot.name = `SubEngine${front ? 'Front' : 'Rear'}${side > 0 ? 'Starboard' : 'Port'}`;
         pivot.position.set(pos[0] * side, pos[1], pos[2]);
+        pivot.scale.setScalar(SUB_ENGINE_SCALE);
         this.hull.add(pivot);
         // The nacelle is symmetric, so all four share the same geometry.
         for (const part of nacelle.children) pivot.add(part.clone());
@@ -2278,7 +2035,6 @@ export class ShipRenderer {
       [[2.75, 0.86, 3.35], [[0, 1, 0]]],
       [[2.75, -0.8, 3.35], [[0, -1, 0]]],
       [[3.32, 0.32, 3.55], [[1, 0, 0]]],
-      // Forward of the solar wings' masts, which cross above
       [[3.86, 0.62, -0.25], [[0, 1, 0]]],
       [[3.86, -0.62, -0.25], [[0, -1, 0]]],
     ];

@@ -104,6 +104,8 @@ export class GameEngine {
 
   // Pending actions queued by HUD / Galaxy Map buttons
   private pendingSAS: SASMode | null = null;
+  private pendingToggleWings = false;
+  private pendingToggleAirbrake = false;
   private pendingToggleGear = false;
   private pendingToggleSpotlight = false;
   private pendingToggleHover = false;
@@ -285,6 +287,8 @@ export class GameEngine {
         this.sound.playUiClick();
         this.pendingSAS = mode;
       },
+      onToggleWings: () => { this.pendingToggleWings = true; },
+      onToggleAirbrake: () => { this.pendingToggleAirbrake = true; },
       onToggleGear: () => {
         this.pendingToggleGear = true;
       },
@@ -675,6 +679,8 @@ export class GameEngine {
       vtolDescend: base.vtolDescend || touch.vtolDescend,
       retroBrake: base.retroBrake || touch.retroBrake,
       setSAS: this.pendingSAS ?? base.setSAS,
+      toggleWings: base.toggleWings || this.pendingToggleWings,
+      toggleAirbrake: base.toggleAirbrake || this.pendingToggleAirbrake,
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleSpotlight: Boolean(base.toggleSpotlight || this.pendingToggleSpotlight),
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
@@ -684,6 +690,7 @@ export class GameEngine {
       quickOrbitAssist: base.quickOrbitAssist || this.pendingQuickOrbit,
     };
     this.pendingSAS = null;
+    this.pendingToggleWings = this.pendingToggleAirbrake = false;
     this.pendingToggleGear = false;
     this.pendingToggleSpotlight = false;
     this.pendingToggleHover = false;
@@ -859,8 +866,10 @@ export class GameEngine {
       const cosY = Math.cos(this.chaseYaw);
 
       const jumpPullback = jump.tunnelIntensity * 9;
+      // Keep the tips and the landing flare above the compact flight deck.
+      const portrait = Math.max(0, 1 - this.camera.aspect);
       const dist =
-        this.chaseDistance +
+        this.chaseDistance * (1 + 1.65 * portrait) +
         jumpPullback +
         this.landingCamBlend * 6 +
         this.dockedCamBlend * 18;
@@ -884,7 +893,9 @@ export class GameEngine {
       this.cameraWorldPos.z = ship.position.z + this.smoothedChaseOffset.z;
       this.cameraInitialized = true;
 
-      const lookDrop = this.landingCamBlend * 3.8;
+      const compact = THREE.MathUtils.clamp((630 - window.innerHeight) / 240, 0, 1);
+      const deckOffset = this.titleScreenOpen ? 0 : Math.max(compact * 0.25, portrait * 0.44);
+      const lookDrop = this.landingCamBlend * 3.8 + deckOffset * dist;
       const lookAhead = 3.5 + this.dockedCamBlend * 14;
       const lookX =
         this.tmpForward.x * lookAhead - basisUp.x * lookDrop - this.smoothedChaseOffset.x;
@@ -988,7 +999,6 @@ export class GameEngine {
     const prevGear = prevState.gearDeployed;
     const prevAutoLand = prevState.autoLandAssist;
     const prevDockingPhase = prevState.dockingPhase;
-    const prevSolar = prevState.solarPanelDeployed;
     const prevLanded = prevState.landed;
 
     // 2. Step orbital, station, NPC & flight physics
@@ -1015,16 +1025,8 @@ export class GameEngine {
     if (ship.autoLandAssist !== prevAutoLand && !stepRes.justLanded) {
       this.sound.playAssistToggle(ship.autoLandAssist);
     }
-    if (ship.solarPanelDeployed !== prevSolar && jump.phase === 'IDLE') {
-      this.sound.playSolarToggle(ship.solarPanelDeployed);
-      if (!stepRes.statusEvent) {
-        this.showStatus(
-          ship.solarPanelDeployed
-            ? 'Vacuum space — Rotating solar array extending'
-            : 'Retracting rotating solar array',
-          2.6
-        );
-      }
+    if (ship.wingsDeployed !== prevState.wingsDeployed) {
+      this.sound.playWingToggle(ship.wingsDeployed);
     }
     if (ship.dockingPhase !== prevDockingPhase) {
       if (ship.dockingPhase === 'DOCKED') {

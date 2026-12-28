@@ -5,7 +5,7 @@ import type { JumpState, ShipState } from '../core/types.ts';
  * Pure WebAudio procedural synthesizer for Astral Horizon.
  * Generates engine thrusters, heavy launchpad ignition roar, VTOL lift,
  * atmospheric wind/Max-Q/reentry roar, radar altimeter descent pings,
- * 3-second warp drive charge crescendo, docking clamps, solar servo hum,
+ * 3-second warp drive charge crescendo, docking clamps, wing servo hum,
  * space ambience, and touchdown chimes.
  */
 export class SoundEngine {
@@ -447,7 +447,7 @@ export class SoundEngine {
     });
   }
 
-  public playSolarToggle(deployed: boolean): void {
+  public playWingToggle(deployed: boolean): void {
     if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
     const t = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();

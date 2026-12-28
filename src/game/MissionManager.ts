@@ -476,7 +476,7 @@ export class MissionManager {
             {
               id: 'clear-atmo',
               label: 'Escape atmosphere into vacuum space',
-              done: ship.solarPanelDeployed || (!ship.landed && ship.atmosphericDensity < 0.001),
+              done: !ship.landed && ship.atmosphericDensity < 0.001,
               progress: clamp01(ship.altitudeASL / Math.max(1, minPe)),
             },
             {

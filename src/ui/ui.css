@@ -1030,30 +1030,6 @@
   gap: 0.45em;
   width: 20em;
 }
-.ah-deck-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.ah-solar {
-  display: flex;
-  gap: 0.5em;
-  font-size: max(9px, 0.7em);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  white-space: nowrap;
-  color: var(--muted);
-}
-.ah-solar b {
-  font-weight: 700;
-}
-.ah-solar[data-deployed='true'] {
-  color: var(--amber);
-}
-.ah-solar[data-deployed='true'] b {
-  color: var(--ice);
-  text-shadow: 0 0 9px rgba(77, 226, 255, 0.6);
-}
 .ah-sas {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1068,7 +1044,7 @@
 .ah-toggles > * {
   grid-column: span 2;
 }
-.ah-toggles > :is(.ah-btn--land, .ah-btn--dock) {
+.ah-toggles > :is(.ah-btn--wings, .ah-btn--airbrake, .ah-btn--land, .ah-btn--dock) {
   grid-column: span 3;
 }
 .ah-deck .ah-btn {
@@ -1096,6 +1072,10 @@
 .ah-toggles .ah-btn--light[aria-pressed='true'] kbd {
   color: #ffe9bd;
 }
+.ah-toggles .ah-btn--airbrake[aria-pressed='true'] {
+  color: #221407;
+  background: var(--amber);
+}
 .ah-toggles .ah-btn--land[aria-pressed='true'] {
   color: #03170f;
   background: linear-gradient(100deg, var(--emerald), var(--ice));
@@ -1104,7 +1084,7 @@
     0 0 16px rgba(75, 232, 190, 0.6);
 }
 .ah-toggles .ah-btn[data-busy='true'] {
-  color: var(--amber);
+  outline: 1px solid var(--amber);
 }
 .ah-toggles .ah-btn--dock[data-phase='docking'] {
   color: var(--ice);
@@ -1822,32 +1802,27 @@
   min-width: 0;
   padding: 0;
 }
-/* SAS modes and toggles share one grid, whose last row the dock button fills up;
-   the solar status takes a row of its own */
+/* Share one grid on compact screens. */
 .ah-hud:not([data-layout='wide']) .ah-deck-controls {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   width: auto;
 }
-.ah-hud:not([data-layout='wide']) .ah-deck-head > .ah-label {
-  display: none;
-}
-.ah-hud:not([data-layout='wide']) :is(.ah-deck-head, .ah-sas, .ah-toggles) {
+.ah-hud:not([data-layout='wide']) :is(.ah-sas, .ah-toggles) {
   display: contents;
 }
 .ah-hud:not([data-layout='wide']) .ah-toggles > * {
   grid-column: auto;
 }
-.ah-hud:not([data-layout='wide']) .ah-toggles > .ah-btn--dock {
+.ah-hud[data-layout='portrait'] .ah-toggles > :is(.ah-btn--airbrake, .ah-btn--dock) {
   grid-column: span 2;
 }
-.ah-hud:not([data-layout='wide']) .ah-solar {
-  order: 1;
-  grid-column: 1 / -1;
-  justify-content: center;
-  font-size: 9px;
-  line-height: 11px;
+.ah-hud[data-layout='landscape'] .ah-toggles > :is(.ah-btn--airbrake, .ah-btn--dock) {
+  grid-column: span 2;
+}
+.ah-hud[data-layout='landscape'] .ah-toggles > .ah-btn--wings {
+  grid-column: span 3;
 }
 .ah-hud[data-layout='landscape'] .ah-gauges {
   align-self: stretch;
@@ -1875,11 +1850,15 @@
     font-size: 10px;
     letter-spacing: 0;
   }
-  .ah-hud[data-layout='landscape'] .ah-toggles > .ah-btn--dock {
-    grid-column: span 3;
+  .ah-hud[data-layout='landscape'] .ah-toggles > :is(.ah-btn--wings, .ah-btn--airbrake, .ah-btn--dock) {
+    grid-column: auto;
   }
-  .ah-hud[data-layout='landscape'] .ah-solar {
-    display: none;
+  .ah-hud[data-layout='landscape'] .ah-btn--airbrake span {
+    font-size: 0;
+  }
+  .ah-hud[data-layout='landscape'] .ah-btn--airbrake span::after {
+    content: 'AIR';
+    font-size: 10px;
   }
   .ah-hud[data-layout='landscape'] .ah-telemetry {
     width: 290px;

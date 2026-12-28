@@ -19,13 +19,19 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `Z` / `X` | Full throttle / cut throttle |
 | `Space` | Vertical VTOL thrust (liftoff / hover climb) |
 | `V` or `Alt` | Gentle vertical descent |
+| `J` / WINGS | Deploy or fold wings for extra lift and lower-speed gliding in atmosphere |
+| `I` / AIRBRAKE | Extend or retract aerodynamic brakes without burning fuel |
+| `B` / BRAKE | Hold for powered reverse thrust in air or space |
 | `G` / `H` | Toggle landing gear / hover assist |
 | `T` or `1`–`6` | Cycle or select SAS mode (`OFF`, `STAB`, `PROGRADE`, `RETROGRADE`, `RADIAL_OUT`, `SURFACE_LEVEL`) |
 | `,` / `.` | Decrease / increase orbital time warp |
 | `C` | Cycle camera (`CHASE` / `COCKPIT` / `ORBITAL`) |
 | `M` | Open / close Galaxy Map (2,001 worlds) |
-| `O` | Quick circular orbit insertion |
+| `O` | Start or cancel orbital ascent. Starting the burn stows wings and airbrakes. |
+| `L` | Auto-land with a forward approach and vertical touchdown from about 25 m above ground |
 | Mouse Drag / Wheel | Orbit & zoom camera |
+
+For a slower glide, deploy the wings and trim the nose slightly up. Airbrakes work with either wing position. During auto-land, the computer releases them as horizontal speed falls through 280 m/s. You can extend them again for a steeper approach.
 
 ### Mobile / iPhone Touch Controls
 - Automatically enabled on phones & tablets (toggleable via the **TOUCH** HUD button):

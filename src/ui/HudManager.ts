@@ -38,6 +38,8 @@ export interface HudActions {
   onCycleCamera: () => void;
   onSetSAS: (mode: SASMode) => void;
   onToggleGear: () => void;
+  onToggleWings: () => void;
+  onToggleAirbrake: () => void;
   onToggleHover: () => void;
   onToggleSpotlight?: () => void;
   onToggleAutoLand?: () => void;
@@ -87,6 +89,8 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['Space', 'Vertical thrust'],
   ['V or Alt', 'Vertical descent'],
   ['B', 'Reverse Brake (360° Sub-Engines)'],
+  ['J', 'Deploy / fold wings'],
+  ['I', 'Toggle airbrakes (no fuel)'],
   ['G / H', 'Gear / hover assist'],
   ['F', 'Ship spotlight on/off'],
   ['L', 'Auto-Land Assist'],
@@ -109,6 +113,8 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['VTOL LIFT', 'Hold for vertical thrust'],
   ['DESC', 'Hold for vertical descent'],
   ['BRAKE', 'Reverse sub-engines'],
+  ['WINGS', 'Deploy / fold for extra lift'],
+  ['AIRBRAKE', 'Toggle aerodynamic braking'],
   ['LIGHT', 'Ship spotlight on/off'],
   ['LAND', 'Auto-Land Assist'],
   ['DOCK', 'Station Docking / Undock'],
@@ -456,8 +462,8 @@ export class HudManager {
   private deck!: HTMLElement;
   private legendPanel!: HTMLElement;
   private legendToggle!: HTMLButtonElement;
-  private solar!: HTMLElement;
-  private solarState!: HTMLElement;
+  private wingButton!: HTMLButtonElement;
+  private airbrakeButton!: HTMLButtonElement;
 
   private reticle!: HTMLElement;
   private reticleHorizon!: HTMLElement;
@@ -904,12 +910,6 @@ export class HudManager {
     deck.appendChild(this.navball.element);
 
     const controls = el('div', 'ah-deck-controls', deck);
-    const head = el('div', 'ah-deck-head', controls);
-    el('span', 'ah-label', head, 'SAS MODE');
-    this.solar = el('div', 'ah-solar', head);
-    this.solar.title = 'Solar array: extends by itself in vacuum';
-    el('span', '', this.solar, 'SOLAR');
-    this.solarState = el('b', '', this.solar);
     const sas = el('div', 'ah-sas', controls);
     for (const { mode, label, title } of SAS_OPTIONS) {
       this.sasButtons.set(
@@ -922,6 +922,10 @@ export class HudManager {
     this.hoverButton = this.keyButton(toggles, 'HOVER', 'H', 'Hover assist', () => this.actions.onToggleHover());
     this.lightButton = this.keyButton(toggles, 'LIGHT', 'F', 'Ship spotlight', () => this.actions.onToggleSpotlight?.());
     this.lightButton.classList.add('ah-btn--light');
+    this.wingButton = this.keyButton(toggles, 'WINGS', 'J', 'Deploy or fold wings for atmospheric lift', this.actions.onToggleWings);
+    this.airbrakeButton = this.keyButton(toggles, 'AIRBRAKE', 'I', 'Toggle atmospheric brakes without using fuel', this.actions.onToggleAirbrake);
+    this.wingButton.classList.add('ah-btn--wings');
+    this.airbrakeButton.classList.add('ah-btn--airbrake');
     this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-Land Assist', () => this.actions.onToggleAutoLand?.());
     this.landButton.classList.add('ah-btn--land');
     this.dockButton = this.keyButton(toggles, 'DOCK', 'K', 'Station docking or undock', () => this.actions.onToggleDocking?.());
@@ -1309,8 +1313,12 @@ export class HudManager {
     // As with landing, a manoeuvre under way can always be cancelled
     this.dockButton.disabled = jump.phase !== 'IDLE' || (free && (ship.landed || inAtmosphere));
 
-    setText(this.solarState, ship.solarPanelDeployed ? 'EXTENDED' : 'STOWED');
-    setData(this.solar, 'deployed', String(ship.solarPanelDeployed));
+    const unavailable = !ship.atmosphericDensity || ship.orbitAssist || jump.phase !== 'IDLE';
+    this.wingButton.disabled = this.airbrakeButton.disabled = unavailable;
+    setPressed(this.wingButton, ship.wingsDeployed);
+    setPressed(this.airbrakeButton, ship.airbrakeDeployed);
+    setData(this.wingButton, 'busy', String(ship.wingProgress > 0 && ship.wingProgress < 1));
+    setData(this.airbrakeButton, 'busy', String(ship.airbrakeProgress > 0 && ship.airbrakeProgress < 1));
   }
 
   private updateBanner(snapshot: GameSnapshot): void {
@@ -1583,7 +1591,7 @@ function flightPrompt(
         : ship.landingStage === 'TRAJECTORY'
           ? 'Auto-Land 2/4 · Trajectory descent — following curved entry path'
           : ship.landingStage === 'BRAKING'
-            ? 'Auto-Land 3/4 · Retrograde braking along trajectory'
+            ? 'Auto-Land 3/4 · Forward approach and flare'
             : 'Auto-Land 4/4 · Final vertical descent — aligning for touchdown';
     return [`${stageText} (throttle/lift to override)`, 'ready'];
   }

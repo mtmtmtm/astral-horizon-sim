@@ -3,7 +3,7 @@ import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.t
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { FlightInput, Vec3 } from '../core/types.ts';
 import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
-import { FlightController } from './flightController.ts';
+import { ballisticTerminalSpeed, FlightController } from './flightController.ts';
 import {
   add, computeOrbitElements, createCircularOrbitState, createLandedState, dot, FORWARD,
   length, multiply, orbitNodeState, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
@@ -14,7 +14,7 @@ const home = getPlanetById('aurelia-prime');
 const moon = getPlanetById('selene-iv');
 const neutral: FlightInput = {
   pitch: 0, yaw: 0, roll: 0, throttleDelta: 0, setThrottle: null,
-  vtolBoost: false, vtolDescend: false, retroBrake: false, toggleGear: false, toggleHoverAssist: false,
+  vtolBoost: false, vtolDescend: false, retroBrake: false, toggleWings: false, toggleAirbrake: false, toggleGear: false, toggleHoverAssist: false,
   toggleAutoLand: false, cycleSAS: false, setSAS: null, timeWarpDelta: 0, cycleCamera: false,
   toggleGalaxyMap: false, quickOrbitAssist: false, toggleDocking: false,
 };
@@ -317,7 +317,8 @@ describe('flight, guidance and surface contact', () => {
     }
     const descent = flight.getShipState();
     expect(descent.landingStage).toBe('FINAL_VERTICAL');
-    expect(descent.altitudeAGL).toBeLessThan(120);
+    expect(descent.altitudeAGL).toBeGreaterThan(20);
+    expect(descent.altitudeAGL).toBeLessThanOrEqual(25);
     expect(descent.gearDeployed).toBe(true);
     flight.step(3, neutral);
     const vertical = flight.getShipState();
@@ -491,15 +492,12 @@ describe('Space Jump', () => {
     throw new Error('Failed to reach jump clearance');
   });
 
-  it('charges for three full seconds, retracting panels before the tunnel opens', () => {
+  it('charges for three full seconds before the tunnel opens', () => {
     const flight = new FlightController(home);
     flight.insertIntoQuickOrbit();
     flight.step(2, neutral);
-    expect(flight.getShipState().solarPanelProgress).toBe(1);
     flight.initiateJump(moon.id);
-    expect(flight.getShipState().solarPanelDeployed).toBe(false);
     flight.step(2.999, neutral);
-    expect(flight.getShipState().solarPanelProgress).toBe(0);
     expect(flight.getJumpState().phase).toBe('CHARGING');
     expect(flight.getJumpState().tunnelIntensity).toBeCloseTo(0.42, 6);
     flight.step(0.001, neutral);
@@ -546,16 +544,14 @@ describe('Space Jump', () => {
 });
 
 describe('vacuum and ground effects', () => {
-  it('opens panels above 2 km and cuts warp below 2.5 km on an airless descent', () => {
+  it('cuts warp below 2.5 km on an airless descent', () => {
     const flight = new FlightController(moon);
     const boost = { ...neutral, vtolBoost: true };
     flight.step(10.8, boost);
     expect(flight.getShipState().altitudeAGL).toBeLessThan(2_000);
-    expect(flight.getShipState().solarPanelDeployed).toBe(false);
     flight.step(0.4, boost);
     flight.step(0.01, neutral);
     expect(flight.getShipState().altitudeAGL).toBeGreaterThan(2_000);
-    expect(flight.getShipState().solarPanelDeployed).toBe(true);
     flight.setTimeWarpIndex(8);
     expect(flight.getTimeWarp()).toBe(1);
     flight.step(1.5, boost);
@@ -568,23 +564,35 @@ describe('vacuum and ground effects', () => {
     expect(flight.getShipState().altitudeAGL).toBeGreaterThan(2_300);
   });
 
-  it('extends and rotates the ring in vacuum, then retracts it in air', () => {
+  it('deploys, reverses mid-sweep and folds the wings independently of the brakes', () => {
     const flight = new FlightController(home);
-    expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
+    const wings = { ...neutral, toggleWings: true };
+    const brakes = { ...neutral, toggleAirbrake: true };
+    expect(flight.getShipState().wingProgress).toBe(0);
+    flight.step(0.75, wings);
+    expect(flight.getShipState().wingProgress).toBeCloseTo(0.5);
+    flight.step(0.25, wings);
+    expect(flight.getShipState().wingProgress).toBeCloseTo(1 / 3);
+    flight.step(0.6, brakes);
+    expect(flight.getShipState()).toMatchObject({ wingProgress: 0, airbrakeProgress: 1 });
+    flight.step(1.6, wings);
+    expect(flight.getShipState()).toMatchObject({ wingProgress: 1, airbrakeProgress: 1 });
+    flight.step(0.5, brakes);
+    expect(flight.getShipState()).toMatchObject({ wingProgress: 1, airbrakeProgress: 0 });
+  });
+
+  it('stows flight surfaces for orbital ascent and leaves them folded in vacuum', () => {
+    const flight = new FlightController(home);
+    const deploy = { ...neutral, toggleWings: true, toggleAirbrake: true };
+    flight.step(2, deploy);
+    flight.step(2, { ...neutral, quickOrbitAssist: true });
+    expect(flight.getShipState()).toMatchObject({ wingProgress: 0, airbrakeProgress: 0 });
     flight.insertIntoQuickOrbit();
-    flight.step(1, neutral);
-    const opening = flight.getShipState();
-    expect(opening).toMatchObject({ solarPanelDeployed: true, solarPanelProgress: 0.65 });
-    flight.step(3, { ...neutral, setSAS: 'RETROGRADE' });
-    expect(flight.getShipState().solarPanelProgress).toBe(1);
-    expect(flight.getShipState().solarPanelAngle).toBeGreaterThan(opening.solarPanelAngle);
-    flight.step(3, { ...neutral, setThrottle: 1 });
-    flight.step(0, { ...neutral, setThrottle: 0 });
-    flight.setTimeWarpIndex(8);
-    flight.step(1, neutral);
-    expect(flight.getShipState().atmosphericDensity).toBeGreaterThanOrEqual(0.002);
-    flight.step(1, neutral);
-    expect(flight.getShipState()).toMatchObject({ solarPanelDeployed: false, solarPanelProgress: 0 });
+    flight.step(2, deploy);
+    expect(flight.getShipState()).toMatchObject({ wingsDeployed: false, airbrakeDeployed: false });
+    const moonFlight = new FlightController(moon);
+    moonFlight.step(2, deploy);
+    expect(moonFlight.getShipState()).toMatchObject({ wingProgress: 0, airbrakeProgress: 0 });
   });
 
   it('swells under VTOL thrust, fades at altitude and bursts again on contact', () => {
@@ -621,6 +629,57 @@ describe('lifting-body flight', () => {
     flight.step(0, neutral);
     return flight;
   }
+
+  it('balances ballistic drag against local gravity at altitude and has no terminal speed in vacuum', () => {
+    const low = ballisticTerminalSpeed(home, 1_000);
+    const high = ballisticTerminalSpeed(home, 35_000);
+    expect(high).toBeGreaterThan(low * 3);
+    for (const altitude of [1_000, 12_000, 35_000]) {
+      const speed = ballisticTerminalSpeed(home, altitude);
+      const rho = home.atmosphereDensity * Math.exp(-altitude / home.atmosphereScaleHeight);
+      expect(S.DRAG_COEFF * rho * speed ** 2).toBeCloseTo(home.mu / (home.radius + altitude) ** 2, 8);
+    }
+    expect(ballisticTerminalSpeed(home, home.atmosphereHeight)).toBe(Infinity);
+    expect(ballisticTerminalSpeed(moon, 100)).toBe(Infinity);
+  });
+
+  it('accelerates below local terminal speed and decelerates above it at different altitudes', () => {
+    for (const altitude of [3_000, 18_000, 35_000]) {
+      const terminal = ballisticTerminalSpeed(home, altitude);
+      for (const ratio of [0.9, 1.1]) {
+        // Fall tail first to isolate axial drag from lift and crossflow.
+        const flight = glide(90, 0, 0, altitude);
+        flight['ship'].velocity = scale(UP, -terminal * ratio);
+        flight.step(0.01, neutral);
+        const change = flight.getShipState().speed - terminal * ratio;
+        expect(Math.sign(change)).toBe(Math.sign(1 - ratio));
+      }
+    }
+  });
+
+  it('supports slower engine-off glides with extended wings', () => {
+    const folded = glide(8, 145);
+    const extended = glide(8, 145);
+    extended.step(2, { ...neutral, toggleWings: true });
+    folded.step(2, neutral);
+    const a = extended.getShipState();
+    const b = folded.getShipState();
+    expect(a.liftG).toBeGreaterThan(b.liftG + 0.2);
+    expect(a.verticalSpeed).toBeGreaterThan(b.verticalSpeed + 4);
+    expect(a.fuel).toBe(1);
+  });
+
+  it.each([true, false])('slows in air without fuel or reverse thrust (wings %s)', wings => {
+    const clean = glide(8);
+    const braking = glide(8);
+    for (const flight of [clean, braking]) {
+      flight.step(1.6, { ...neutral, toggleWings: wings });
+      flight.step(2, { ...neutral, toggleAirbrake: flight === braking });
+    }
+    const ship = braking.getShipState();
+    expect(ship.speed).toBeLessThan(clean.getShipState().speed - 10);
+    expect(ship).toMatchObject({ fuel: 1, throttle: 0, subEngineThrottle: 0, retroBrake: false });
+  });
 
   it('reports local Mach, signed pitch-plane AoA and lift only in flight', () => {
     const zeroAir = { mach: 0, aoaDeg: 0, liftG: 0 };
@@ -783,7 +842,7 @@ describe('orbital traffic and docking', () => {
     expect(station.alignment).toBeCloseTo(1, 10);
     expect(flight.getShipState()).toMatchObject({
       dockingPhase: 'DOCKED', dockingAssist: false, throttle: 0, vtolThrottle: 0,
-      fuel: 1, landed: false, flightPhase: 'ORBIT', solarPanelProgress: 0,
+      fuel: 1, landed: false, flightPhase: 'ORBIT', wingProgress: 0, airbrakeProgress: 0,
       position: add(station.dockPortPosition, scale(station.dockPortNormal, 7.5)),
     });
     expect(flight.step(0, toggle).statusEvent).toContain('Undocked');
@@ -961,7 +1020,17 @@ describe('landing sites and spotlights', () => {
     expect(site.lonDeg).toBeCloseTo(Math.atan2(-6, 4) * 180 / Math.PI);
     expect(length(site.position)).toBeCloseTo(samplePlanetTerrain(planet, site.normal).collisionRadius, 8);
     flight.step(0, { ...neutral, toggleAutoLand: true });
-    for (let i = 0; i < 1100 && !flight.getShipState().landed; i++) flight.step(0.1, neutral);
+    let finalHeight: number | undefined;
+    let forwardAt50 = 0;
+    for (let i = 0; i < 1100 && !flight.getShipState().landed; i++) {
+      flight.step(0.1, neutral);
+      const approach = flight.getShipState();
+      if (approach.altitudeAGL >= 50) forwardAt50 = approach.horizontalSpeed;
+      if (approach.landingStage === 'FINAL_VERTICAL') finalHeight ??= approach.altitudeAGL;
+    }
+    expect(forwardAt50).toBeGreaterThan(10);
+    expect(finalHeight).toBeGreaterThanOrEqual(20);
+    expect(finalHeight).toBeLessThanOrEqual(25);
     const s = flight.getShipState();
     expect(s.landed).toBe(true);
     expect(s.lastTouchdownSpeed).toBeCloseTo(2, 2);
@@ -997,11 +1066,13 @@ describe('trajectory-first landing', () => {
       let maxReverseAngle = 0;
       let brakingThrottle = 0;
       let approachHeading: Vec3 | null = null;
+      let forwardAt50 = 0;
       let touchdown = Infinity;
       let time = 0;
       for (let i = 1; i <= 1_100; i++) {
         const res = flight.step(0.1, neutral);
         const s = flight.getShipState();
+        if (s.altitudeAGL >= 50) forwardAt50 = s.horizontalSpeed;
         maxHeat = Math.max(maxHeat, s.reentryHeat);
         if (s.landingStage === 'BRAKING' && s.horizontalSpeed > 5) {
           const rad = unit(s.position);
@@ -1017,7 +1088,10 @@ describe('trajectory-first landing', () => {
             expect(s.altitudeAGL).toBeLessThan(35_000);
             expect(s.gearDeployed).toBe(false);
           } else if (s.landingStage === 'FINAL_VERTICAL') {
-            expect(s.altitudeAGL).toBeCloseTo(105, -1);
+            expect(forwardAt50).toBeGreaterThan(10);
+            expect(s.altitudeAGL).toBeGreaterThan(24);
+            expect(s.altitudeAGL).toBeLessThanOrEqual(25);
+            expect(s.horizontalSpeed).toBeLessThan(4);
             expect(s.speed).toBeLessThan(22);
             expect(s.reentryHeat).toBeLessThan(0.01);
             expect(s.gearDeployed).toBe(true);
@@ -1061,6 +1135,25 @@ describe('trajectory-first landing', () => {
       }
     });
   }
+
+  it('releases reentry airbrakes in time for a forward approach with wings deployed', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.step(0, { ...neutral, toggleAutoLand: true });
+    let deployed = false;
+    for (let i = 0; i < 1200; i++) {
+      const ship = flight.getShipState();
+      if (ship.altitudeAGL < 100) break;
+      const deploy: boolean = !deployed && ship.atmosphericDensity > 0.005;
+      flight.step(0.1, { ...neutral, toggleAirbrake: deploy, toggleWings: deploy });
+      deployed ||= deploy;
+    }
+    const approach = flight.getShipState();
+    expect(approach).toMatchObject({ wingProgress: 1, airbrakeProgress: 0, landingStage: 'BRAKING' });
+    expect(approach.altitudeAGL).toBeLessThan(100);
+    expect(approach.horizontalSpeed).toBeGreaterThan(15);
+    expect(flight.step(30, neutral).touchdownSpeed).toBeCloseTo(2, 2);
+  });
 
   it('rotates 4 sub-engines across 360 degrees for VTOL, forward boost, descent, and reverse deceleration', () => {
     const flight = new FlightController(home);

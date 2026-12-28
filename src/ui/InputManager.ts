@@ -33,7 +33,7 @@ const HELD_KEYS = new Set([
 
 /** One-shot controls, reported on exactly one frame per press. */
 const EDGE_KEYS = new Set([
-  'KeyZ', 'KeyX', 'KeyG', 'KeyF', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyN', 'KeyO',
+  'KeyZ', 'KeyX', 'KeyG', 'KeyJ', 'KeyI', 'KeyF', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyN', 'KeyO',
   'Period', 'Comma', 'Escape',
   ...Object.keys(SAS_KEYS),
 ]);
@@ -164,6 +164,8 @@ export class InputManager {
       vtolBoost: down('Space'),
       vtolDescend: down('AltLeft', 'KeyV'),
       retroBrake: down('KeyB'),
+      toggleWings: false,
+      toggleAirbrake: false,
       toggleGear: false,
       toggleSpotlight: false,
       toggleHoverAssist: false,
@@ -214,6 +216,12 @@ export class InputManager {
         break;
       case 'KeyX':
         input.setThrottle = 0;
+        break;
+      case 'KeyJ':
+        input.toggleWings = true;
+        break;
+      case 'KeyI':
+        input.toggleAirbrake = true;
         break;
       case 'KeyG':
         input.toggleGear = true;

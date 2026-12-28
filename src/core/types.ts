@@ -256,10 +256,11 @@ export interface ShipState {
   dockingPhase: DockingPhase;
   sasMode: SASMode;
 
-  /** Vacuum solar panel ring state (auto-extends & rotates in vacuum space) */
-  solarPanelDeployed: boolean;
-  solarPanelProgress: number; // 0..1 deployment animation
-  solarPanelAngle: number; // Continuous rotation angle around longitudinal axis (rad)
+  /** Pilot commands and actuator positions (0 folded, 1 fully extended). */
+  wingsDeployed: boolean;
+  wingProgress: number;
+  airbrakeDeployed: boolean;
+  airbrakeProgress: number;
 
   /** Ground-effect exhaust smoke & shake intensity for takeoff & landing (0..1) */
   takeoffSmokeIntensity: number;
@@ -339,6 +340,8 @@ export interface FlightInput {
   vtolDescend: boolean; // V/Alt optional gentle descent thrust
   retroBrake: boolean; // B / Touch BRAKE: rotate 4 sub-engines 180 deg forward to decelerate
   toggleGear: boolean;
+  toggleWings: boolean;
+  toggleAirbrake: boolean;
   toggleSpotlight?: boolean; // F / HUD LIGHT: toggle high-beam hull spotlights
   toggleHoverAssist: boolean;
   toggleAutoLand: boolean; // L: toggle powered precision landing computer

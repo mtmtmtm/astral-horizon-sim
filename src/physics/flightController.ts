@@ -51,7 +51,8 @@ function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolea
     subEngineAngle: landed ? Math.PI / 2 : 0, subEngineThrottle: 0, retroBrake: false, fuel: 1,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, spotlightOn: true, hoverAssist: false, autoLandAssist: false,
     landingStage: null, orbitAssist: false, orbitStage: null, dockingAssist: false, dockingPhase: 'FREE',
-    solarPanelDeployed: false, solarPanelProgress: 0, solarPanelAngle: 0, takeoffSmokeIntensity: 0,
+    wingsDeployed: false, wingProgress: 0, airbrakeDeployed: false, airbrakeProgress: 0,
+    takeoffSmokeIntensity: 0,
     sasMode: landed ? 'SURFACE_LEVEL' : 'STAB', landed,
     altitudeASL: 0, altitudeAGL: 0, verticalSpeed: 0, horizontalSpeed: 0, speed: 0,
     atmosphericDensity: 0, dynamicPressure: 0, mach: 0, aoaDeg: 0, liftG: 0,
@@ -244,6 +245,18 @@ function orbitGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: number)
     throttle, vtolFraction: 0, done: false };
 }
 
+const FINAL_VERTICAL_AGL = 25;
+const AIRBRAKE_RELEASE_SPEED = 280;
+
+/** Conservative terminal speed in a straight fall, excluding extra crossflow,
+ * deployed brakes and lift. This is a planning reference, never a speed cap. */
+export function ballisticTerminalSpeed(planet: PlanetDef, altitude: number): number {
+  const rho = density(planet, altitude);
+  if (!rho) return Infinity;
+  const g = planet.mu / (planet.radius + altitude) ** 2;
+  return Math.sqrt(g / (rho * S.DRAG_COEFF));
+}
+
 interface LandingGuidance {
   stage: LandingStage;
   targetOrientation: Quat | null;
@@ -258,7 +271,7 @@ interface LandingGuidance {
  * and reserve enough height to stop both cross-track and vertical motion. */
 function siteApproach(
   s: ShipState, planet: PlanetDef, radial: Vec3, r: number, agl: number, drift: Vec3,
-  target: LandingTargetState,
+  target: LandingTargetState, aero: Vec3,
 ) {
   const projection = dot(target.normal, radial);
   const offset = difference(target.normal, scale(radial, projection));
@@ -266,7 +279,11 @@ function siteApproach(
   const direction = length(offset) > 1e-10 ? unit(offset) : unit(drift);
   const speed = length(drift);
   const cruise = Math.sqrt(planet.mu / r) * 0.94;
-  const closing = Math.min(cruise, Math.sqrt(2 * 12 * range), range * 0.35);
+  // Leave room for the glide instead of reaching the site kilometres above it.
+  // Limit closing speed by both stopping range and the time left to descend.
+  const clearance = Math.min(agl, r - length(target.position) - S.GEAR_HEIGHT);
+  const height = Math.max(0, clearance - FINAL_VERTICAL_AGL);
+  const closing = Math.min(cruise, Math.sqrt(16 * range + 16) - 4, range * 0.62, 3.5 * range / Math.sqrt(height + 1));
   const desired = scale(direction, closing);
   let lateral = scale(difference(desired, drift), 2);
   // From hover, yaw onto the departure course before building lateral speed.
@@ -283,15 +300,16 @@ function siteApproach(
   }
   lateral = scale(lateral, Math.min(1, 16 / (length(lateral) || 1)));
   const g = planet.mu / (r * r);
-  const reserve = Math.min(planet.atmosphereHeight + 5_000, range * 0.55)
-    + Math.min(500, speed ** 2 / 20);
-  // A raised landing site can be above the local terrain by the time the
-  // vehicle reaches its edge. Start the flare relative to the higher surface.
-  const height = Math.min(agl, r - length(target.position) - S.GEAR_HEIGHT) - reserve - 125;
-  const sink = Math.min(650, Math.sqrt(2 * 13 * Math.max(0, height) + 15 ** 2));
+  // Track a descending path to the site. Match its rate of descent as
+  // well as its height so the ship need not stop above the target.
+  const slope = 0.55;
+  const path = Math.min(planet.atmosphereHeight + 5_000, range * slope);
+  const error = clearance - FINAL_VERTICAL_AGL - path;
+  const sink = Math.min(650, Math.sqrt(26 * height + 16));
   const vertical = dot(s.velocity, radial);
-  const climb = range > 2 ? clamp(-height * 0.45, -sink, 250) : -sink;
-  const lift = clamp(g - speed ** 2 / r + 1.5 * (climb - vertical), -12, S.VTOL_ACCEL);
+  const pathRate = path < planet.atmosphereHeight + 5_000 ? -slope * dot(drift, direction) : 0;
+  const climb = range > 2 ? clamp(pathRate - error * 0.6, -sink, 250) : -sink;
+  const lift = clamp(g - speed ** 2 / r - dot(aero, radial) + 1.5 * (climb - vertical), -12, S.VTOL_ACCEL);
   return { range, departure, podThrust: add(lateral, scale(radial, lift)) };
 }
 
@@ -310,20 +328,14 @@ function landingGuidance(
   const drift = add(s.velocity, scale(radial, -vVert));
   const vHoriz = length(drift);
   const speed = length(s.velocity);
-  const finalAltitude = 105;
-
-  const approach = target ? siteApproach(s, planet, radial, r, agl, drift, target) : null;
-  if ((agl <= finalAltitude && (!approach || approach.range < 2)) || s.landingStage === 'FINAL_VERTICAL') {
+  const altitude = r - planet.radius;
+  const aero = aerodynamicForce(s.velocity, density(planet, altitude), s).force;
+  const approach = target ? siteApproach(s, planet, radial, r, agl, drift, target, aero) : null;
+  if ((agl <= FINAL_VERTICAL_AGL && (!approach || approach.range < 2)) || s.landingStage === 'FINAL_VERTICAL') {
     const { normal } = sampleSurfaceNormal(planet, s.position);
     s.gearDeployed = true;
-    const tilt = clamp((agl - 35) / 70) * Math.min(0.32, vHoriz * 0.018);
-    const slope = clamp(1 - agl / 38);
-    const up = unit(
-      add(
-        add(scale(radial, 1 - slope), scale(normal, slope)),
-        vHoriz > 0.5 ? scale(unit(drift), -tilt) : zero()
-      )
-    );
+    const slope = smoothStep(1 - agl / FINAL_VERTICAL_AGL);
+    const up = unit(add(scale(radial, 1 - slope), scale(normal, slope)));
     // Preserve the last approach heading once horizontal speed is negligible.
     const desiredFwd = headingHint ?? (vHoriz > 0.5 ? unit(drift) : rotate(s.orientation, FORWARD));
     const fwdProj = add(desiredFwd, scale(up, -dot(desiredFwd, up)));
@@ -347,7 +359,7 @@ function landingGuidance(
   const glide = unit(add(heading, scale(radial, pitch)));
   const guidance = { targetOrientation: facing(glide, radial), level: radial, vtolTargetSpeed: null,
     lateralBrake: false, throttle: 0 };
-  s.gearDeployed = false;
+  s.gearDeployed = agl < 70;
 
   // Once committed to the descent, drag and local relief must never restart deorbit.
   if ((s.landingStage === null || s.landingStage === 'DEORBIT') && agl > 2_500 && vHoriz > 18) {
@@ -371,18 +383,30 @@ function landingGuidance(
   // steep ballistic descent, even if the atmosphere supplies no drag.
   const verticalDecel = (S.VTOL_ACCEL - g) * 0.72;
   const brakeTime = speed / (S.VTOL_ACCEL + S.LATERAL_BRAKE_ACCEL - g);
-  const stopDistance = Math.max(vDown ** 2 / (2 * verticalDecel), (vDown + 0.5 * g * brakeTime) * brakeTime / 2);
-  const brakingStartAlt = finalAltitude + 30 + stopDistance + (planet.hasAtmosphere ? 0.85 : 3) * vHoriz;
-  if (s.landingStage !== 'BRAKING' && agl > brakingStartAlt) {
+  // Integrate dv/dt = -a - k*v² at the current density. Re-evaluate every
+  // substep as air thickens, keeping a separate margin for vectoring the pods.
+  const terminalSpeed = ballisticTerminalSpeed(planet, altitude);
+  const k = g / terminalSpeed ** 2;
+  const verticalStop = k ? Math.log1p(k * vDown ** 2 / verticalDecel) / (2 * k)
+    : vDown ** 2 / (2 * verticalDecel);
+  const stopDistance = Math.max(verticalStop, (vDown + 0.5 * g * brakeTime) * brakeTime / 2);
+  const brakingStartAlt = FINAL_VERTICAL_AGL + 30 + stopDistance + (planet.hasAtmosphere ? 0.85 : 3) * vHoriz;
+  // In low gravity a shallow, near-orbital glide can skim the terrain
+  // for minutes. Start bleeding speed before the coast clock slows down.
+  const skimming = agl < WARP_MIN_AGL && vHoriz > 100 && vDown < 0.16 * vHoriz;
+  if (s.landingStage !== 'BRAKING' && agl > brakingStartAlt && !skimming) {
     return { ...guidance, stage: 'TRAJECTORY', throttle: 0 };
   }
 
-  const sinkLimit = Math.sqrt(15 ** 2 + 2 * verticalDecel * Math.max(0, agl - finalAltitude - 18));
-  const lift = clamp(g - vHoriz ** 2 / r + 3 * (vDown - sinkLimit), 0, S.VTOL_ACCEL);
-  // Ease off the pods on shallow low-speed approaches while there is room
-  // to bleed off drift, retaining full braking for steep or fast arrivals.
-  const gentle = agl > finalAltitude + stopDistance + 25 && vHoriz < 150;
-  const reverse = clamp(2 * (vHoriz - 0.001), 0, S.LATERAL_BRAKE_ACCEL + (gentle ? 0 : S.VTOL_ACCEL));
+  // Blend from the high-speed braking envelope to a shallower flare.
+  // Keep forward motion until the last few metres of the approach, but
+  // never push a stationary VTOL landing away from its starting point.
+  const height = Math.max(0, agl - FINAL_VERTICAL_AGL);
+  const flare = Math.min(6, verticalDecel);
+  const sinkLimit = Math.sqrt(16 + 2 * flare * height + 2 * (verticalDecel - flare) * Math.max(0, height - 130));
+  const lift = clamp(g - vHoriz ** 2 / r - dot(aero, radial) + 3 * (vDown - sinkLimit), 0, S.VTOL_ACCEL);
+  const forwardLimit = Math.min(Math.sqrt(24 * height), 0.55 * height);
+  const reverse = clamp(2 * (vHoriz - forwardLimit), 0, S.LATERAL_BRAKE_ACCEL + S.VTOL_ACCEL);
   const podThrust = add(scale(radial, lift), scale(unit(drift), -reverse));
   return { ...guidance, stage: 'BRAKING', podThrust };
 }
@@ -577,10 +601,11 @@ function angleOfAttack(forwardSpeed: number, upSpeed: number) {
 }
 
 /** Return proper acceleration and the signed wing contribution at the same instant. */
-function aerodynamicForce(velocity: Vec3, rho: number, orientation: Quat, spoilers = false) {
+function aerodynamicForce(velocity: Vec3, rho: number, ship: ShipState) {
   const speed = length(velocity);
   if (rho <= 0 || speed < 1e-4) return { force: zero(), lift: 0, alpha: 0 };
 
+  const { orientation, wingProgress, airbrakeProgress, autoLandAssist } = ship;
   const forward = rotate(orientation, FORWARD);
   const right = rotate(orientation, RIGHT);
   const wind = scale(velocity, 1 / speed);
@@ -590,6 +615,10 @@ function aerodynamicForce(velocity: Vec3, rho: number, orientation: Quat, spoile
   const crossFlow = difference(velocity, scale(forward, vFwd));
   const stability = (1 - wing) * 0.25 * clamp((speed - 20) / 80);
   let force = scale(add(velocity, scale(crossFlow, stability)), -S.DRAG_COEFF * rho * speed);
+  // Speed brakes oppose motion even in a sideslip. Limit the load at entry speeds.
+  const q = 0.5 * rho * speed ** 2;
+  const brakeDrag = airbrakeProgress * 32 * Math.tanh(q * 0.001 / 32);
+  force = add(force, scale(wind, -brakeDrag));
   if (!wing) return { force, lift: 0, alpha };
 
   // A cambered lifting body with a broad glide polar. Flow separates beyond
@@ -599,15 +628,19 @@ function aerodynamicForce(velocity: Vec3, rho: number, orientation: Quat, spoile
   const hypersonic = smoothStep((speed - 350) / 1_450);
   const cl = (0.16 * (1 - hypersonic) + 3.8 * Math.sin(clamp(alpha, -stallAngle, stallAngle)))
     * (1 - 0.9 * stall);
-  const loading = 0.5 * rho * speed ** 2 * wing * 0.001;
+  // Increasing span raises effective area and reduces induced drag. The
+  // lifting body still carries the ship with the wings swept aft.
+  const span = smoothStep(wingProgress) * (1 - hypersonic);
+  const loading = q * wing * 0.001 * (1 + 0.85 * span);
   const limit = 38 - 20 * hypersonic;
   // Dump lift on automatic entry to avoid skipping back out of the atmosphere.
-  const lift = limit * Math.tanh(loading * cl * (1 - 0.72 * hypersonic) / limit) * (spoilers ? 0.1 : 1);
+  const lift = limit * Math.tanh(loading * cl * (1 - 0.72 * hypersonic) / limit)
+    * (autoLandAssist ? 0.1 : 1) * (1 - 0.22 * airbrakeProgress);
   // Span cross velocity stays perpendicular to motion even under slip,
   // so lift can bank the flight path without adding or removing energy.
   const liftDir = unit(cross(right, wind));
-  const induced = 0.082 * lift ** 2 / loading;
-  const drag = induced + loading * (0.002 + stall * 0.12);
+  const induced = (0.082 - 0.034 * span) * lift ** 2 / loading;
+  const drag = induced + loading * (0.002 + 0.009 * span + stall * 0.12);
   const keel = -24 * Math.tanh(0.00075 * rho * speed * dot(velocity, right) / 24) * wing;
   force = add(force, add(scale(wind, -drag), scale(right, keel)));
   return { force: add(force, scale(liftDir, lift)), lift, alpha };
@@ -854,6 +887,8 @@ export class FlightController {
     s.fuel = Math.max(s.fuel, 0.5);
     s.gearDeployed = false;
     s.gearProgress = 0;
+    s.wingsDeployed = s.airbrakeDeployed = false;
+    s.wingProgress = s.airbrakeProgress = 0;
     s.hoverAssist = false;
     s.autoLandAssist = false;
     s.dockingAssist = false;
@@ -1021,9 +1056,26 @@ export class FlightController {
         this.clearManeuverNode();
         result.statusEvent = 'Maneuver cancelled by pilot';
       }
+      if (input.toggleWings || input.toggleAirbrake) {
+        if (!s.atmosphericDensity) {
+          result.statusEvent = 'Wings and airbrakes require atmosphere';
+        } else if (s.orbitAssist) {
+          result.statusEvent = 'Cancel orbit burn to use flight surfaces';
+        } else {
+          if (input.toggleWings) {
+            s.wingsDeployed = !s.wingsDeployed;
+            result.statusEvent = s.wingsDeployed ? 'Deploying wings' : 'Folding wings';
+          }
+          if (input.toggleAirbrake) {
+            s.airbrakeDeployed = !s.airbrakeDeployed;
+            result.statusEvent = s.airbrakeDeployed ? 'Airbrakes extended' : 'Airbrakes retracted';
+          }
+        }
+      }
       if (input.quickOrbitAssist && s.dockingPhase !== 'DOCKED') {
         s.orbitAssist = !s.orbitAssist;
         if (s.orbitAssist) {
+          s.wingsDeployed = s.airbrakeDeployed = false;
           s.autoLandAssist = false;
           s.landingStage = null;
           s.dockingAssist = false;
@@ -1191,6 +1243,9 @@ export class FlightController {
       guidance?.targetOrientation ??
       undefined;
     const rho = density(p, r - p.radius);
+    if (!rho) s.wingsDeployed = s.airbrakeDeployed = false;
+    s.wingProgress = clamp(s.wingProgress + (s.wingsDeployed ? 1 : -1) * dt / 1.5);
+    s.airbrakeProgress = clamp(s.airbrakeProgress + (s.airbrakeDeployed ? 1 : -1) * dt / 0.4);
     updateAttitude(
       s,
       radial,
@@ -1221,7 +1276,14 @@ export class FlightController {
     s.landed = false;
     s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + Math.max(s.vtolThrottle, s.subEngineThrottle * 0.6)) * dt);
 
+    // Check the threshold across the same physics step regardless of frame rate.
+    // A pilot who wants a steeper approach can extend the brakes again below it.
+    const entryBraking = s.autoLandAssist && s.airbrakeDeployed
+      && length(cross(radial, s.velocity)) >= AIRBRAKE_RELEASE_SPEED;
     const altitude = this.drift(dt, thrust, rho);
+    if (entryBraking && length(cross(unit(s.position), s.velocity)) < AIRBRAKE_RELEASE_SPEED) {
+      s.airbrakeDeployed = false;
+    }
     const node = this.maneuver?.node;
     if (node?.executing) {
       // Freeze the planned inertial frame through the finite burn. The osculating
@@ -1255,14 +1317,14 @@ export class FlightController {
   private drift(dt: number, thrust: Vec3, rho: number) {
     const s = this.ship;
     const p = this.planet;
-    const force = add(thrust, aerodynamicForce(s.velocity, rho, s.orientation, s.autoLandAssist).force);
+    const force = add(thrust, aerodynamicForce(s.velocity, rho, s).force);
     const accel = add(gravity(s.position, p.mu), force);
     const half = add(s.velocity, scale(accel, dt / 2));
     s.position = add(s.position, scale(half, dt));
     const altitude = length(s.position) - p.radius;
     const endDensity = density(p, altitude);
     const predicted = add(half, scale(accel, dt / 2));
-    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, s.orientation, s.autoLandAssist).force);
+    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, s).force);
     s.velocity = add(half, scale(add(gravity(s.position, p.mu), endForce), dt / 2));
     s.gForce = length(endForce) / 9.81;
     return altitude;
@@ -1336,18 +1398,12 @@ export class FlightController {
     s.horizontalSpeed = Math.sqrt(Math.max(0, dot(s.velocity, s.velocity) - s.verticalSpeed ** 2));
     s.atmosphericDensity = density(p, s.altitudeASL);
     if (!s.landed && s.atmosphericDensity > 0.0005) {
-      const { alpha, lift } = aerodynamicForce(s.velocity, s.atmosphericDensity, s.orientation, s.autoLandAssist);
+      const { alpha, lift } = aerodynamicForce(s.velocity, s.atmosphericDensity, s);
       s.mach = s.speed / soundSpeed(p, s.atmosphericDensity);
       s.aoaDeg = s.speed < 5 ? 0 : clamp(alpha * 180 / Math.PI, -180, 180);
       s.liftG = Math.abs(lift) / 9.81;
     } else {
       s.mach = s.aoaDeg = s.liftG = 0;
-    }
-    s.solarPanelDeployed = !s.landed && s.dockingPhase !== 'DOCKED' && s.atmosphericDensity < 0.002
-      && s.altitudeAGL > 2_000 && this.jump.phase === 'IDLE';
-    s.solarPanelProgress = clamp(s.solarPanelProgress + dt * (s.solarPanelDeployed ? 0.65 : -1.1));
-    if (s.solarPanelProgress > 0.02) {
-      s.solarPanelAngle = (s.solarPanelAngle + dt * 0.55 * s.solarPanelProgress) % (2 * Math.PI);
     }
     const exhaust = p.landable && s.altitudeAGL < 85
       ? (1 - s.altitudeAGL / 85) * clamp(s.throttle * 1.15 + s.vtolThrottle * 1.1) : 0;
