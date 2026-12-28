@@ -10,10 +10,11 @@ import type {
   CameraMode,
   FlightInput,
   GameSnapshot,
+  OrbitPathSample,
   SASMode,
   Vec3,
 } from '../core/types.ts';
-import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
+import { GALAXY_WORLDS, getPlanetById, getSystemForPlanet } from '../data/galaxy.ts';
 import { FlightController } from '../physics/flightController.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
 import { ShipRenderer } from '../render/ShipRenderer.ts';
@@ -98,11 +99,21 @@ export class GameEngine {
   // Pending actions queued by HUD / Galaxy Map buttons
   private pendingSAS: SASMode | null = null;
   private pendingToggleGear = false;
+  private pendingToggleSpotlight = false;
   private pendingToggleHover = false;
   private pendingToggleAutoLand = false;
   private pendingToggleDocking = false;
   private pendingTimeWarpDelta = 0;
   private pendingQuickOrbit = false;
+
+  // Latest sampled orbit path + scratch objects for orbital-view right-click picking
+  private lastOrbitPath: OrbitPathSample | null = null;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pickNdc = new THREE.Vector2();
+  private readonly pickSphere = new THREE.Sphere();
+  private readonly pickHit = new THREE.Vector3();
+  private readonly pickProjA = new THREE.Vector3();
+  private readonly pickProjB = new THREE.Vector3();
 
   // Reusable Three.js scratch vectors
   private readonly tmpQuat = new THREE.Quaternion();
@@ -224,6 +235,16 @@ export class GameEngine {
     this.sound = new SoundEngine();
     this.input = new InputManager(canvas, {
       onUserGesture: () => this.sound.unlock(),
+      onToggleSystemMap: () => {
+        if (this.titleScreenOpen) return;
+        this.sound.unlock();
+        this.sound.playUiClick();
+        if (this.galaxyMapOpen) {
+          this.setGalaxyMapOpen(false);
+        } else {
+          this.openMapInMode('system');
+        }
+      },
     });
 
     this.touchControls = new TouchControls({
@@ -241,7 +262,15 @@ export class GameEngine {
         this.sound.playUiClick();
         this.missionManager.skipCurrentMission(this.flight.getPlanet());
       },
-      onToggleGalaxyMap: () => this.setGalaxyMapOpen(!this.galaxyMapOpen),
+      onToggleGalaxyMap: () => {
+        if (this.galaxyMapOpen) this.setGalaxyMapOpen(false);
+        else this.openMapInMode('galaxy');
+      },
+      onOpenSystemMap: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.openMapInMode('system');
+      },
       onCycleCamera: () => this.cycleCamera(),
       onSetSAS: (mode) => {
         this.sound.unlock();
@@ -250,6 +279,11 @@ export class GameEngine {
       },
       onToggleGear: () => {
         this.pendingToggleGear = true;
+      },
+      onToggleSpotlight: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.pendingToggleSpotlight = true;
       },
       onToggleHover: () => {
         this.pendingToggleHover = true;
@@ -267,6 +301,39 @@ export class GameEngine {
       onQuickOrbit: () => {
         this.sound.playUiClick();
         this.pendingQuickOrbit = true;
+      },
+      onUpdateManeuver: (progradeDv, normalDv, radialDv) => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.flight.updateManeuverNode(progradeDv, normalDv, radialDv);
+      },
+      onExecuteManeuver: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        if (this.flight.executeManeuverNode()) {
+          this.showStatus('Executing planned maneuver burn', 3.4);
+        }
+      },
+      onClearManeuver: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.flight.clearManeuverNode();
+        this.showStatus('Maneuver node cleared', 2.4);
+      },
+      onAutoLandAtTarget: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        const ship = this.flight.getShipState();
+        if (!ship.autoLandAssist) {
+          this.pendingToggleAutoLand = true;
+        }
+        this.showStatus('Auto-Land targeting custom LZ', 3.4);
+      },
+      onClearLandingTarget: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.flight.clearLandingTarget();
+        this.showStatus('Landing target cleared', 2.4);
       },
       onResetSurface: () => {
         this.sound.playUiClick();
@@ -294,6 +361,7 @@ export class GameEngine {
 
     window.addEventListener('resize', this.onResize);
     window.addEventListener('orientationchange', this.onResize);
+    canvas.addEventListener('contextmenu', this.onCanvasContextMenu);
     canvas.addEventListener('webglcontextlost', this.onContextLost, false);
     canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
@@ -314,6 +382,7 @@ export class GameEngine {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('orientationchange', this.onResize);
+    this.canvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.input.dispose();
@@ -393,9 +462,113 @@ export class GameEngine {
     );
   }
 
+  private openMapInMode(mode: 'system' | 'galaxy'): void {
+    this.galaxyMap.setMode(mode);
+    this.setGalaxyMapOpen(true);
+  }
+
+  private onCanvasContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+    if (this.cameraMode !== 'ORBITAL' || this.galaxyMapOpen || this.titleScreenOpen) return;
+
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
+
+    this.sound.unlock();
+    const ship = this.flight.getShipState();
+    const planet = this.flight.getPlanet();
+
+    // 1. Check proximity to the projected orbital trajectory first -> plan a Maneuver Node!
+    if (!ship.landed && this.lastOrbitPath && this.lastOrbitPath.points.length >= 2) {
+      const pts = this.lastOrbitPath.points;
+      const cam = this.cameraWorldPos;
+      let bestDistSq = 24 * 24;
+      let bestPoint: Vec3 | null = null;
+
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        this.pickProjA.set(a.x - cam.x, a.y - cam.y, a.z - cam.z).project(this.camera);
+        this.pickProjB.set(b.x - cam.x, b.y - cam.y, b.z - cam.z).project(this.camera);
+        if (this.pickProjA.z > 1 || this.pickProjB.z > 1) continue;
+
+        const ax = (this.pickProjA.x * 0.5 + 0.5) * rect.width;
+        const ay = (0.5 - this.pickProjA.y * 0.5) * rect.height;
+        const bx = (this.pickProjB.x * 0.5 + 0.5) * rect.width;
+        const by = (0.5 - this.pickProjB.y * 0.5) * rect.height;
+
+        const dx = bx - ax;
+        const dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        const t =
+          lenSq > 1e-4
+            ? Math.max(0, Math.min(1, ((clickX - ax) * dx + (clickY - ay) * dy) / lenSq))
+            : 0;
+        const px = ax + dx * t;
+        const py = ay + dy * t;
+        const dSq = (clickX - px) * (clickX - px) + (clickY - py) * (clickY - py);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestPoint = {
+            x: a.x + (b.x - a.x) * t,
+            y: a.y + (b.y - a.y) * t,
+            z: a.z + (b.z - a.z) * t,
+          };
+        }
+      }
+
+      if (bestPoint) {
+        const node = this.flight.planManeuverNode(bestPoint);
+        if (node) {
+          this.sound.playUiClick();
+          this.showStatus(
+            `Maneuver node planned (${Math.round(node.totalDv)} m/s) — adjust ΔV or click EXECUTE BURN`,
+            4.0
+          );
+          return;
+        }
+      }
+    }
+
+    // 2. Otherwise intersect ray with the active planet sphere -> assign Landing Target (LZ)!
+    this.pickNdc.set((clickX / rect.width) * 2 - 1, -(clickY / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(this.pickNdc, this.camera);
+    this.pickSphere.center.set(
+      -this.cameraWorldPos.x,
+      -this.cameraWorldPos.y,
+      -this.cameraWorldPos.z
+    );
+    this.pickSphere.radius = planet.radius + planet.terrainAmplitude * 0.1;
+
+    if (this.raycaster.ray.intersectSphere(this.pickSphere, this.pickHit)) {
+      if (!planet.landable) {
+        this.showStatus(`${planet.name} is a gas giant — no solid surface to land on`, 3.4);
+        return;
+      }
+      const nx = this.pickHit.x - this.pickSphere.center.x;
+      const ny = this.pickHit.y - this.pickSphere.center.y;
+      const nz = this.pickHit.z - this.pickSphere.center.z;
+      const lz = this.flight.setLandingTarget({ x: nx, y: ny, z: nz }, 'TARGET LZ');
+      if (lz) {
+        this.sound.playUiClick();
+        const ns = lz.latDeg >= 0 ? 'N' : 'S';
+        const ew = lz.lonDeg >= 0 ? 'E' : 'W';
+        this.showStatus(
+          `Landing Target assigned (${Math.abs(lz.latDeg).toFixed(1)}°${ns}, ${Math.abs(lz.lonDeg).toFixed(1)}°${ew}) — click AUTO-LAND HERE or press L`,
+          4.2
+        );
+      }
+    }
+  };
+
   private openMissionTarget(planetId: string): void {
     this.sound.unlock();
     this.sound.playUiClick();
+    const target = getPlanetById(planetId);
+    const current = this.flight.getPlanet();
+    this.galaxyMap.setMode(target.systemId === current.systemId ? 'system' : 'galaxy');
     this.setGalaxyMapOpen(true);
     this.galaxyMap.focusPlanet(planetId);
   }
@@ -439,13 +612,20 @@ export class GameEngine {
       this.statusMessage && this.elapsedTime < this.statusTimeoutAt
         ? this.statusMessage
         : null;
+    const planet = this.flight.getPlanet();
+    const maneuverNode = this.flight.getManeuverNode();
+    const maneuverPreviewPoints = maneuverNode ? this.flight.getManeuverPreviewPath(120) : [];
     return {
-      planet: this.flight.getPlanet(),
+      planet,
+      system: getSystemForPlanet(planet.id),
       ship: this.flight.getShipState(),
       orbit: this.flight.getOrbitElements(),
       jump: this.flight.getJumpState(),
       station: this.flight.getStationState(),
       npcShips: this.flight.getNpcShips(),
+      maneuverNode,
+      maneuverPreviewPoints,
+      landingTarget: this.flight.getLandingTarget(),
       cameraMode: this.cameraMode,
       timeWarp: this.flight.getTimeWarp(),
       galaxyMapOpen: this.galaxyMapOpen,
@@ -474,6 +654,7 @@ export class GameEngine {
       retroBrake: base.retroBrake || touch.retroBrake,
       setSAS: this.pendingSAS ?? base.setSAS,
       toggleGear: base.toggleGear || this.pendingToggleGear,
+      toggleSpotlight: Boolean(base.toggleSpotlight || this.pendingToggleSpotlight),
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
       toggleAutoLand: base.toggleAutoLand || this.pendingToggleAutoLand,
       toggleDocking: base.toggleDocking || this.pendingToggleDocking,
@@ -482,6 +663,7 @@ export class GameEngine {
     };
     this.pendingSAS = null;
     this.pendingToggleGear = false;
+    this.pendingToggleSpotlight = false;
     this.pendingToggleHover = false;
     this.pendingToggleAutoLand = false;
     this.pendingToggleDocking = false;
@@ -775,7 +957,8 @@ export class GameEngine {
     // 1. Gather keyboard + touch + HUD button inputs
     const rawInput = this.input.consumeFrameInput(this.galaxyMapOpen || this.titleScreenOpen);
     if (!this.titleScreenOpen && rawInput.toggleGalaxyMap) {
-      this.setGalaxyMapOpen(!this.galaxyMapOpen);
+      if (this.galaxyMapOpen) this.setGalaxyMapOpen(false);
+      else this.openMapInMode('galaxy');
     }
     if (!this.titleScreenOpen && !this.galaxyMapOpen && rawInput.cycleCamera) {
       this.cycleCamera();
@@ -885,7 +1068,13 @@ export class GameEngine {
 
     // 5. Update 3D Renderers
     const orbitPath = this.flight.getOrbitPath(180);
-    this.planetRenderer.update(ship.position, this.cameraWorldPos, this.elapsedTime, dt);
+    this.lastOrbitPath = orbitPath;
+    const system = getSystemForPlanet(planet.id);
+    const maneuverNode = this.flight.getManeuverNode();
+    const maneuverPreviewPoints = maneuverNode ? this.flight.getManeuverPreviewPath(120) : [];
+    const landingTarget = this.flight.getLandingTarget();
+
+    // Update ship first so SHIP_SPOTLIGHT_UNIFORMS reflect the ship's latest world-to-camera beam
     this.shipRenderer.update(
       ship,
       this.cameraWorldPos,
@@ -893,6 +1082,7 @@ export class GameEngine {
       this.elapsedTime,
       jump
     );
+    this.planetRenderer.update(ship.position, this.cameraWorldPos, this.elapsedTime, dt);
     this.stationRenderer.update(
       station,
       npcShips,
@@ -907,7 +1097,13 @@ export class GameEngine {
       jump,
       this.cameraWorldPos,
       this.cameraMode,
-      this.elapsedTime
+      this.elapsedTime,
+      {
+        system,
+        maneuverNode,
+        maneuverPreviewPoints,
+        landingTarget,
+      }
     );
 
     // 6. Render HDR WebGL frame (with graceful non-bloom fallback)

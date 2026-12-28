@@ -6,7 +6,7 @@ import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
 import { FlightController } from './flightController.ts';
 import {
   add, computeOrbitElements, createCircularOrbitState, createLandedState, dot, FORWARD,
-  length, multiply, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
+  length, multiply, orbitNodeState, rotate, sampleOrbitPath, sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
 import { OrbitalTraffic } from './orbitalTraffic.ts';
 
@@ -75,6 +75,12 @@ describe('two-body mechanics', () => {
     const n = Math.sqrt(home.mu / a ** 3);
     expect(orbit.timeToApoapsis).toBeCloseTo((Math.PI / 2 + e) / n, 10);
     expect(orbit.timeToPeriapsis).toBeCloseTo((3 * Math.PI / 2 + e) / n, 10);
+    const node = orbitNodeState(position, orbit, orbit.apoapsisPoint!, home)!;
+    expect(node.timeToNode).toBeCloseTo(orbit.timeToApoapsis, 9);
+    expect(length(node.velocity)).toBeCloseTo(Math.sqrt(home.mu * (2 / orbit.apoapsisRadius - 1 / a)), 9);
+    const again = orbitNodeState(orbit.apoapsisPoint!, computeOrbitElements(node.position, node.velocity, home), position, home)!;
+    expect(again.timeToNode).toBeCloseTo(orbit.period - orbit.timeToApoapsis, 9);
+    expect(length(add(again.velocity, scale(velocity, -1)))).toBeLessThan(1e-8);
   });
 
   it.each([1, 1.3])('limits open paths to the visible branch at %s times escape speed', (factor) => {
@@ -93,6 +99,8 @@ describe('two-body mechanics', () => {
     expect(path.isEscape).toBe(true);
     expect(path.points[30].x).toBeCloseTo(position.x, 8);
     expect(Math.max(...path.points.map(length))).toBeCloseTo(home.radius * 8, 7);
+    expect(orbitNodeState(position, orbit, path.points[29], home)).toBeNull();
+    expect(orbitNodeState(position, orbit, path.points[31], home)!.timeToNode).toBeGreaterThan(0);
   });
 
   it('keeps vertical trajectories finite at rest, on ascent and in free fall', () => {
@@ -825,6 +833,152 @@ describe('orbital traffic and docking', () => {
 
 });
 
+describe('maneuver planning and automated burns', () => {
+  it('wraps forward, previews the adjusted RTN burn and executes a timed apoapsis raise', () => {
+    const flight = new FlightController(home);
+    expect(flight.planManeuverNode(UP)).toBeNull();
+    expect(flight.getManeuverPreviewPath()).toEqual([]);
+    flight.insertIntoQuickOrbit();
+    const s = flight.getShipState();
+    const orbit = flight.getOrbitElements();
+    const r = length(s.position);
+    const ahead = scale(unit(s.velocity), r);
+    expect(flight.planManeuverNode(s.position)!.timeToNode).toBe(0);
+    expect(flight.planManeuverNode(scale(ahead, -1))!.timeToNode).toBeCloseTo(orbit.period * 0.75, 8);
+    const node = flight.planManeuverNode(ahead)!;
+    expect(node).toMatchObject({ progradeDv: 150, radialDv: 0, normalDv: 0, executing: false, phase: 'PLANNED' });
+    expect(node.timeToNode).toBeCloseTo(orbit.period / 4, 8);
+    flight.updateManeuverNode(120, 30, -40);
+    expect(flight.getManeuverNode()).toMatchObject({ totalDv: 130, remainingDv: 130, id: node.id });
+    const preview = flight.getManeuverPreviewPath(64);
+    expect(preview).toHaveLength(65);
+    expect(preview[0]).toEqual(node.position);
+    const normal = unit(orbit.angularMomentum);
+    expect(dot(preview[1], normal)).toBeGreaterThan(0);
+    expect(length(preview[1])).toBeLessThan(r);
+    flight.step(3, neutral);
+    expect(flight.getManeuverNode()!.timeToNode).toBeCloseTo(node.timeToNode - 3, 5);
+    flight.updateManeuverNode(120, 0, 0);
+    const ap = 2 / (2 / r - (s.speed + 120) ** 2 / home.mu) - r;
+    expect(Math.max(...flight.getManeuverPreviewPath().map(length))).toBeCloseTo(ap, 2);
+    expect(flight.executeManeuverNode()).toBe(true);
+    const phases = new Set<string>();
+    let previous = 120;
+    let completed = false;
+    for (let i = 0; i < 400; i++) {
+      const event = flight.step(0.1, neutral);
+      const next = flight.getManeuverNode();
+      if (!next) {
+        expect(event.statusEvent).toBe('Maneuver burn complete');
+        completed = true;
+        break;
+      }
+      phases.add(next.phase);
+      expect(flight.getTimeWarp()).toBe(next.phase === 'WARPING' ? 50 : 1);
+      if (next.phase === 'BURNING') {
+        expect(next.remainingDv).toBeLessThan(previous);
+        previous = next.remainingDv;
+      } else expect(flight.getShipState().throttle).toBe(0);
+    }
+    expect(completed).toBe(true);
+    expect([...phases]).toEqual(['WARPING', 'ALIGNING', 'BURNING']);
+    expect(flight.getShipState()).toMatchObject({ throttle: 0, sasMode: 'STAB' });
+    expect(flight.getManeuverPreviewPath()).toEqual([]);
+    const result = flight.getOrbitElements();
+    expect(result.apoapsisRadius).toBeGreaterThan(r);
+    // A finite burn stops within 1.2 m/s of the requested impulse.
+    const achieved = Math.sqrt(home.mu * (2 / r - 2 / (r + result.apoapsisRadius))) - s.speed;
+    expect(Math.abs(achieved - 120)).toBeLessThan(1.2);
+    expect(Math.abs(result.periapsisRadius - r)).toBeLessThan(2);
+  });
+
+  it('takes control from other assists and relinquishes throttle and warp on pilot override', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    for (const override of [{ pitch: 1 }, { yaw: -1 }, { setThrottle: 0 }, { throttleDelta: -1 },
+      { vtolBoost: true }, { vtolDescend: true }, { retroBrake: true }]) {
+      flight.step(0, { ...neutral, toggleAutoLand: true });
+      flight.planManeuverNode(flight.getShipState().velocity);
+      expect(flight.executeManeuverNode()).toBe(true);
+      expect(flight.getShipState().autoLandAssist).toBe(false);
+      flight.step(0.1, neutral);
+      flight.step(0.01, { ...neutral, ...override });
+      expect(flight.getTimeWarp()).toBe(1);
+      expect(flight.getManeuverNode()).toBeNull();
+      expect(flight.getShipState().throttle).toBe(0);
+    }
+  });
+
+  it('stops thrust immediately when the pilot interrupts a burn at the current position', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.planManeuverNode(flight.getShipState().position);
+    expect(flight.executeManeuverNode()).toBe(true);
+    flight.step(0.5, neutral);
+    expect(flight.getManeuverNode()).toMatchObject({ phase: 'BURNING', timeToNode: 0 });
+    expect(flight.getShipState().throttle).toBe(1);
+    flight.step(0.1, { ...neutral, pitch: -0.8 });
+    expect(flight.getManeuverNode()).toBeNull();
+    expect(flight.getShipState()).toMatchObject({ throttle: 0, sasMode: 'STAB' });
+  });
+});
+
+describe('landing sites and spotlights', () => {
+  it('toggles the initially lit spotlights on the ground and in orbit', () => {
+    const flight = new FlightController(home);
+    expect(flight.getShipState().spotlightOn).toBe(true);
+    const toggle = { ...neutral, toggleSpotlight: true };
+    expect(flight.step(0.1, toggle).statusEvent).toBe('Ship spotlights OFF');
+    expect(flight.getShipState().spotlightOn).toBe(false);
+    flight.insertIntoQuickOrbit();
+    expect(flight.step(0.1, toggle).statusEvent).toBe('Ship spotlights ON');
+    expect(flight.getShipState().spotlightOn).toBe(true);
+  });
+
+  it('rejects invalid sites and clears planet-specific navigation on jump', () => {
+    expect(new FlightController(getPlanetById('kronos-major')).setLandingTarget(UP)).toBeNull();
+    const flight = new FlightController(home);
+    expect(flight.setLandingTarget(scale(UP, 0))).toBeNull();
+    flight.insertIntoQuickOrbit();
+    flight.setLandingTarget(UP);
+    flight.clearLandingTarget();
+    expect(flight.getLandingTarget()).toBeNull();
+    flight.setLandingTarget(UP);
+    flight.planManeuverNode(flight.getShipState().velocity);
+    flight.executeManeuverNode();
+    expect(flight.initiateJump(moon.id).ok).toBe(true);
+    expect(flight.getLandingTarget()).toBeNull();
+    expect(flight.getManeuverNode()).toBeNull();
+  });
+
+  it.each([home, moon, getPlanetById('pyros-forge')])('lands at an off-plane site on $name', planet => {
+    const flight = new FlightController(planet);
+    flight.insertIntoQuickOrbit();
+    const site = flight.setLandingTarget({ x: 4, y: 5, z: -6 }, 'Survey')!;
+    expect(site.label).toBe('Survey');
+    expect(length(site.normal)).toBeCloseTo(1, 12);
+    expect(site.latDeg).toBeCloseTo(Math.asin(5 / Math.sqrt(77)) * 180 / Math.PI);
+    expect(site.lonDeg).toBeCloseTo(Math.atan2(-6, 4) * 180 / Math.PI);
+    expect(length(site.position)).toBeCloseTo(samplePlanetTerrain(planet, site.normal).collisionRadius, 8);
+    flight.step(0, { ...neutral, toggleAutoLand: true });
+    for (let i = 0; i < 1100 && !flight.getShipState().landed; i++) flight.step(0.1, neutral);
+    const s = flight.getShipState();
+    expect(s.landed).toBe(true);
+    expect(s.lastTouchdownSpeed).toBeCloseTo(2, 2);
+    expect(flight.getLandingTarget()!.distanceToShip).toBeCloseTo(length(add(site.position, scale(s.position, -1))), 8);
+    expect(flight.getLandingTarget()!.distanceToShip).toBeLessThan(S.GEAR_HEIGHT + 1);
+  });
+
+  it('clears the steep ramp before descending onto the raised lunar pad', () => {
+    const flight = new FlightController(moon);
+    flight.insertIntoQuickOrbit();
+    flight.setLandingTarget(moon.launchpadDir, 'Launchpad Alpha');
+    const result = flight.step(100, { ...neutral, toggleAutoLand: true });
+    expect(result.touchdownSpeed).toBeCloseTo(2, 2);
+    expect(flight.getShipState().landingScore).toBe('STARPORT PAD TOUCHDOWN');
+  });
+});
+
 describe('trajectory-first landing', () => {
   for (const world of [home, moon, getPlanetById('pyros-forge')]) {
     it.each(['station lane', '150 km'])('lands on ' + world.name + ' from %s', start => {
@@ -838,7 +992,9 @@ describe('trajectory-first landing', () => {
       const stages: string[] = [];
       let maxHeat = 0;
       let maxCoastThrust = 0;
-      let minCoastAlignment = 1;
+      let minForwardAlignment = 1;
+      let maxMainThrottle = 0;
+      let maxReverseAngle = 0;
       let brakingThrottle = 0;
       let approachHeading: Vec3 | null = null;
       let touchdown = Infinity;
@@ -867,11 +1023,20 @@ describe('trajectory-first landing', () => {
             expect(s.gearDeployed).toBe(true);
           }
         }
-        if (s.landingStage === 'TRAJECTORY') {
-          maxCoastThrust = Math.max(maxCoastThrust, s.throttle + s.vtolThrottle);
-          minCoastAlignment = Math.min(minCoastAlignment, -dot(rotate(s.orientation, FORWARD), unit(s.velocity)));
+        if (s.landingStage && s.landingStage !== 'DEORBIT') {
+          const horizontal = add(s.velocity, scale(unit(s.position), -s.verticalSpeed));
+          if (length(horizontal) > 1e-5) {
+            minForwardAlignment = Math.min(minForwardAlignment, dot(rotate(s.orientation, FORWARD), unit(horizontal)));
+          }
+          maxMainThrottle = Math.max(maxMainThrottle, s.throttle);
         }
-        if (s.landingStage === 'BRAKING') brakingThrottle = Math.max(brakingThrottle, s.throttle);
+        if (s.landingStage === 'TRAJECTORY') {
+          maxCoastThrust = Math.max(maxCoastThrust, s.throttle + s.vtolThrottle + s.subEngineThrottle);
+        }
+        if (s.landingStage === 'BRAKING' && s.retroBrake) {
+          brakingThrottle = Math.max(brakingThrottle, s.subEngineThrottle);
+          maxReverseAngle = Math.max(maxReverseAngle, s.subEngineAngle);
+        }
         if (res.justLanded) {
           touchdown = res.touchdownSpeed;
           time = i / 10;
@@ -880,8 +1045,10 @@ describe('trajectory-first landing', () => {
       }
       expect(stages).toEqual(['DEORBIT', 'TRAJECTORY', 'BRAKING', 'FINAL_VERTICAL']);
       expect(maxCoastThrust).toBe(0);
-      expect(minCoastAlignment).toBeGreaterThan(0.99);
-      expect(brakingThrottle).toBeGreaterThan(0.4);
+      expect(maxMainThrottle).toBe(0);
+      expect(minForwardAlignment).toBeGreaterThan(0.9);
+      expect(maxReverseAngle).toBeGreaterThan(3);
+      expect(brakingThrottle).toBeCloseTo(1);
       if (world.hasAtmosphere) expect(maxHeat).toBeGreaterThan(0.9);
       else expect(maxHeat).toBe(0);
       expect(time).toBeGreaterThan(45);

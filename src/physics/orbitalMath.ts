@@ -149,6 +149,36 @@ export function computeOrbitElements(position: Vec3, velocity: Vec3, planet: Pla
   };
 }
 
+/** Project a picked direction onto the current conic and recover its RTN frame and flight time. */
+export function orbitNodeState(position: Vec3, orbit: OrbitElements, worldPos: Vec3, planet: PlanetDef) {
+  if (!orbit.valid) return null;
+  const normal = unit(orbit.angularMomentum);
+  const projected = add(worldPos, scale(normal, -dot(worldPos, normal)));
+  if (!(length(projected) > 1e-9)) return null;
+  const radial = unit(projected);
+  const tangent = cross(normal, radial);
+  const e = orbit.eccentricity;
+  const denominator = 1 + dot(orbit.eccentricityVec, radial);
+  if (!(denominator > 0)) return null;
+  const point = scale(radial, orbit.semiLatusRectum / denominator);
+  // Inverting e = (v x h)/mu - R retains the radial speed on eccentric orbits.
+  const velocity = scale(cross(normal, add(orbit.eccentricityVec, radial)), planet.mu / length(orbit.angularMomentum));
+  let timeToNode: number;
+  if (e < 1e-10) {
+    const start = unit(position);
+    const angle = Math.atan2(dot(cross(start, radial), normal), dot(start, radial));
+    timeToNode = angle * orbit.period / TAU;
+  } else {
+    // Signed periapsis epochs work on both branches of an open conic as well.
+    const atNode = computeOrbitElements(point, velocity, planet);
+    timeToNode = orbit.timeToPeriapsis - atNode.timeToPeriapsis;
+  }
+  if (length(add(unit(position), scale(radial, -1))) < 1e-12) timeToNode = 0;
+  if (orbit.isBound) timeToNode = ((timeToNode % orbit.period) + orbit.period) % orbit.period;
+  if (!Number.isFinite(timeToNode) || timeToNode < -1e-7) return null;
+  return { position: point, velocity, radial, tangent, normal, timeToNode: Math.max(0, timeToNode) };
+}
+
 export function gravity(position: Vec3, mu: number): Vec3 {
   const r = length(position);
   return scale(position, -mu / (r ** 3 || 1));
@@ -224,7 +254,7 @@ function ballisticArc(
 }
 
 export function sampleOrbitPath(
-  position: Vec3, velocity: Vec3, planet: PlanetDef, segments = 160,
+  position: Vec3, velocity: Vec3, planet: PlanetDef, segments = 160, fromPosition = false,
 ): OrbitPathSample {
   const orbit = computeOrbitElements(position, velocity, planet);
   const { eccentricity: e, semiLatusRectum: p, periapsisPoint, apoapsisPoint } = orbit;
@@ -252,11 +282,13 @@ export function sampleOrbitPath(
   const center = closed ? 0 : clamp(orbit.trueAnomaly, -limit, limit);
   const split = Math.floor(count / 2);
   for (let i = 0; i <= count; i++) {
-    const nu = closed ? -Math.PI + TAU * i / count
+    const nu = fromPosition ? orbit.trueAnomaly + (closed ? TAU : limit - orbit.trueAnomaly) * i / count
+      : closed ? -Math.PI + TAU * i / count
       : i <= split ? -limit + (center + limit) * i / split
         : center + (limit - center) * (i - split) / (count - split);
     result.points.push(pointAt(nu));
   }
+  if (fromPosition) result.points[0] = { ...position };
   if (closed) result.points[count] = { ...result.points[0] };
 
   // Only search forward. An outbound escape may have a buried periapsis in its past.

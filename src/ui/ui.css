@@ -412,6 +412,8 @@
 .ah-notices,
 .ah-telemetry,
 .ah-mission,
+.ah-planner,
+.ah-zone,
 .ah-deck,
 .ah-legend,
 .ah-reticle {
@@ -748,7 +750,8 @@
   transform: rotate(45deg);
   transition: transform 160ms;
 }
-.ah-hud[data-mission='open'] .ah-chevron {
+.ah-hud[data-mission='open'] .ah-mission-head .ah-chevron,
+.ah-planner[data-open='true'] .ah-chevron {
   margin-top: 0.2em;
   transform: rotate(225deg);
 }
@@ -764,7 +767,7 @@
   flex-direction: column;
   gap: 0.6em;
   /* Ends above the flight deck, which reaches this far in narrow windows */
-  max-height: calc(100vh - 23em);
+  max-height: calc(100vh - 25.4em);
   padding: 0.1em 1em 0.9em;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1058,10 +1061,15 @@
 }
 .ah-toggles {
   display: grid;
-  /* The last one also has to hold "DOCKING" */
-  grid-template-columns: 1fr 1.12fr 1fr 1.42fr;
+  grid-template-columns: repeat(6, 1fr);
   gap: 0.35em;
   margin-top: 0.5em;
+}
+.ah-toggles > * {
+  grid-column: span 2;
+}
+.ah-toggles > :is(.ah-btn--land, .ah-btn--dock) {
+  grid-column: span 3;
 }
 .ah-deck .ah-btn {
   padding: 0;
@@ -1077,6 +1085,16 @@
   color: var(--emerald);
   background: rgba(75, 232, 154, 0.17);
   box-shadow: 0 0 12px rgba(75, 232, 154, 0.28);
+}
+.ah-toggles .ah-btn--light[aria-pressed='true'] {
+  color: #2a1a02;
+  background: linear-gradient(180deg, #fff8e6, #ffd98f);
+  box-shadow:
+    0 0 0 1px rgba(255, 244, 214, 0.7),
+    0 0 18px rgba(255, 214, 140, 0.65);
+}
+.ah-toggles .ah-btn--light[aria-pressed='true'] kbd {
+  color: #ffe9bd;
 }
 .ah-toggles .ah-btn--land[aria-pressed='true'] {
   color: #03170f;
@@ -1195,6 +1213,217 @@
   }
 }
 
+/* ------------------------------------- maneuver planner and landing target
+   Bottom corners on large screens, beside the flight deck. */
+
+.ah-hint {
+  max-width: 100%;
+  padding: 0.35em 1em;
+  border-radius: 1.2em;
+  font-size: max(10.5px, 0.88em);
+  text-align: center;
+  text-wrap: balance;
+  color: #c9dcee;
+  background: rgba(5, 12, 22, 0.66);
+  box-shadow: inset 0 0 0 1px rgba(77, 226, 255, 0.28);
+}
+.ah-ops {
+  display: contents;
+}
+.ah-planner,
+.ah-zone {
+  position: absolute;
+  bottom: calc(0.9em + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+  padding: 0.7em 0.9em 0.8em;
+  pointer-events: auto;
+}
+.ah-planner {
+  left: calc(0.9em + var(--safe-left));
+  width: 22.4em;
+  border-color: rgba(77, 226, 255, 0.4);
+}
+.ah-planner-head,
+.ah-zone-head {
+  display: flex;
+  align-items: center;
+  gap: 0.7em;
+}
+.ah-planner-head {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0.3em;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  background: none;
+  cursor: pointer;
+}
+.ah-planner-head strong,
+.ah-zone-head strong {
+  flex: 1;
+  font-size: 0.95em;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.ah-planner .ah-badge[data-tone='warp'] {
+  --tone: var(--violet);
+}
+.ah-planner .ah-badge[data-tone='burn'] {
+  --tone: #ff8a4c;
+  animation: ah-blink 700ms ease-in-out infinite alternate;
+}
+@keyframes ah-blink {
+  to {
+    opacity: 0.55;
+  }
+}
+.ah-ops-stats {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.6em;
+}
+.ah-ops-stats > div {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45em;
+}
+.ah-ops-stats dd {
+  font-weight: 600;
+  word-spacing: -0.3em;
+}
+.ah-axes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35em;
+}
+.ah-axis {
+  --axis: #c8f24a;
+  display: grid;
+  grid-template-columns: 5.5em repeat(2, 2.45em) minmax(0, 1fr) repeat(2, 2.45em);
+  align-items: center;
+  gap: 0.25em;
+}
+.ah-axis[data-axis='nrm'] {
+  --axis: #d08bff;
+}
+.ah-axis[data-axis='rad'] {
+  --axis: #5cc8ff;
+}
+.ah-axis .ah-label {
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--axis) 80%, white);
+}
+.ah-axis output {
+  font-weight: 700;
+  text-align: center;
+  color: var(--axis);
+}
+.ah-axis output[data-zero='true'] {
+  font-weight: 500;
+  color: var(--muted);
+}
+.ah-axis .ah-btn {
+  height: 2.2em;
+  padding: 0;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ah-ops-footer {
+  display: flex;
+  gap: 0.45em;
+}
+.ah-ops-footer .ah-cta {
+  flex: 1;
+  min-width: 0;
+  height: 2.5em;
+  padding: 0 0.6em;
+  font-size: max(11px, 0.92em);
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.ah-ops-footer .ah-btn {
+  height: auto;
+}
+.ah-execute:not(:disabled) {
+  background: linear-gradient(100deg, var(--ice), #8df3ff);
+  box-shadow:
+    0 0 0 1px rgba(190, 246, 255, 0.6),
+    0 0 22px rgba(77, 226, 255, 0.55);
+}
+.ah-planner[data-open='false'] > :not(.ah-planner-head) {
+  display: none;
+}
+
+/* Above the button of the controls list, which opens over it */
+.ah-zone {
+  right: calc(0.9em + var(--safe-right));
+  bottom: calc(3.7em + var(--safe-bottom));
+  width: 16.5em;
+  border-color: rgba(75, 232, 154, 0.42);
+}
+.ah-zone-mark {
+  flex: none;
+  width: 0.95em;
+  height: 0.95em;
+  border: 2px solid var(--emerald);
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--emerald) 1.5px, transparent 2px);
+  box-shadow: 0 0 10px rgba(75, 232, 154, 0.6);
+}
+.ah-zone-head .ah-value {
+  color: var(--emerald);
+}
+.ah-zone .ah-ops-footer > button {
+  padding: 0 0.55em;
+  letter-spacing: 0;
+}
+.ah-zone-land:not(:disabled) {
+  background: var(--emerald);
+}
+.ah-zone-land:hover:not(:disabled) {
+  background: #93f5c6;
+}
+.ah-zone-land[aria-pressed='true']:not(:disabled) {
+  background: linear-gradient(100deg, var(--emerald), var(--ice));
+  box-shadow: 0 0 16px rgba(75, 232, 190, 0.6);
+}
+.ah-hud[data-layout='wide'][data-legend='open'] .ah-zone {
+  display: none;
+}
+
+/* The deck reaches further left here: names and values above their buttons */
+@media (max-width: 1239px) {
+  .ah-hud[data-layout='wide'] .ah-planner {
+    width: 16.5em;
+  }
+  .ah-hud[data-layout='wide'] .ah-ops-stats {
+    flex-wrap: wrap;
+    gap: 0.1em 0.8em;
+  }
+  .ah-hud[data-layout='wide'] .ah-axis {
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .ah-hud[data-layout='wide'] .ah-axis :is(.ah-label, output) {
+    grid-row: 1;
+    grid-column: span 2;
+  }
+  .ah-hud[data-layout='wide'] .ah-axis output {
+    text-align: right;
+  }
+}
+/* The planner needs the lower half of the telemetry column */
+@media (max-height: 800px) {
+  .ah-hud[data-layout='wide']:has(.ah-planner:not([hidden])[data-open='true']) .ah-telemetry-group + .ah-telemetry-group {
+    display: none;
+  }
+}
+
 /* Only the compact layouts show these */
 .ah-summary,
 .ah-telemetry-toggle,
@@ -1226,7 +1455,7 @@
   min-height: 40px;
 }
 .ah-hud[data-touch='true'] .ah-mission-body {
-  max-height: calc(100vh - 4em - 316px);
+  max-height: calc(100vh - 4em - 361px);
 }
 .ah-hud[data-touch='true'] .ah-notices {
   max-width: min(50em, 100% - 42em - 80px);
@@ -1236,6 +1465,49 @@
   bottom: auto;
   flex-direction: column-reverse;
   justify-content: flex-end;
+}
+
+/* The bottom corners belong to the thumbs: both cards take the mission's place */
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-ops:not([hidden]) {
+  position: absolute;
+  z-index: 2;
+  top: calc(1.9em + 52px + var(--safe-top));
+  right: calc(1.4em + 40px + var(--safe-right));
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+  width: 18.5em;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] :is(.ah-planner, .ah-zone) {
+  position: static;
+  width: auto;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-ops-footer .ah-cta {
+  height: 40px;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-ops-footer .ah-btn {
+  padding: 0 0.7em;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-axis {
+  grid-template-columns: repeat(4, 1fr);
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-axis :is(.ah-label, output) {
+  grid-row: 1;
+  grid-column: span 2;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-axis output {
+  text-align: right;
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-ops-stats {
+  flex-wrap: nowrap;
+  font-size: max(10px, 0.8em);
+}
+.ah-hud[data-touch='true'][data-layout='wide'] .ah-axis .ah-btn {
+  height: 36px;
+}
+.ah-hud[data-touch='true'][data-layout='wide'][data-ops='open'] .ah-mission,
+.ah-hud[data-touch='true'][data-layout='wide'][data-legend='open'] .ah-ops {
+  display: none !important;
 }
 
 /* -------------------------------------------------------- compact HUD (phones)
@@ -1256,10 +1528,14 @@
     'top top' auto
     'data data' auto
     'mission help' auto
-    'banner banner' auto / minmax(0, 1fr) auto;
+    'banner banner' auto
+    'ops ops' auto / minmax(0, 1fr) auto;
 }
 .ah-hud[data-layout='landscape'] {
-  grid-template: 'top top top top' auto 'data banner mission help' auto / auto minmax(0, 1fr) auto auto;
+  grid-template:
+    'top top top top' auto
+    'data banner mission help' auto
+    'data ops ops ops' auto / auto minmax(0, 1fr) auto auto;
 }
 .ah-hud:not([data-layout='wide']) :is(.ah-topbar, .ah-notices, .ah-summary, .ah-telemetry, .ah-legend) {
   position: relative;
@@ -1546,8 +1822,8 @@
   min-width: 0;
   padding: 0;
 }
-/* SAS modes and toggles share one grid: 12 buttons fill whole rows, then the
-   dock button and the solar status take a row of their own */
+/* SAS modes and toggles share one grid, whose last row the dock button fills up;
+   the solar status takes a row of its own */
 .ah-hud:not([data-layout='wide']) .ah-deck-controls {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1560,8 +1836,11 @@
 .ah-hud:not([data-layout='wide']) :is(.ah-deck-head, .ah-sas, .ah-toggles) {
   display: contents;
 }
-.ah-hud:not([data-layout='wide']) .ah-btn--dock {
-  grid-column: 1 / -1;
+.ah-hud:not([data-layout='wide']) .ah-toggles > * {
+  grid-column: auto;
+}
+.ah-hud:not([data-layout='wide']) .ah-toggles > .ah-btn--dock {
+  grid-column: span 2;
 }
 .ah-hud:not([data-layout='wide']) .ah-solar {
   order: 1;
@@ -1573,13 +1852,9 @@
 .ah-hud[data-layout='landscape'] .ah-gauges {
   align-self: stretch;
 }
-/* Five columns: the dock button fills up the third row */
 .ah-hud[data-layout='landscape'] .ah-deck-controls {
   grid-template-columns: repeat(5, minmax(0, 1fr));
   width: min(216px, 100vw - 450px);
-}
-.ah-hud[data-layout='landscape'] .ah-btn--dock {
-  grid-column: span 3;
 }
 @media (max-width: 640px) {
   /* Otherwise the last top bar button leaves the screen */
@@ -1600,14 +1875,11 @@
     font-size: 10px;
     letter-spacing: 0;
   }
-  .ah-hud[data-layout='landscape'] .ah-btn--dock {
-    grid-column: span 2;
+  .ah-hud[data-layout='landscape'] .ah-toggles > .ah-btn--dock {
+    grid-column: span 3;
   }
   .ah-hud[data-layout='landscape'] .ah-solar {
-    flex-direction: column;
-    grid-column: span 2;
-    gap: 0;
-    align-items: center;
+    display: none;
   }
   .ah-hud[data-layout='landscape'] .ah-telemetry {
     width: 290px;
@@ -1687,7 +1959,7 @@
     display: none;
   }
   .ah-hud[data-layout='portrait'][data-telemetry='open'] {
-    grid-template: 'top top' auto 'data data' auto 'banner help' auto / minmax(0, 1fr) auto;
+    grid-template: 'top top' auto 'data data' auto 'banner help' auto 'ops ops' auto / minmax(0, 1fr) auto;
   }
 }
 @media (max-height: 720px) {
@@ -1751,6 +2023,184 @@
 .ah-hud[data-layout='portrait'] .ah-gauge--vertical .ah-gauge-track i {
   transform: scaleX(var(--level, 0));
   transform-origin: left;
+}
+
+/* Maneuver planner and landing target: a scrolling stack above the deck */
+.ah-hud:not([data-layout='wide']) .ah-ops:not([hidden]) {
+  z-index: 2;
+  grid-area: ops;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 0.7em;
+  pointer-events: auto;
+  scrollbar-width: none;
+}
+.ah-hud:not([data-layout='wide']) :is(.ah-planner, .ah-zone) {
+  position: static;
+  flex: none;
+  gap: 5px;
+  width: auto;
+  padding: 5px 8px 7px;
+  background: rgba(5, 13, 24, 0.9);
+}
+.ah-hud:not([data-layout='wide']) .ah-planner-head {
+  min-height: 28px;
+}
+.ah-hud:not([data-layout='wide']) .ah-axis {
+  grid-template-columns: 76px repeat(2, minmax(38px, 1fr)) minmax(56px, 1.2fr) repeat(2, minmax(38px, 1fr));
+  gap: 4px;
+}
+.ah-hud:not([data-layout='wide']) .ah-axes {
+  gap: 4px;
+}
+.ah-hud:not([data-layout='wide']) .ah-axis .ah-btn {
+  height: 34px;
+  font-size: 12px;
+}
+.ah-hud:not([data-layout='wide']) .ah-ops-footer .ah-cta {
+  height: 38px;
+}
+.ah-hud:not([data-layout='wide']) .ah-ops-footer .ah-btn {
+  height: 38px;
+  padding: 0 14px;
+}
+/* The buttons stay in reach while the axes scroll */
+.ah-hud:not([data-layout='wide']) .ah-planner .ah-ops-footer {
+  position: sticky;
+  bottom: 0;
+  background: #060e1a;
+  box-shadow: 0 0 0 4px #060e1a;
+}
+.ah-hud:not([data-layout='wide'])[data-mission='open'] .ah-ops {
+  display: none !important;
+}
+/* The pilot is busy planning; warnings and toasts still show */
+.ah-hud:not([data-layout='wide'])[data-ops='open']
+  :is(.ah-hint, .ah-banner:is([data-tone='info'], [data-tone='ready'], [data-tone='warn'])) {
+  display: none;
+}
+.ah-hud[data-layout='portrait'] .ah-zone {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.ah-hud[data-layout='portrait'] .ah-zone .ah-ops-footer {
+  grid-column: 1 / -1;
+}
+@media (max-height: 720px) {
+  /* No room for messages above the cards: they show over them */
+  .ah-hud[data-layout='portrait'][data-ops='open'] .ah-notices {
+    z-index: 3;
+    grid-area: ops;
+  }
+  .ah-hud[data-layout='portrait'] .ah-planner-head {
+    min-height: 24px;
+  }
+  .ah-hud[data-layout='portrait'] .ah-axis .ah-btn {
+    height: 28px;
+  }
+  .ah-hud[data-layout='portrait'] :is(.ah-planner, .ah-zone) {
+    gap: 4px;
+    padding: 3px 8px 5px;
+  }
+  .ah-hud[data-layout='portrait'] .ah-axes {
+    gap: 3px;
+  }
+  .ah-hud[data-layout='portrait'] .ah-ops-footer > button {
+    height: 32px !important;
+  }
+}
+/* Short and wide: the axes on the left, everything else on the right */
+.ah-hud[data-layout='landscape'] .ah-ops {
+  flex-flow: row wrap !important;
+  align-items: flex-start;
+}
+.ah-hud[data-layout='landscape'] .ah-planner {
+  flex: 1 1 400px;
+}
+.ah-hud[data-layout='landscape'] .ah-planner[data-open='true'] {
+  display: grid;
+  grid-template: 'axes head' auto 'axes stats' auto 'axes bar' auto 'axes footer' auto / minmax(0, 1fr) 154px;
+  align-content: center;
+  gap: 3px 10px;
+}
+.ah-hud[data-layout='landscape'] .ah-planner-head {
+  grid-area: head;
+  gap: 0.35em;
+}
+.ah-hud[data-layout='landscape'] .ah-planner strong {
+  overflow: hidden;
+  font-size: 10px;
+  letter-spacing: 0;
+  text-overflow: ellipsis;
+}
+.ah-hud[data-layout='landscape'] .ah-ops-stats {
+  grid-area: stats;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  font-size: 11px;
+}
+.ah-hud[data-layout='landscape'] .ah-planner .ah-progress {
+  grid-area: bar;
+}
+.ah-hud[data-layout='landscape'] .ah-axes {
+  grid-area: axes;
+}
+.ah-hud[data-layout='landscape'] .ah-planner .ah-ops-footer {
+  grid-area: footer;
+}
+.ah-hud[data-layout='landscape'] .ah-axis {
+  grid-template-columns: 62px repeat(2, minmax(32px, 1fr)) minmax(48px, 1.1fr) repeat(2, minmax(32px, 1fr));
+}
+.ah-hud[data-layout='landscape'] .ah-axis .ah-label {
+  font-size: 9px;
+}
+.ah-hud[data-layout='landscape'] .ah-axis .ah-btn {
+  height: 32px;
+}
+.ah-hud[data-layout='landscape'] .ah-ops .ah-ops-footer > button {
+  height: 36px;
+  padding: 0 8px;
+  letter-spacing: 0;
+}
+.ah-hud[data-layout='landscape'] .ah-zone {
+  flex: 0 0 200px;
+}
+/* The thumb controls reach high up on a short screen: the cards take the place
+   of the mission pill, and messages show over them */
+@media (max-height: 400px) {
+  .ah-hud[data-layout='landscape'][data-ops='open'][data-mission='folded'] {
+    grid-template: 'top top top top' auto 'data ops ops help' auto / auto minmax(0, 1fr) auto auto;
+  }
+  .ah-hud[data-layout='landscape'][data-ops='open'][data-mission='folded'] .ah-mission-head {
+    display: none;
+  }
+  .ah-hud[data-layout='landscape'][data-ops='open'][data-mission='folded'] .ah-notices {
+    z-index: 3;
+    grid-area: ops;
+  }
+}
+@media (max-width: 640px) {
+  .ah-hud[data-layout='landscape'][data-touch='true'] .ah-ops {
+    margin-right: 90px;
+  }
+  .ah-hud[data-layout='landscape'] .ah-planner[data-open='true'] {
+    display: flex;
+    flex-basis: 100%;
+  }
+  .ah-hud[data-layout='landscape'] .ah-planner .ah-ops-stats {
+    order: 1;
+  }
+  .ah-hud[data-layout='landscape'] .ah-axis .ah-btn {
+    height: 28px;
+  }
+}
+/* The full telemetry leaves no width beside it */
+.ah-hud[data-layout='landscape'][data-telemetry='open'] .ah-ops {
+  display: none !important;
 }
 
 /* -------------------------------------------------------- touch flight deck */
@@ -1999,6 +2449,32 @@
   font-weight: 650;
   line-height: 1.15;
 }
+.ah-atlas-titles {
+  min-width: 0;
+}
+.ah-atlas-titles > * {
+  white-space: nowrap;
+}
+.ah-modes {
+  display: flex;
+  flex: none;
+  gap: 3px;
+  margin-left: 2em;
+  padding: 3px;
+  border-radius: 0.7em;
+  background: rgba(130, 185, 220, 0.1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.ah-modes .ah-btn {
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  background: none;
+}
+.ah-modes .ah-btn[aria-pressed='true'] {
+  color: #03131b;
+  background: var(--ice);
+  box-shadow: 0 0 16px rgba(77, 226, 255, 0.4);
+}
 .ah-discovery {
   flex: 0 1 26em;
   margin: 0 1.6em 0 auto;
@@ -2108,6 +2584,24 @@
 }
 .ah-world-row[aria-pressed='true'] {
   background: rgba(77, 226, 255, 0.16);
+}
+/* Moons hang below their planet */
+.ah-world-row[data-moon='true'] {
+  padding-left: 2.7em;
+}
+.ah-world-row[data-moon='true']::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 1.32em;
+  width: 0.8em;
+  height: 50%;
+  border: solid rgba(140, 195, 230, 0.4);
+  border-width: 0 0 1px 1px;
+  border-bottom-left-radius: 0.4em;
+}
+.ah-atlas[data-mode='system'] :is(.ah-search, .ah-filters) {
+  display: none;
 }
 .ah-atlas .ah-world-row:focus-visible {
   outline-offset: -2px;
@@ -2404,37 +2898,38 @@
     gap: 8px;
     padding: calc(6px + var(--safe-top)) 10px 6px;
   }
-  .ah-atlas-header h1 {
-    font-size: 1.2em;
-  }
-  .ah-atlas-header .ah-eyebrow,
+  .ah-atlas-titles,
   .ah-atlas-close kbd {
     display: none;
   }
-  .ah-tabs {
-    display: flex;
+  .ah-modes {
     flex: 1;
-    max-width: 240px;
+    margin: 0;
   }
-  /* A line of its own below the title and the tabs */
+  .ah-modes .ah-btn {
+    flex: 1 1 auto;
+    padding: 0 6px;
+  }
+  /* A line of their own below the modes */
   .ah-atlas-header {
     flex-wrap: wrap;
   }
-  .ah-discovery {
+  .ah-tabs {
     display: flex;
-    flex: 1 0 100%;
+    flex: 0 0 min(156px, 40vw);
     order: 1;
-    align-items: center;
-    gap: 10px;
+  }
+  .ah-discovery {
+    flex: 1;
+    order: 2;
+    min-width: 0;
     margin: 0;
   }
   .ah-discovery-counts {
-    flex: none;
-    gap: 10px;
-    margin: 0;
-  }
-  .ah-discovery .ah-progress {
-    flex: 1;
+    flex-wrap: wrap;
+    gap: 0 8px;
+    font-size: 10px;
+    letter-spacing: 0;
   }
   .ah-tabs .ah-btn {
     flex: 1;
@@ -2549,10 +3044,7 @@
   .ah-atlas-header {
     padding: calc(3px + var(--safe-top)) max(8px, var(--safe-right)) 3px max(12px, var(--safe-left));
   }
-  .ah-atlas-header h1 {
-    font-size: 1.2em;
-  }
-  .ah-atlas-header .ah-eyebrow,
+  .ah-atlas-titles,
   .ah-atlas-close kbd {
     display: none;
   }
@@ -2565,6 +3057,9 @@
     font-size: 16px;
   }
 
+  .ah-modes {
+    margin: 0;
+  }
   .ah-discovery {
     display: flex;
     flex: 1;

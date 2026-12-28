@@ -4,6 +4,7 @@ import { SHIP_CONSTANTS } from '../core/constants.ts';
 import { getQualityProfile } from '../core/device.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, Vec3 } from '../core/types.ts';
+import { SHIP_SPOTLIGHT_GLSL, SHIP_SPOTLIGHT_UNIFORMS } from './ShipRenderer.ts';
 
 const QUALITY = getQualityProfile();
 const GRID = QUALITY.isMobile ? 11 : 13;
@@ -211,7 +212,7 @@ const OUTPUT = /* glsl */ `
 }
 `;
 
-const TERRAIN_FRAG = FRAGMENT + /* glsl */ `
+const TERRAIN_FRAG = FRAGMENT + SHIP_SPOTLIGHT_GLSL + /* glsl */ `
 varying vec3 vBase;
 varying vec3 vNormal;
 varying float vHeight;
@@ -306,11 +307,29 @@ void main() {
   float diffuse = max(0.0, dot(n, uSunDir)) * day;
   vec3 bounce = vec3(0.012, 0.016, 0.028) + uAtmoColor * min(1.0, uDensity)
               * (0.013 + 0.16 * smoothstep(-0.18, 0.45, sun)) * (1.0 - cliff * 0.52);
-  vec3 col = albedo * (bounce + sunlight(sun) * diffuse * 1.18) + emission;
+  // Night-side fill: readable starlight/moonlight so ridges, craters and grain
+  // stay visible after landing on the dark hemisphere.
+  float night = 1.0 - smoothstep(-0.24, 0.10, sun);
+  float nightFill = mix(0.16, 0.22, saturate(0.35 + uDensity * 0.55));
+  vec3 starlight = vec3(0.20, 0.30, 0.52);
+  float hemiSky = 0.40 + 0.60 * saturate(dot(n, up) * 0.5 + 0.5);
+  float horizonFill = 0.50 + 0.50 * (1.0 - abs(dot(n, up)));
+  vec3 nightLit = starlight * nightFill * hemiSky
+                + mix(uAtmoColor, starlight, 0.45) * 0.055 * horizonFill
+                + albedo * 0.062;
+  bounce += nightLit * night;
+  float padArc = length(up - uPad) * uRadius;
+  float padFlood = exp(-padArc * padArc / 52000.0);
+  float outFlood = exp(-pow(padArc - 320.0, 2.0) / 22000.0);
+  vec3 flood = night * (
+      vec3(1.12, 0.64, 0.28) * padFlood * 0.48
+    + vec3(0.20, 0.78, 1.05) * outFlood * 0.34
+  );
+  vec3 col = albedo * (bounce + sunlight(sun) * diffuse * 1.18) + emission + flood + albedo * shipSpotlight(vEyePos, n);
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
 
-const OCEAN_FRAG = FRAGMENT + /* glsl */ `
+const OCEAN_FRAG = FRAGMENT + SHIP_SPOTLIGHT_GLSL + /* glsl */ `
 varying float vHeight;
 uniform float uSea, uAmplitude;
 uniform vec3 uOceanColor, uDeepColor;
@@ -344,8 +363,12 @@ void main() {
   float path = specWide * (0.42 + 0.22 * nearView)
              + specTight * (5.4 + 11.5 * sparkle) * (0.72 + 0.55 * nearView)
              + specOrbit * (1.15 + 2.4 * sparkle) * orbitView;
+  float night = 1.0 - light;
+  vec3 nightFill = vec3(0.035, 0.055, 0.095) + water * 0.09 + uAtmoColor * 0.04;
   vec3 col = water * (0.028 + light * (0.17 + 0.84 * max(dot(n, uSunDir), 0.0)));
-  col = mix(col, sky * (0.012 + light), fresnel);
+  col += nightFill * night;
+  col = mix(col, sky * (0.018 + light), fresnel);
+  col += (water + 0.05) * shipSpotlight(vEyePos, n);
   col += sunlight(sun) * path * light * (0.92 + 0.28 * sparkle);
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
@@ -429,7 +452,7 @@ void main() {
   float silver = pow(saturate(dot(normalize(vEyePos), uSunDir)), 12.0);
   float top = 0.69 + 0.35 * body + 0.15 * rim + 0.32 * wisps - 0.36 * shade;
   top *= mix(0.71, 1.0, smoothstep(-0.2, 0.2, facing));
-  vec3 col = uCloudColor * (vec3(0.012, 0.019, 0.035) + day * sunlight(sun) * top);
+  vec3 col = uCloudColor * (vec3(0.034, 0.046, 0.078) + day * sunlight(sun) * top);
   col += (0.5 * dusk(sun) * uSunsetColor + 1.2 * silver * day * uStar) * (1.08 - body * 0.6);
   float alpha = min(0.93, body * 0.83 + high) * (0.43 + 0.57 * day);
   alpha *= smoothstep(0.0, 0.19, abs(facing)) * smoothstep(1.0, 28.0, length(vEyePos));
@@ -466,7 +489,7 @@ void main() {
 
 // Draw the inlaid lights, panel joints and paint on the actual contact plane.
 // Distances are in metres, with derivative filtering for distant approach views.
-const DECK_FRAG = FRAGMENT + /* glsl */ `
+const DECK_FRAG = FRAGMENT + SHIP_SPOTLIGHT_GLSL + /* glsl */ `
 uniform vec3 uPad;
 float stripe(float d, float width) {
   float aa = max(fwidth(d) * 0.55, 0.001);
@@ -512,10 +535,13 @@ void main() {
   metal = mix(metal, vec3(0.99, 0.46, 0.045), max(arrow, hazard) * (0.89 + scuff * 0.21));
 
   float sun = max(0.0, dot(uPad, uSunDir));
+  float night = 1.0 - smoothstep(-0.04, 0.22, dot(uPad, uSunDir));
   vec3 eye = normalize(-vEyePos);
   float glint = pow(saturate(dot(uPad, normalize(eye + uSunDir))), 48.0);
   float flood = exp(-0.027 * dot(q - vec2(9.5, 21.5), q - vec2(9.5, 21.5)));
-  vec3 col = metal * (0.23 + 1.08 * sun * uStar + 0.96 * flood * vec3(0.69, 0.87, 1.0));
+  vec3 col = metal * (0.23 + 0.16 * night + 1.08 * sun * uStar + 0.96 * flood * vec3(0.69, 0.87, 1.0));
+  col += night * vec3(0.18, 0.42, 0.62) * (0.22 + 0.55 * flood);
+  col += metal * shipSpotlight(vEyePos, uPad);
   col += uStar * glint * sun * (0.35 + 0.24 * scuff);
   float lamp = stripe(r - 14.5, 0.14);
   lamp = max(lamp, stripe(q.x - 3.53, 0.085) * stripe(q.y - 18.82, 3.48));
@@ -639,8 +665,8 @@ export class PlanetRenderer {
   private terrainMat!: THREE.ShaderMaterial;
   private oceanMat: THREE.ShaderMaterial | null = null;
   private sunLight = new THREE.DirectionalLight(0xffffff, 2.15);
-  private hemiLight = new THREE.HemisphereLight(0x88aacc, 0x1a140c, 0.42);
-  private ambientLight = new THREE.AmbientLight(0x223344, 0.18);
+  private hemiLight = new THREE.HemisphereLight(0x88aacc, 0x243044, 0.42);
+  private ambientLight = new THREE.AmbientLight(0x2a3c58, 0.22);
   private decor = new THREE.Group();
   private launchpadGroup: THREE.Group | null = null;
   private starportGroup: THREE.Group | null = null;
@@ -700,8 +726,25 @@ export class PlanetRenderer {
       : 0;
     const sunDot = -(planetCam.x * sun.x + planetCam.y * sun.y + planetCam.z * sun.z) / Math.max(camR, 1);
     const day = THREE.MathUtils.smoothstep(sunDot, -0.2, 0.55);
-    this.hemiLight.intensity = 0.25 + inside * 0.72 * day;
-    this.ambientLight.intensity = 0.08 + inside * 0.22 * day;
+    const night = 1 - day;
+    const atmo = this.planet.atmosphereColor;
+    this.hemiLight.color.setRGB(
+      THREE.MathUtils.lerp(0.38, atmo[0], day),
+      THREE.MathUtils.lerp(0.52, atmo[1], day),
+      THREE.MathUtils.lerp(0.78, atmo[2], day)
+    );
+    this.hemiLight.groundColor.setRGB(
+      THREE.MathUtils.lerp(0.10, 0.16, day),
+      THREE.MathUtils.lerp(0.12, 0.13, day),
+      THREE.MathUtils.lerp(0.18, 0.10, day)
+    );
+    this.hemiLight.intensity = 0.34 + night * 0.18 + inside * (0.20 * night + 0.72 * day);
+    this.ambientLight.color.setRGB(
+      THREE.MathUtils.lerp(0.16, 0.13, day),
+      THREE.MathUtils.lerp(0.22, 0.20, day),
+      THREE.MathUtils.lerp(0.34, 0.27, day)
+    );
+    this.ambientLight.intensity = 0.18 + night * 0.10 + inside * (0.10 * night + 0.22 * day);
     if (this.beaconMat) {
       this.beaconMat.emissiveIntensity = 1.8 + 4.8 * Math.pow(0.5 + 0.5 * Math.sin(elapsedTime * 4.6), 6);
     }
@@ -721,6 +764,7 @@ export class PlanetRenderer {
     const p = this.planet;
     this.sunLight.color.setRGB(...p.palette.star);
     this.hemiLight.color.setRGB(...p.atmosphereColor);
+    this.hemiLight.groundColor.setRGB(0.12, 0.14, 0.20);
     this.buildDecor();
     this.buildLodRoots();
     this.lodNeedsWarmup = true;
@@ -1099,6 +1143,7 @@ export class PlanetRenderer {
       uAmplitude: { value: p.terrainAmplitude },
       uGas: { value: p.biome === 'gas_giant' },
       uSea: { value: p.seaLevel },
+      ...SHIP_SPOTLIGHT_UNIFORMS,
     };
     this.terrainMat = new THREE.ShaderMaterial({
       name: 'Planet surface',

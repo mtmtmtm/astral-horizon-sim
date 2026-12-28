@@ -84,6 +84,65 @@ export interface PlanetDef {
 
   /** Preferred safe landing / launchpad normal unit vector */
   launchpadDir: Vec3;
+
+  /** Solar system membership & hierarchy */
+  systemId: string;
+  systemName: string;
+  starName: string;
+  starColor: [number, number, number];
+  isMoon: boolean;
+  /** Parent planet ID if this body is a moon, otherwise null */
+  parentBodyId: string | null;
+  /** Orbital distance (AU around star for planets; km around parent for moons) */
+  orbitDistance: number;
+  /** Initial orbital phase angle (radians) */
+  orbitAngle: number;
+  /** Visual orbital angular speed (rad/s) for system orrery & sky placement */
+  orbitSpeed: number;
+}
+
+export interface StarSystemDef {
+  id: string;
+  name: string;
+  starName: string;
+  starColor: [number, number, number];
+  sector: GalaxySector;
+  galaxyPos: { x: number; y: number; z: number };
+  planets: readonly PlanetDef[];
+  moonsByPlanetId: Readonly<Record<string, readonly PlanetDef[]>>;
+  allBodies: readonly PlanetDef[];
+}
+
+export interface ManeuverNodeState {
+  id: string;
+  /** Burn point in active-planet world coordinates (m) */
+  position: Vec3;
+  /** Predicted seconds until reaching the node along the current orbit */
+  timeToNode: number;
+  /** Planned delta-v in orbital RTN frame (m/s) */
+  progradeDv: number;
+  normalDv: number;
+  radialDv: number;
+  /** Planned total delta-v magnitude (m/s) */
+  totalDv: number;
+  /** Remaining delta-v during execution (m/s) */
+  remainingDv: number;
+  /** True while flight computer is warping/aligning/burning the maneuver */
+  executing: boolean;
+  phase: 'PLANNED' | 'WARPING' | 'ALIGNING' | 'BURNING';
+}
+
+export interface LandingTargetState {
+  /** Unit surface normal on the active body */
+  normal: Vec3;
+  /** World-space target position on terrain/ocean surface (m) */
+  position: Vec3;
+  /** Surface latitude/longitude in degrees */
+  latDeg: number;
+  lonDeg: number;
+  /** 3D distance from ship to target (m) */
+  distanceToShip: number;
+  label: string;
 }
 
 export type SASMode =
@@ -187,6 +246,7 @@ export interface ShipState {
   fuel: number; // 0..1 normalized propellant (auto-refuels when landed or docked)
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
+  spotlightOn: boolean; // Forward/downward high-beam hull spotlights (F / LIGHT)
   hoverAssist: boolean;
   autoLandAssist: boolean; // Precision trajectory-to-vertical landing computer
   landingStage: LandingStage | null;
@@ -279,6 +339,7 @@ export interface FlightInput {
   vtolDescend: boolean; // V/Alt optional gentle descent thrust
   retroBrake: boolean; // B / Touch BRAKE: rotate 4 sub-engines 180 deg forward to decelerate
   toggleGear: boolean;
+  toggleSpotlight?: boolean; // F / HUD LIGHT: toggle high-beam hull spotlights
   toggleHoverAssist: boolean;
   toggleAutoLand: boolean; // L: toggle powered precision landing computer
   toggleDocking: boolean; // K: engage orbital station docking maneuver / undock
@@ -346,11 +407,15 @@ export interface ToastEvent {
 
 export interface GameSnapshot {
   planet: PlanetDef;
+  system: StarSystemDef;
   ship: ShipState;
   orbit: OrbitElements;
   jump: JumpState;
   station: SpaceStationState;
   npcShips: readonly NpcShipState[];
+  maneuverNode: ManeuverNodeState | null;
+  maneuverPreviewPoints: readonly Vec3[];
+  landingTarget: LandingTargetState | null;
   cameraMode: CameraMode;
   timeWarp: number;
   galaxyMapOpen: boolean;

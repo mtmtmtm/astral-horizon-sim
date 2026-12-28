@@ -420,6 +420,65 @@ class Plume {
   }
 }
 
+/** Light shaft along local +Y, brightest at the lamp and gone well before its open end. */
+const BEAM_FRAGMENT = /* glsl */ `
+  #include <common>
+  #include <logdepthbuf_pars_fragment>
+  uniform float uPower;
+  uniform vec3 uHot;
+  varying float vT;
+  varying vec2 vRadial;
+  varying vec2 vToEye;
+  varying float vEndOn;
+  void main() {
+    #include <logdepthbuf_fragment>
+    float facing = clamp(abs(dot(normalize(vRadial), normalize(vToEye + 1e-5))), 0.0, 1.0);
+    float fade = pow(clamp(1.0 - vT, 0.0, 1.0), 2.2) / (1.0 + 7.0 * vT);
+    // Looking along the shaft both walls cover the view, so they have to thin out.
+    float a = pow(facing, 1.8) * fade * uPower * mix(1.0, 0.12, vEndOn * vEndOn);
+    gl_FragColor = vec4(uHot * a, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+/**
+ * The planet's surface shaders do their own lighting and never see THREE lights. They can
+ * spread these uniforms into their materials, include SHIP_SPOTLIGHT_GLSL and add
+ * `albedo * shipSpotlight(vEyePos, n)` to be lit by the ship. Positions and directions are
+ * in scene space (world axes, camera at the origin). ShipRenderer.update() keeps them current.
+ */
+export const SHIP_SPOTLIGHT_UNIFORMS = {
+  uShipSpotPos: { value: [v3(0, 0, 0), v3(0, 0, 0)] },
+  uShipSpotDir: { value: [v3(0, -1, 0), v3(0, -1, 0)] },
+  /** x: cosine at the edge of the cone, y: cosine where it reaches full strength, z: power */
+  uShipSpotCone: { value: [v3(0, 1, 0), v3(0, 1, 0)] },
+};
+
+export const SHIP_SPOTLIGHT_GLSL = /* glsl */ `
+uniform vec3 uShipSpotPos[2];
+uniform vec3 uShipSpotDir[2];
+uniform vec3 uShipSpotCone[2];
+vec3 shipSpotlight(vec3 p, vec3 n) {
+  float sum = 0.0;
+  for (int i = 0; i < 2; i++) {
+    if (uShipSpotCone[i].z <= 0.0) continue;
+    vec3 toLamp = uShipSpotPos[i] - p;
+    float d = length(toLamp);
+    if (d > 420.0) continue;
+    vec3 l = toLamp / max(d, 0.001);
+    float cone = smoothstep(uShipSpotCone[i].x, uShipSpotCone[i].y, dot(-l, uShipSpotDir[i]));
+    float range = d / 420.0;
+    range *= range;
+    // Eased falloff and grazing angles: flat ground stays readable from 5 m to 250 m.
+    float falloff = (1.0 - range * range) / (1.0 + pow(d / 110.0, 1.35));
+    float ndl = dot(n, l);
+    sum += uShipSpotCone[i].z * cone * falloff * smoothstep(-0.12, 0.1, ndl) * (0.3 + 0.7 * max(ndl, 0.0));
+  }
+  return sum * vec3(1.0, 0.905, 0.73);
+}
+`;
+
 const SURFACE_VERTEX = /* glsl */ `
   #include <common>
   #include <logdepthbuf_pars_vertex>
@@ -567,14 +626,30 @@ const MANDIBLE_OUTLINE: readonly Point2[] = orient([
 const AFT_Y = 0.15;
 const RING_Z = 5.35;
 const RING_RADIUS = 2.1;
-/** The solar collar turns in the gap between the hull's stern and the jump ring. */
-const SOLAR_Z = 4.82;
-const SOLAR_WINGS = 6;
-/** Radius of the blade roots once the booms are out, and of the blade tips. */
-const SOLAR_ROOT_RADIUS = 2.62;
-const SOLAR_TIP_RADIUS = 5.8;
-/** Tangential half-width of a wing at its widest. */
-const SOLAR_HALF_CHORD = 0.95;
+/**
+ * Shoulder drums of the solar wings, mirrored to port: above the outrigger pylons, between
+ * the lidar turrets and the tracking dish. The wings turn about this axis (local X).
+ */
+const SOLAR_AXIS: Triple = [2.05, 1.22, 0.5];
+/** Inner end of the drum to its outboard hatch; everything stows within this length. */
+const SOLAR_DRUM_LENGTH = 1.65;
+const SOLAR_DRUM_RADIUS = 0.43;
+/** Distance of the blanket hinge from the axis origin: folded in the drum, and clear of the nacelles. */
+const SOLAR_HINGE_STOWED = 1.38;
+const SOLAR_HINGE_OUT = 4.3;
+/** Each wing carries two blankets of this many hinged panels. */
+const SOLAR_PANELS = 14;
+const SOLAR_PANEL_LENGTH = 0.52;
+/** Chordwise start and width of a blanket, measured from its hinge. */
+const SOLAR_CHORD_START = 0.13;
+const SOLAR_CHORD = 1.3;
+/** Hinge line of a blanket, either side of the mast. */
+const SOLAR_HINGE_OFFSET = 0.1;
+/** First panel hinge outboard of the blanket hinge, just past the lid of the box. */
+const SOLAR_STACK_START = 0.05;
+/** Accordion pitch per panel: a closed stack, and drawn out with a slight zigzag left. */
+const SOLAR_PITCH_STOWED = 0.007;
+const SOLAR_PITCH_OUT = SOLAR_PANEL_LENGTH * Math.cos(0.09);
 const ENGINE_EXIT_Z = 6.3;
 const ENGINE_POSITIONS: readonly Point2[] = [
   [0.86, AFT_Y + 0.72],
@@ -597,6 +672,18 @@ const SUB_ENGINE_HALF_WIDTH = 0.38;
 /** Differential pitch trim of the front against the rear pair at full pitch command (rad). */
 const SUB_ENGINE_TRIM = 0.14;
 const BELLY_Y = -1.25;
+
+/** Headlamp pods on the prow of each mandible, mirrored to port. */
+const HEADLAMP: Triple = [1.5, 0.37, -6.98];
+/** Both beams, in ship axes. The headlamps share one light, centred between them. */
+const SPOT_COLOR = 0xfff4de;
+const SPOT_RANGE = 420;
+const SPOT_DECAY = 1.35;
+const SPOT_PENUMBRA = 0.55;
+const NOSE_SPOT = { pos: v3(0, 0.3, -7.3), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 2.9 };
+const BELLY_SPOT = { pos: v3(0, BELLY_Y - 0.3, -1), dir: v3(0, -0.993, -0.12), angle: 0.95, surfacePower: 1.6 };
+/** The pilot's eye, where the cockpit group sits. */
+const COCKPIT_EYE = v3(0, 1.15, -1.9);
 
 /** Height of the ankle joint above the bottom face of the footpad. */
 const ANKLE_HEIGHT = 0.3;
@@ -642,54 +729,62 @@ interface SubEngine {
   halo: THREE.Sprite;
 }
 
-/** Photovoltaic blade face: 4 x 12 indigo cells, contact fingers and gold busbars. */
+/** Face of one blanket panel: 8 x 3 sapphire cells, silver contact fingers and gold busbars. */
 function createSolarCellTexture(): THREE.Texture {
-  const [cols, rows, cell] = [4, 12, 96];
+  const [cols, rows, cell] = [8, 3, 128];
   const canvas = document.createElement('canvas');
   canvas.width = cols * cell;
   canvas.height = rows * cell;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('2D canvas is not available');
   const rng = createRng(77);
-  ctx.fillStyle = '#05070f';
+  ctx.fillStyle = '#8c97a8';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       const [x, y, s] = [col * cell + 3, row * cell + 3, cell - 6];
-      const hue = 226 + rng() * 16;
-      const light = 17 + rng() * 8;
+      const hue = 224 + rng() * 12;
+      const light = 15 + rng() * 6;
       const fill = ctx.createLinearGradient(x, y, x + s, y + s);
-      fill.addColorStop(0, `hsl(${hue - 10}, 88%, ${light + 13}%)`);
-      fill.addColorStop(0.45, `hsl(${hue}, 86%, ${light}%)`);
-      fill.addColorStop(1, `hsl(${hue + 14}, 78%, ${light - 7}%)`);
-      // Clipped corners, as on monocrystalline wafers
-      const c = 11;
-      ctx.beginPath();
-      ctx.moveTo(x + c, y);
-      ctx.lineTo(x + s - c, y);
-      ctx.lineTo(x + s, y + c);
-      ctx.lineTo(x + s, y + s - c);
-      ctx.lineTo(x + s - c, y + s);
-      ctx.lineTo(x + c, y + s);
-      ctx.lineTo(x, y + s - c);
-      ctx.lineTo(x, y + c);
-      ctx.closePath();
+      fill.addColorStop(0, `hsl(${hue - 8}, 84%, ${light + 10}%)`);
+      fill.addColorStop(0.5, `hsl(${hue}, 84%, ${light}%)`);
+      fill.addColorStop(1, `hsl(${hue + 12}, 74%, ${light - 5}%)`);
       ctx.fillStyle = fill;
-      ctx.fill();
-      ctx.fillStyle = 'rgba(150, 185, 255, 0.2)';
-      for (let k = 1; k < 12; k++) ctx.fillRect(x + 2, y + (k * s) / 12, s - 4, 1);
+      ctx.fillRect(x, y, s, s);
+      ctx.fillStyle = 'rgba(176, 200, 245, 0.2)';
+      for (let k = 1; k < 14; k++) ctx.fillRect(x + (k * s) / 14, y, 1, s);
     }
   }
-  for (let col = 0; col < cols; col++) {
-    for (const f of [0.3, 0.7]) {
-      ctx.fillStyle = '#e8b64c';
-      ctx.fillRect((col + f) * cell - 1.5, 0, 3, canvas.height);
+  // Busbars run along the blanket, across every hinge
+  for (let row = 0; row < rows; row++) {
+    for (const f of [0.28, 0.72]) {
+      ctx.fillStyle = '#d9a94a';
+      ctx.fillRect(0, (row + f) * cell - 1.5, canvas.width, 3);
     }
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
   return tex;
+}
+
+/** The moving parts of one solar wing; both wings always hold the same pose. */
+interface SolarWing {
+  /** Alpha gimbal: rotation.x tracks the sun, carrying everything outboard of the drum. */
+  gimbal: THREE.Group;
+  /** Toothed ring of the alpha joint, visible around the drum. */
+  race: THREE.Object3D;
+  /** The port wing is the starboard one turned round, so it has to turn the other way. */
+  spin: number;
+  /** Telescoping root tubes, unit length along +X. */
+  tubes: THREE.Object3D[];
+  /** Mast canister and hinge block at the end of the root tubes. */
+  canister: THREE.Object3D;
+  /** Crossbar at the far end of the lattice mast. */
+  tip: THREE.Object3D;
+  /** Blanket boxes: rotation.y swings them from along the mast to square with it. */
+  blankets: Array<{ swing: THREE.Group; lid: THREE.Object3D }>;
+  hatches: Array<{ pivot: THREE.Object3D; sign: number }>;
 }
 
 interface HullMaterials {
@@ -702,6 +797,22 @@ interface HullMaterials {
   cyan: THREE.MeshStandardMaterial;
   vent: THREE.MeshStandardMaterial;
   warm: THREE.MeshStandardMaterial;
+}
+
+function createSpotLight(angle: number): THREE.SpotLight {
+  return new THREE.SpotLight(SPOT_COLOR, 0, SPOT_RANGE, angle, SPOT_PENUMBRA, SPOT_DECAY);
+}
+
+/** Adds a light and its target to `parent`, whose origin lies at `origin` in ship axes. */
+function mountSpotLight(
+  light: THREE.SpotLight,
+  spot: { pos: THREE.Vector3; dir: THREE.Vector3 },
+  parent: THREE.Object3D,
+  origin = v3(0, 0, 0)
+): void {
+  light.position.copy(spot.pos).sub(origin);
+  light.target.position.copy(light.position).addScaledVector(spot.dir, 30);
+  parent.add(light, light.target);
 }
 
 export class ShipRenderer {
@@ -752,14 +863,16 @@ export class ShipRenderer {
   private readonly driveCyan = new THREE.Color(0x5fd8ff);
   private readonly driveViolet = new THREE.Color(0x7a3cff);
 
-  private readonly solarRotor = new THREE.Group();
-  /** Two blades per wing, hinged on either side of its boom */
-  private readonly solarBlades: THREE.InstancedMesh[] = [];
-  /** Two telescoping tubes per wing */
-  private readonly solarBooms: THREE.InstancedMesh[] = [];
-  private readonly solarHinges: THREE.InstancedMesh[] = [];
+  private readonly solarWings: SolarWing[] = [];
+  /** Accordion panels and mast bays; every wing shares one set of instance matrices per kind */
+  private readonly solarPanels: THREE.InstancedMesh[] = [];
+  private readonly solarBays: THREE.InstancedMesh[] = [];
+  private readonly solarPanelPoses = new THREE.InstancedBufferAttribute(new Float32Array(SOLAR_PANELS * 16), 16);
+  private readonly solarBayPoses = new THREE.InstancedBufferAttribute(new Float32Array(SOLAR_PANELS * 16), 16);
   private readonly solarTrimMat: THREE.MeshStandardMaterial;
   private solarPose = -1;
+  /** Whole turns to discount, so that the wings stow by the shortest way round */
+  private solarTurns = 0;
 
   private readonly dishYaw = new THREE.Group();
   private readonly dishPitch = new THREE.Group();
@@ -767,15 +880,21 @@ export class ShipRenderer {
   private readonly navGlows: THREE.Sprite[] = [];
   private readonly strobes: THREE.Sprite[] = [];
 
-  private readonly floodlight = new THREE.SpotLight(0xfff0d2, 0, 320, 0.5, 0.55, 1.4);
-  private readonly floodBeam: Plume;
-  private readonly floodLensMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  private readonly noseSpot = createSpotLight(NOSE_SPOT.angle);
+  private readonly bellySpot = createSpotLight(BELLY_SPOT.angle);
+  private readonly spotLensMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  private readonly spotBeams: Array<{ mesh: THREE.Mesh; power: THREE.IUniform<number>; strength: number }> = [];
+  private readonly spotHalos: THREE.Sprite[] = [];
+  /** 0..1 lamp warm-up, so that switching reads as a lamp and not as a cut */
+  private spotLevel = 0;
 
   private readonly shockGroup = new THREE.Group();
   private readonly shockHeat: THREE.IUniform<number> = { value: 0 };
   private readonly shockWind: THREE.IUniform<THREE.Vector3> = { value: v3(0, -0.45, -0.89) };
 
-  private readonly cockpitFloodlight = new THREE.SpotLight(0xfff0d2, 0, 320, 0.5, 0.55, 1.4);
+  /** The same two beams again, for when the exterior and its lights are hidden */
+  private readonly cockpitFloodlight = createSpotLight(NOSE_SPOT.angle);
+  private readonly cockpitBellySpot = createSpotLight(BELLY_SPOT.angle);
   private readonly cockpitGlow = new THREE.PointLight(0x59dcff, 0.5, 4, 1.6);
   private readonly cockpitDome = new THREE.PointLight(0xffc48a, 0.35, 4, 1.6);
   private readonly displays: BridgeDisplay[] = [];
@@ -813,7 +932,7 @@ export class ShipRenderer {
     this.buildBridge(batch);
     this.buildDorsalSystems(batch);
     this.buildAftBlock(batch);
-    this.buildSolarArray(batch);
+    this.buildSolarWings(batch);
     this.buildSubEngines(batch);
     this.buildLandingGear(batch);
     this.buildRcs(batch);
@@ -834,12 +953,7 @@ export class ShipRenderer {
     this.engineLight.position.set(0, AFT_Y, ENGINE_EXIT_Z + 1.5);
     this.hull.add(this.engineLight, this.subLight);
 
-    this.floodBeam = this.plume({ hot: new THREE.Color(1, 0.9, 0.7), cool: new THREE.Color(0.7, 0.6, 0.45), tip: 5.5, soft: 1.6, fall: 1.7 }, 40);
-    this.floodBeam.mesh.position.set(0, BELLY_Y - 0.12, -1.0);
-    this.floodBeam.setDirection(v3(0, -0.995, -0.1).normalize());
-    this.floodlight.position.set(0, BELLY_Y - 0.15, -1.0);
-    this.floodlight.target.position.set(0, -30, -4);
-    this.hull.add(this.floodlight, this.floodlight.target);
+    this.buildSpotlights();
 
     this.buildShockwave();
     this.buildCockpit();
@@ -868,34 +982,28 @@ export class ShipRenderer {
 
     const throttle = clamp(ship.throttle, 0, 1);
     const sub = clamp(ship.subEngineThrottle, 0, 1);
-    const flood = ship.gearDeployed && ship.altitudeAGL < 180 ? 1 : 0;
-    // Brighten with height so the pool of light stays readable all the way up to 180 m.
-    const floodIntensity = flood * (26 + 1.1 * Math.pow(clamp(ship.altitudeAGL, 0, 180), 1.4));
+    this.updateSpotlights(ship, dt);
 
     if (cockpit) {
-      this.cockpitFloodlight.intensity = floodIntensity;
       this.updateCockpit(ship, throttle, Math.max(sub, clamp(ship.vtolThrottle, 0, 1)), jumpLevel, elapsedTime);
       return;
     }
     this.cockpitGroup.position.set(0, 0, 0);
     this.cockpitGroup.rotation.set(0, 0, 0);
 
-    this.floodlight.intensity = floodIntensity;
-    this.floodBeam.set(flood * 0.07, 7, 0.16);
-    this.floodLensMat.color.setRGB(3 * flood + 0.05, 2.7 * flood + 0.05, 2 * flood + 0.05);
-
     this.updateEngines(throttle, jumpLevel, elapsedTime);
     this.updateSubEngines(ship, sub, elapsedTime, dt);
     this.updateRcs(ship.rcsThrust, elapsedTime);
     this.updateGear(clamp(ship.gearProgress, 0, 1));
     this.updateShockwave(ship);
-    this.updateSolarArray(clamp(ship.solarPanelProgress, 0, 1), ship.solarPanelAngle, elapsedTime);
+    this.updateSolarWings(clamp(ship.solarPanelProgress, 0, 1), ship.solarPanelAngle, elapsedTime);
     this.updateAmbientSystems(jumpLevel, elapsedTime);
   }
 
   dispose(): void {
     // Frees the instance buffers; the shared tree walk below frees the rest.
-    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.dispose();
+    for (const mesh of [...this.solarPanels, ...this.solarBays]) mesh.dispose();
+    for (const spot of SHIP_SPOTLIGHT_UNIFORMS.uShipSpotCone.value) spot.z = 0;
     disposeTree(this.group);
     disposeTree(this.cockpitGroup);
     for (const d of this.displays) d.dispose();
@@ -957,8 +1065,8 @@ export class ShipRenderer {
       e.pivot.rotation.x = a;
       const flicker = 0.93 + 0.05 * Math.sin(t * 51 + i * 2.3) + 0.03 * Math.sin(t * 97 + i * 4.7);
       let length = (0.8 + power * 3.4) * flicker;
-      // Firing aft, stop short of the rear pylon or of the deployed solar wings.
-      const aftStop = e.front ? 2.0 : ship.solarPanelProgress > 0.02 ? SOLAR_Z - 0.3 : Infinity;
+      // Firing aft, the front pair stops short of the rear pylons.
+      const aftStop = e.front ? 2.0 : Infinity;
       const aft = Math.cos(a);
       if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / aft - SUB_ENGINE_REACH);
       e.outer.set(on * (0.14 + power * 0.26), length, 0.3 + power * 0.05);
@@ -1035,48 +1143,91 @@ export class ShipRenderer {
     }
   }
 
-  /** Poses the wings: booms telescope out first, then the folded blades fan open. */
-  private updateSolarArray(progress: number, angle: number, t: number): void {
-    this.solarRotor.rotation.z = angle % TAU;
+  /** Hatches open, the root tubes run out, the blanket boxes swing square, then the accordion draws out. */
+  private updateSolarWings(progress: number, angle: number, t: number): void {
     const live = smoothstep(progress, 0.8, 1);
     this.solarTrimMat.emissiveIntensity = live * (1.15 + 0.3 * Math.sin(t * 2.4));
+
+    // The wings only turn once the boxes are square, and are level again before they fold
+    const tracking = smoothstep(progress, 0.56, 1);
+    if (tracking === 0 || tracking === 1) this.solarTurns = Math.round(angle / TAU);
+    const alpha = (angle - this.solarTurns * TAU) * tracking;
+    for (const wing of this.solarWings) wing.gimbal.rotation.x = wing.race.rotation.x = alpha * wing.spin;
+
     if (progress === this.solarPose) return;
     this.solarPose = progress;
 
+    const hatch = smoothstep(progress, 0, 0.14) * 1.75;
+    const hinge = lerp(SOLAR_HINGE_STOWED, SOLAR_HINGE_OUT, smoothstep(progress, 0.06, 0.42));
+    const swing = (1 - smoothstep(progress, 0.3, 0.54)) * (-Math.PI / 2);
+    const pitch = lerp(SOLAR_PITCH_STOWED, SOLAR_PITCH_OUT, smoothstep(progress, 0.5, 1));
+    const reach = pitch * SOLAR_PANELS;
     const deployed = progress > 0.002;
-    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.visible = deployed;
-    if (!deployed) return;
 
-    const reach = smoothstep(progress, 0, 0.72);
-    const fan = smoothstep(progress, 0.4, 1);
-    const base = 2.2;
-    const root = lerp(base, SOLAR_ROOT_RADIUS, smoothstep(progress, 0, 0.3));
-    const length = (SOLAR_TIP_RADIUS - SOLAR_ROOT_RADIUS) * Math.max(reach, 0.001);
-    const chord = lerp(0.2, 1, smoothstep(progress, 0.05, 0.6));
-    const tip = root + length;
-    const middle = lerp(base, tip, 0.5);
-
-    for (let i = 0; i < SOLAR_WINGS; i++) {
-      const a = (i * TAU) / SOLAR_WINGS;
-      const [x, y] = [-Math.sin(a), Math.cos(a)];
-      // Local +Y runs outward along the boom
-      const wing = this.tmpQ.setFromAxisAngle(this.tmpB.set(0, 0, 1), a);
-      const place = (meshes: THREE.InstancedMesh[], index: number, q: THREE.Quaternion, r: number, sx: number, sy: number, sz: number): void => {
-        this.tmpM.compose(this.tmpA.set(x * r, y * r, 0), q, this.tmpB.set(sx, sy, sz));
-        for (const mesh of meshes) mesh.setMatrixAt(index, this.tmpM);
-      };
-      place(this.solarBooms, i * 2, wing, base - 0.1, 1, middle - base + 0.15, 1);
-      place(this.solarBooms, i * 2 + 1, wing, middle, 0.68, tip - middle, 0.68);
-      const hingeScale = lerp(0.3, 1, reach);
-      place(this.solarHinges, i, wing, root, hingeScale, hingeScale, hingeScale);
-      for (const side of [0, 1]) {
-        // Folded, both blades trail aft face to face; open, they form one pitched wing.
-        const fold = (1 - fan) * (Math.PI / 2) * (side ? 1 : -1);
-        const twist = this.tmpQ2.setFromAxisAngle(this.up, side * Math.PI + fold + fan * 0.2);
-        place(this.solarBlades, i * 2 + side, twist.premultiply(wing), root, chord, length, 1);
+    for (const wing of this.solarWings) {
+      wing.gimbal.visible = deployed;
+      for (const { pivot, sign } of wing.hatches) pivot.rotation.z = sign * hatch;
+      wing.tubes.forEach((tube, i) => {
+        // The inner tube starts half way along the outer one
+        const from = i === 0 ? 0.1 : hinge * 0.5;
+        tube.position.x = from;
+        tube.scale.x = i === 0 ? hinge * 0.56 - from : hinge - from;
+      });
+      wing.canister.position.x = hinge;
+      wing.tip.position.x = hinge + 0.1 + reach;
+      for (const { swing: pivot, lid } of wing.blankets) {
+        pivot.position.x = hinge;
+        pivot.rotation.y = swing;
+        lid.position.x = SOLAR_STACK_START + reach;
       }
     }
-    for (const mesh of [...this.solarBlades, ...this.solarBooms, ...this.solarHinges]) mesh.instanceMatrix.needsUpdate = true;
+    if (!deployed) return;
+
+    // Panels stand on edge in the stack and tip alternately flat as the pitch grows
+    const tilt = Math.acos(Math.min(1, pitch / SOLAR_PANEL_LENGTH));
+    for (let i = 0; i < SOLAR_PANELS; i++) {
+      const centre = SOLAR_STACK_START + (i + 0.5) * pitch;
+      this.tmpQ.setFromAxisAngle(this.tmpA.set(0, 0, 1), i % 2 ? tilt : -tilt);
+      this.tmpM.compose(this.tmpA.set(centre, 0, 0), this.tmpQ, this.tmpB.set(1, 1, 1));
+      this.tmpM.toArray(this.solarPanelPoses.array, i * 16);
+      this.tmpM.makeScale(pitch, 1, 1).setPosition(hinge + 0.1 + i * pitch, 0, 0);
+      this.tmpM.toArray(this.solarBayPoses.array, i * 16);
+    }
+    this.solarPanelPoses.needsUpdate = true;
+    this.solarBayPoses.needsUpdate = true;
+  }
+
+  /** Drives both sets of lamps, the visible beams and the light on the planet's surface. */
+  private updateSpotlights(ship: ShipState, dt: number): void {
+    const wanted = ship.spotlightOn ? 1 : 0;
+    this.spotLevel = clamp(this.spotLevel + Math.sign(wanted - this.spotLevel) * dt * 7, 0, 1);
+    if (dt === 0) this.spotLevel = wanted;
+    const level = this.spotLevel;
+    const on = level > 0;
+
+    // Enough for what the beams reach: bases a few metres off must not burn out to white,
+    // nor should a station alongside, while from high up the ground needs all there is.
+    const height = Math.max(0, ship.altitudeAGL);
+    const intensity = level * (height > 2_000 ? 620 : Math.min(2_800, 240 + 13 * height));
+    this.noseSpot.intensity = this.cockpitFloodlight.intensity = intensity;
+    this.bellySpot.intensity = this.cockpitBellySpot.intensity = intensity * 0.6;
+
+    const { uShipSpotPos, uShipSpotDir, uShipSpotCone } = SHIP_SPOTLIGHT_UNIFORMS;
+    [NOSE_SPOT, BELLY_SPOT].forEach((spot, i) => {
+      uShipSpotPos.value[i].copy(spot.pos).applyQuaternion(this.group.quaternion).add(this.group.position);
+      uShipSpotDir.value[i].copy(spot.dir).applyQuaternion(this.group.quaternion);
+      uShipSpotCone.value[i].set(Math.cos(spot.angle), Math.cos(spot.angle * (1 - SPOT_PENUMBRA)), spot.surfacePower * level);
+    });
+
+    this.spotLensMat.color.setRGB(0.05 + 4.2 * level, 0.055 + 3.9 * level, 0.065 + 3.3 * level);
+    for (const beam of this.spotBeams) {
+      beam.mesh.visible = on;
+      beam.power.value = beam.strength * level;
+    }
+    for (const halo of this.spotHalos) {
+      halo.visible = on;
+      halo.material.opacity = 0.75 * level;
+    }
   }
 
   private updateAmbientSystems(jump: number, t: number): void {
@@ -1695,118 +1846,213 @@ export class ShipRenderer {
     rotor.build(this.ringRotor);
   }
 
-  /** Rotating collar with six folding solar wings; stowed, only the collar shows. */
-  private buildSolarArray(batch: PartBatch): void {
-    const { armor, mech, metal, chrome } = this.mats;
+  /** Twin accordion wings on shoulder drums; stowed, only the closed drums show. */
+  private buildSolarWings(batch: PartBatch): void {
+    const { armor, mech, metal, chrome, void: dark } = this.mats;
+    const [ax, ay, az] = SOLAR_AXIS;
+    const R = SOLAR_DRUM_RADIUS;
+    const end = SOLAR_DRUM_LENGTH;
+    const axial: PartOptions = { rot: [0, 0, -Math.PI / 2], mirror: true };
+    /** Open tube along X, given as [radius, x] from the inner end of the drum. */
+    const tube = (profile: ReadonlyArray<readonly [number, number]>, segments = 32): THREE.BufferGeometry => {
+      const g = latheZ(profile.map(([r, x]) => [r, x] as const), segments);
+      g.rotateY(Math.PI / 2);
+      return g;
+    };
+    const at: PartOptions = { pos: [ax, ay, az], mirror: true };
 
-    // Fixed bearing race, carried by the jump ring pylons that pass through it.
-    batch.add(metal, latheZ([[1.8, -0.1], [1.98, -0.1], [1.98, 0.1], [1.8, 0.1], [1.8, -0.1]], 64), {
-      pos: [0, AFT_Y, SOLAR_Z],
-      tint: TINT.slate,
-    });
-
-    this.solarRotor.position.set(0, AFT_Y, SOLAR_Z);
-    this.hull.add(this.solarRotor);
-    const collar = new PartBatch();
-    collar.add(metal, latheZ([[2.0, -0.12], [2.12, -0.12], [2.16, -0.07], [2.16, 0.07], [2.12, 0.12], [2.0, 0.12], [2.0, -0.12]], 64), { tint: TINT.steel });
-    for (let i = 0; i < SOLAR_WINGS * 4; i++) {
-      const a = (i * TAU) / (SOLAR_WINGS * 4);
-      const quat = new THREE.Quaternion().setFromAxisAngle(v3(0, 0, 1), a);
-      const at = (r: number, z: number): Triple => [-Math.sin(a) * r, Math.cos(a) * r, z];
-      if (i % 4 === 0) {
-        // Stowage canister and boom socket of each wing
-        collar.box(armor, [0.84, 0.18, 0.3], { quat, pos: at(2.17, 0), tint: TINT.bone });
-        collar.box(mech, [0.3, 0.2, 0.34], { quat, pos: at(2.18, 0), tint: TINT.slate });
-      } else {
-        collar.box(mech, [0.12, 0.07, 0.2], { quat, pos: at(2.17, 0), tint: i % 4 === 2 ? TINT.bronze : TINT.slate });
-      }
+    // Fixed half: the drum in its saddle, faired into the shoulder of the carapace
+    batch.add(armor, tube([[0.3, 0], [R - 0.05, 0], [R, 0.06], [R, 0.62], [R - 0.04, 0.64]], 20), { ...at, tint: TINT.bone });
+    batch.add(armor, tube([[R - 0.04, 0.98], [R, 1.0], [R, end - 0.05], [R - 0.02, end], [R - 0.06, end], [R - 0.06, 0.98]], 20), { ...at, tint: TINT.white });
+    batch.add(armor, tube([[R + 0.005, 1.3], [R + 0.012, 1.31], [R + 0.012, 1.42], [R + 0.005, 1.43]], 20), { ...at, tint: TINT.orange });
+    batch.add(dark, new THREE.CylinderGeometry(0.31, 0.31, 0.04, 20), { ...axial, pos: [ax + 0.03, ay, az] });
+    batch.add(mech, new THREE.CylinderGeometry(0.16, 0.2, 0.1, 12), { ...axial, pos: [ax - 0.03, ay, az], tint: TINT.steel });
+    for (const x of [0.36, 1.2]) {
+      batch.add(armor, loft([[-0.12, -0.36], [0.12, -0.36], [0.12, 0.36], [-0.12, 0.36]], [[-0.75, -0.08], [-0.2, 0]]), {
+        pos: [ax + x, ay, az], mirror: true, tint: TINT.steel,
+      });
     }
-    collar.build(this.solarRotor);
 
-    /** Turns merged parts into instances that updateSolarArray() places. */
-    const instance = (parts: PartBatch, count: number, target: THREE.InstancedMesh[]): void => {
-      const source = new THREE.Group();
-      parts.build(source);
+    const stage = (parent: THREE.Object3D, build: (parts: PartBatch) => void): THREE.Group => {
+      const group = new THREE.Group();
+      const parts = new PartBatch(2);
+      build(parts);
+      parts.build(group);
+      parent.add(group);
+      return group;
+    };
+    /** The merged meshes of a part, repeated once per panel with shared poses. */
+    const repeat = (source: THREE.Group, poses: THREE.InstancedBufferAttribute, parent: THREE.Object3D, target: THREE.InstancedMesh[]): void => {
       for (const child of source.children) {
         const { geometry, material } = child as THREE.Mesh;
-        const mesh = new THREE.InstancedMesh(geometry, material, count);
+        const mesh = new THREE.InstancedMesh(geometry, material, SOLAR_PANELS);
+        mesh.instanceMatrix = poses;
         mesh.frustumCulled = false; // Instances move, so cached bounds would go stale.
-        mesh.visible = false;
-        this.solarRotor.add(mesh);
+        parent.add(mesh);
         target.push(mesh);
       }
     };
+    this.solarPanelPoses.setUsage(THREE.DynamicDrawUsage);
+    this.solarBayPoses.setUsage(THREE.DynamicDrawUsage);
 
-    const boom = new PartBatch();
-    boom.add(chrome, new THREE.CylinderGeometry(0.07, 0.07, 1, 12), { smooth: true, pos: [0, 0.5, 0], tint: TINT.steel });
-    instance(boom, SOLAR_WINGS * 2, this.solarBooms);
-
-    const hinge = new PartBatch();
-    hinge.add(mech, new THREE.CylinderGeometry(0.13, 0.13, 0.24, 10), { tint: TINT.slate });
-    hinge.box(metal, [0.62, 0.09, 0.1], { tint: TINT.steel });
-    for (const x of [-0.29, 0.29]) hinge.add(armor, new THREE.CylinderGeometry(0.07, 0.07, 0.2, 8), { pos: [x, 0, 0], tint: TINT.orange });
-    instance(hinge, SOLAR_WINGS, this.solarHinges);
-
-    // One blade in the x > 0 half: x is the chord in metres, y runs 0..1 from root to tip.
-    // It is the same front and back, so half a turn about the boom makes the other blade.
-    const span = SOLAR_TIP_RADIUS - SOLAR_ROOT_RADIUS;
-    const inner = 0.1;
-    const outline: readonly Point2[] = [
-      [inner, 0.01],
-      [0.56, 0.01],
-      [SOLAR_HALF_CHORD, 0.86],
-      [0.74, 1],
-      [inner, 1],
-    ];
-    const blade = new PartBatch();
-    outline.forEach(([ax, ay], i) => {
-      const [bx, by] = outline[(i + 1) % outline.length];
-      // Built at full span and squashed to unit length, so the frame keeps its thickness
-      blade.beam(metal, v3(ax, ay * span, 0), v3(bx, by * span, 0), 0.045, 0.05, { tint: TINT.steel });
-    });
-    for (const f of [0.25, 0.5, 0.75]) {
-      const edge = lerp(0.56, SOLAR_HALF_CHORD, (f - 0.01) / 0.85);
-      blade.box(metal, [edge - inner, 0.03, 0.04], { pos: [(edge + inner) / 2, f * span, 0], tint: TINT.slate });
+    // One hinged panel: a cell sheet, stiffened along its two hinge lines and its edges
+    const panel = new THREE.Group();
+    const frame = new PartBatch();
+    const middle = SOLAR_CHORD_START + SOLAR_CHORD / 2;
+    for (const x of [-0.5, 0.5]) {
+      frame.box(metal, [0.016, 0.018, SOLAR_CHORD + 0.03], { pos: [x * SOLAR_PANEL_LENGTH, 0, middle], tint: TINT.white });
     }
-    for (const [from, to] of [[1, 2], [2, 3], [3, 4]] as const) {
-      const at = (i: number): THREE.Vector3 => v3(outline[i][0] + 0.03, outline[i][1] * span + (i > 2 ? 0.03 : 0), 0);
-      blade.beam(this.solarTrimMat, at(from), at(to), 0.022, 0.03);
+    for (const z of [0, SOLAR_CHORD]) {
+      frame.box(metal, [SOLAR_PANEL_LENGTH, 0.014, 0.022], { pos: [0, 0, SOLAR_CHORD_START + z], tint: TINT.steel });
     }
-    instance(blade, SOLAR_WINGS * 2, this.solarBlades);
-    for (const mesh of this.solarBlades) mesh.geometry.scale(1, 1 / span, 1);
-
-    const faces: number[] = [];
-    const uvs: number[] = [];
-    for (const z of [0.012, -0.012]) {
-      for (let i = 1; i < outline.length - 1; i++) {
-        const corners = z > 0 ? [outline[0], outline[i], outline[i + 1]] : [outline[0], outline[i + 1], outline[i]];
-        for (const [x, y] of corners) {
-          faces.push(x, y, z);
-          uvs.push((x - inner) / (SOLAR_HALF_CHORD - inner), y);
-        }
-      }
-    }
-    const cells = new THREE.BufferGeometry();
-    cells.setAttribute('position', new THREE.Float32BufferAttribute(faces, 3));
-    cells.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    cells.computeVertexNormals();
+    frame.build(panel);
     const cellMap = createSolarCellTexture();
     const cellMat = new THREE.MeshStandardMaterial({
       map: cellMap,
-      metalness: 0.6,
-      roughness: 0.17,
+      metalness: 0.55,
+      roughness: 0.24,
       envMap: metal.envMap,
-      envMapIntensity: 1.8,
+      envMapIntensity: 1.3,
       // A trace of glow keeps the cells blue instead of black on the night side
       emissive: 0xffffff,
       emissiveMap: cellMap,
-      emissiveIntensity: 0.12,
+      emissiveIntensity: 0.1,
     });
-    const cellMesh = new THREE.InstancedMesh(cells, cellMat, SOLAR_WINGS * 2);
-    cellMesh.frustumCulled = false;
-    cellMesh.visible = false;
-    this.solarRotor.add(cellMesh);
-    this.solarBlades.push(cellMesh);
+    const sheet = new THREE.BoxGeometry(SOLAR_CHORD, SOLAR_PANEL_LENGTH, 0.008);
+    // Texture U along the chord, V along the wing
+    sheet.rotateX(-Math.PI / 2).rotateY(-Math.PI / 2).translate(0, 0, middle);
+    panel.add(new THREE.Mesh(sheet, cellMat));
+
+    // One bay of the coilable mast, unit length along X and squashed flat while it is stowed
+    const bay = new THREE.Group();
+    const lattice = new PartBatch();
+    const corners: ReadonlyArray<Point2> = [[-0.1, -0.1], [-0.1, 0.1], [0.1, 0.1], [0.1, -0.1]];
+    corners.forEach(([y, z], i) => {
+      const [ny, nz] = corners[(i + 1) % 4];
+      lattice.box(metal, [1, 0.022, 0.022], { pos: [0.5, y, z], tint: TINT.white });
+      lattice.box(metal, [0.03, Math.abs(ny - y) + 0.018, Math.abs(nz - z) + 0.018], { pos: [0, (y + ny) / 2, (z + nz) / 2], tint: TINT.steel });
+      lattice.beam(metal, v3(0, y, z), v3(1, ny, nz), 0.01, 0.01, { tint: TINT.bronze });
+    });
+    lattice.build(bay);
+
+    for (const side of [1, -1]) {
+      const mount = new THREE.Group();
+      mount.name = `SolarWing${side > 0 ? 'Starboard' : 'Port'}`;
+      mount.position.set(ax * side, ay, az);
+      if (side < 0) mount.rotation.y = Math.PI;
+      const gimbal = new THREE.Group();
+      mount.add(gimbal);
+      this.hull.add(mount);
+
+      // Alpha joint: a toothed race turning in the gap of the drum
+      const race = stage(mount, (p) => {
+        p.add(metal, tube([[R - 0.07, 0.65], [R - 0.035, 0.66], [R - 0.035, 0.96], [R - 0.07, 0.97]]), { smooth: true, tint: TINT.slate });
+        for (let k = 0; k < 16; k++) {
+          const a = (k * TAU) / 16;
+          p.box(k % 4 === 0 ? this.solarTrimMat : mech, [0.2, 0.05, 0.07], {
+            pos: [0.81, Math.cos(a) * (R - 0.03), Math.sin(a) * (R - 0.03)], rot: [a, 0, 0], tint: k % 2 ? TINT.bronze : TINT.steel,
+          });
+        }
+      });
+
+      const hatches = [1, -1].map((sign) => {
+        const pivot = stage(mount, (p) => {
+          // Half disc facing outboard, reaching from the hinge on its rim to the drum's axis
+          const half = new THREE.ExtrudeGeometry(new THREE.Shape().absarc(0, 0, R - 0.07, 0, Math.PI, false), {
+            depth: 0.035, bevelEnabled: false, curveSegments: 18,
+          });
+          half.rotateY(Math.PI / 2);
+          p.add(armor, half, { rot: [sign > 0 ? 0 : Math.PI, 0, 0], pos: [0, -sign * (R - 0.07), 0], tint: TINT.steel });
+          p.box(mech, [0.05, 0.05, 0.3], { tint: TINT.slate });
+        });
+        pivot.position.set(end - 0.02, sign * (R - 0.07), 0);
+        return { pivot, sign };
+      });
+
+      const tubes = [0.105, 0.075].map((r, i) =>
+        stage(gimbal, (p) => {
+          p.add(i ? chrome : metal, new THREE.CylinderGeometry(r, r, 1, 16), { smooth: true, rot: [0, 0, -Math.PI / 2], pos: [0.5, 0, 0], tint: i ? TINT.white : TINT.steel });
+        })
+      );
+      const canister = stage(gimbal, (p) => {
+        p.add(mech, new THREE.CylinderGeometry(0.15, 0.15, 0.24, 12), { rot: [0, 0, Math.PI / 2], tint: TINT.steel });
+        p.add(armor, new THREE.CylinderGeometry(0.165, 0.165, 0.05, 12), { rot: [0, 0, Math.PI / 2], pos: [0.08, 0, 0], tint: TINT.orange });
+        for (const z of [-SOLAR_HINGE_OFFSET, SOLAR_HINGE_OFFSET]) {
+          p.add(metal, new THREE.CylinderGeometry(0.05, 0.05, 0.42, 10), { pos: [0, 0, z], tint: TINT.steel });
+        }
+      });
+      const tip = stage(gimbal, (p) => {
+        p.box(metal, [0.05, 0.24, 0.24], { tint: TINT.steel });
+        p.box(armor, [0.035, 0.07, 0.62], { pos: [0.02, 0, 0], tint: TINT.bone });
+        p.box(this.solarTrimMat, [0.02, 0.03, 0.12], { pos: [0.045, 0, 0] });
+      });
+      repeat(bay, this.solarBayPoses, gimbal, this.solarBays);
+
+      const blankets = [1, -1].map((edge) => {
+        // Half a turn about the mast makes the second blanket out of the first
+        const holder = new THREE.Group();
+        if (edge < 0) holder.rotation.x = Math.PI;
+        gimbal.add(holder);
+        const swing = new THREE.Group();
+        swing.position.z = SOLAR_HINGE_OFFSET;
+        holder.add(swing);
+        const box = (p: PartBatch, x: number, tint: number): void => {
+          p.box(armor, [0.05, 0.5, SOLAR_CHORD + 0.06], { pos: [x, 0, middle], tint });
+          for (const z of [-0.5, 0, 0.5]) p.box(mech, [0.07, 0.1, 0.07], { pos: [x, 0, middle + z * SOLAR_CHORD], tint: TINT.slate });
+        };
+        stage(swing, (p) => {
+          box(p, 0.02, TINT.bone);
+          p.box(metal, [0.06, 0.08, 0.2], { pos: [0.02, 0, 0.06], tint: TINT.steel });
+        });
+        const lid = stage(swing, (p) => {
+          // Slimmer than the box: it is the end-cap of the drawn-out blanket
+          p.box(armor, [0.035, 0.16, SOLAR_CHORD + 0.06], { pos: [0.02, 0, middle], tint: TINT.bone });
+          p.box(metal, [0.05, 0.05, SOLAR_CHORD + 0.1], { pos: [0.03, 0, middle], tint: TINT.steel });
+          p.box(this.solarTrimMat, [0.02, 0.022, SOLAR_CHORD * 0.72], { pos: [0.058, 0, middle] });
+        });
+        repeat(panel, this.solarPanelPoses, swing, this.solarPanels);
+        return { swing, lid };
+      });
+      this.solarWings.push({ gimbal, race, tubes, canister, tip, blankets, hatches, spin: side });
+    }
+  }
+
+  /** Headlamps on both mandibles, the belly floodlight, and their light shafts. */
+  private buildSpotlights(): void {
+    mountSpotLight(this.noseSpot, NOSE_SPOT, this.hull);
+    mountSpotLight(this.bellySpot, BELLY_SPOT, this.hull);
+
+    const beam = (pos: THREE.Vector3, dir: THREE.Vector3, length: number, radius: number, spread: number, strength: number): void => {
+      const power = { value: 0 };
+      const material = additiveShader(
+        {
+          uPower: power,
+          uHot: { value: new THREE.Color(1, 0.93, 0.78) },
+          uLength: { value: length },
+          uRadius: { value: radius },
+          uTip: { value: spread / radius },
+          uBulge: { value: 0 },
+          uDiamonds: { value: 0 },
+        },
+        PLUME_VERTEX,
+        BEAM_FRAGMENT
+      );
+      const mesh = new THREE.Mesh(this.plumeGeometry, material);
+      mesh.frustumCulled = false; // Vertex shader stretches the unit cone.
+      mesh.position.copy(pos);
+      mesh.quaternion.setFromUnitVectors(this.up, dir);
+      this.hull.add(mesh);
+      this.spotBeams.push({ mesh, power, strength });
+    };
+    for (const side of [1, -1]) {
+      // Slightly toed out, so that the two shafts read as separate headlamps
+      const dir = v3(side * 0.05, NOSE_SPOT.dir.y, NOSE_SPOT.dir.z).normalize();
+      const lens = v3(HEADLAMP[0] * side, HEADLAMP[1], HEADLAMP[2]).addScaledVector(dir, 0.2);
+      beam(lens, dir, 42, 0.13, 9, 0.3);
+      this.spotHalos.push(this.glow(0xfff0d0, 1.5, [lens.x, lens.y, lens.z]));
+    }
+    beam(v3(0, BELLY_Y - 0.28, -1), BELLY_SPOT.dir, 22, 0.24, 9, 0.16);
+    this.spotHalos.push(this.glow(0xfff0d0, 1.3, [0, BELLY_Y - 0.34, -1]));
   }
 
   /** Four nacelles on outrigger pylons; each turns through 360 degrees about its own X axis. */
@@ -2031,8 +2277,9 @@ export class ShipRenderer {
       [[2.75, 0.86, 3.35], [[0, 1, 0]]],
       [[2.75, -0.8, 3.35], [[0, -1, 0]]],
       [[3.32, 0.32, 3.55], [[1, 0, 0]]],
-      [[3.86, 0.62, 0.4], [[0, 1, 0]]],
-      [[3.86, -0.62, 0.4], [[0, -1, 0]]],
+      // Forward of the solar wings' masts, which cross above
+      [[3.86, 0.62, -0.25], [[0, 1, 0]]],
+      [[3.86, -0.62, -0.25], [[0, -1, 0]]],
     ];
     let seed = 50;
     for (const [pos, dirs] of blocks) {
@@ -2073,10 +2320,30 @@ export class ShipRenderer {
       this.strobes.push(this.glow(0xf2f6ff, 1.7, pos));
     }
 
+    // Headlamp pods on the prows, tilted along the beam
+    const tilt = Math.atan2(-NOSE_SPOT.dir.y, -NOSE_SPOT.dir.z);
+    for (const side of [1, -1]) {
+      const pod = new THREE.Group();
+      pod.position.set(HEADLAMP[0] * side, HEADLAMP[1], HEADLAMP[2]);
+      pod.rotation.x = -tilt;
+      const parts = new PartBatch(2);
+      const forward: PartOptions = { rot: [-Math.PI / 2, 0, 0] };
+      parts.add(this.mats.armor, new THREE.CylinderGeometry(0.2, 0.15, 0.34, 12), { ...forward, tint: TINT.steel });
+      parts.add(metal, new THREE.TorusGeometry(0.175, 0.026, 8, 24), { pos: [0, 0, -0.17], smooth: true, tint: TINT.white });
+      for (const x of [-0.19, 0.19]) parts.box(mech, [0.05, 0.12, 0.22], { pos: [x, 0, 0], tint: TINT.slate });
+      parts.build(pod);
+      const lens = new THREE.Mesh(new THREE.SphereGeometry(0.155, 20, 8, 0, TAU, 0, Math.PI / 2), this.spotLensMat);
+      lens.scale.y = 0.4;
+      lens.rotation.x = -Math.PI / 2;
+      lens.position.z = -0.17;
+      pod.add(lens);
+      this.hull.add(pod);
+    }
+
     // Belly landing floodlight cluster.
     batch.box(metal, [0.72, 0.1, 0.34], { pos: [0, BELLY_Y - 0.22, -1.0], tint: TINT.slate });
     for (const x of [-0.2, 0.2]) {
-      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.11, 18), this.floodLensMat);
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.11, 18), this.spotLensMat);
       lens.rotation.x = Math.PI / 2;
       lens.position.set(x, BELLY_Y - 0.275, -1.0);
       this.hull.add(lens);
@@ -2228,13 +2495,13 @@ export class ShipRenderer {
     glare.position.set(0, 0.05, -1.3);
     this.cockpitGroup.add(glare);
 
-    // Two points + one spot mirrors the exterior's light count, so switching camera
+    // Two points + two spots mirror the exterior's light count, so switching camera
     // never changes the scene's light totals and never forces a shader recompile.
     this.cockpitGlow.position.set(0, -0.3, -0.7);
     this.cockpitDome.position.set(0, 0.45, -0.3);
-    this.cockpitFloodlight.position.set(0, -2, 0);
-    this.cockpitFloodlight.target.position.set(0, -30, -4);
-    this.cockpitGroup.add(this.cockpitGlow, this.cockpitDome, this.cockpitFloodlight, this.cockpitFloodlight.target);
+    this.cockpitGroup.add(this.cockpitGlow, this.cockpitDome);
+    mountSpotLight(this.cockpitFloodlight, NOSE_SPOT, this.cockpitGroup, COCKPIT_EYE);
+    mountSpotLight(this.cockpitBellySpot, BELLY_SPOT, this.cockpitGroup, COCKPIT_EYE);
   }
 
   private addDisplay(parent: THREE.Object3D, kind: BridgeDisplayKind, w: number, h: number, pos: Triple): void {

@@ -7,6 +7,8 @@ export interface InputCallbacks {
    * only accept the finger lifting.
    */
   onUserGesture?: () => void;
+  /** N: open, close or switch to the solar system map. Also fires while a modal is open. */
+  onToggleSystemMap?: () => void;
 }
 
 const SAS_KEYS: Record<string, SASMode> = {
@@ -31,7 +33,7 @@ const HELD_KEYS = new Set([
 
 /** One-shot controls, reported on exactly one frame per press. */
 const EDGE_KEYS = new Set([
-  'KeyZ', 'KeyX', 'KeyG', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyO',
+  'KeyZ', 'KeyX', 'KeyG', 'KeyF', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyN', 'KeyO',
   'Period', 'Comma', 'Escape',
   ...Object.keys(SAS_KEYS),
 ]);
@@ -41,6 +43,9 @@ const PIXELS_PER_NOTCH = 100;
 const PINCH_RATIO_PER_NOTCH = 1.15;
 /** Below this finger distance, tiny movements would be huge zoom ratios. */
 const MIN_PINCH_PX = 30;
+/** A finger resting this long, within this distance, stands in for a right-click. */
+const LONG_PRESS_MS = 550;
+const LONG_PRESS_SLOP_PX = 10;
 
 function isTextEntry(target: EventTarget | null): boolean {
   return (
@@ -81,6 +86,7 @@ export class InputManager {
   private orbitDx = 0;
   private orbitDy = 0;
   private zoomDelta = 0;
+  private longPress: { timer: number; x: number; y: number } | null = null;
 
   private closeGuardArmed = false;
 
@@ -117,7 +123,15 @@ export class InputManager {
     window.addEventListener('pointerup', this.onPointerEnd, { signal });
     window.addEventListener('pointercancel', this.onPointerEnd, { signal });
     window.addEventListener('wheel', this.onWheel, { signal, passive: false });
-    canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
+    canvas.addEventListener(
+      'contextmenu',
+      (e) => {
+        e.preventDefault();
+        // Android sends its own on a long press
+        this.cancelLongPress();
+      },
+      { signal }
+    );
   }
 
   consumeFrameInput(isModalOpen: boolean): FlightInput {
@@ -127,6 +141,7 @@ export class InputManager {
       this.held.clear();
       this.tapped.clear();
       this.pointers.clear();
+      this.cancelLongPress();
     }
 
     const down = (...codes: string[]): boolean =>
@@ -147,6 +162,7 @@ export class InputManager {
       vtolDescend: down('AltLeft', 'KeyV'),
       retroBrake: down('KeyB'),
       toggleGear: false,
+      toggleSpotlight: false,
       toggleHoverAssist: false,
       toggleAutoLand: false,
       toggleDocking: false,
@@ -160,6 +176,7 @@ export class InputManager {
 
     for (const code of this.edges) {
       if (code === 'KeyM') input.toggleGalaxyMap = true;
+      else if (code === 'KeyN') this.callbacks.onToggleSystemMap?.();
       else if (code === 'Escape') input.toggleGalaxyMap ||= isModalOpen;
       else if (!isModalOpen) this.applyEdge(code, input);
     }
@@ -197,6 +214,9 @@ export class InputManager {
         break;
       case 'KeyG':
         input.toggleGear = true;
+        break;
+      case 'KeyF':
+        input.toggleSpotlight = true;
         break;
       case 'KeyH':
         input.toggleHoverAssist = true;
@@ -237,7 +257,7 @@ export class InputManager {
       return;
     }
 
-    const allowedInModal = e.code === 'KeyM' || e.code === 'Escape';
+    const allowedInModal = e.code === 'KeyM' || e.code === 'KeyN' || e.code === 'Escape';
     if (this.modalOpen && !allowedInModal) return;
 
     // Ctrl is a throttle key, so a pilot holding W + Ctrl is pressing the
@@ -268,6 +288,7 @@ export class InputManager {
     this.tapped.clear();
     this.edges = [];
     this.pointers.clear();
+    this.cancelLongPress();
     this.setCloseGuard(false);
   };
 
@@ -284,6 +305,8 @@ export class InputManager {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (this.modalOpen || isInteractiveUiTarget(e.target)) return;
+    // The right button picks manoeuvre and landing points; it must not nudge the camera
+    if (e.button === 2) return;
     // Clear any stale mouse pointer so a missed mouseup can never lock out orbiting
     if (e.pointerType === 'mouse') {
       for (const [id, p] of this.pointers) {
@@ -291,12 +314,34 @@ export class InputManager {
       }
     }
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    this.cancelLongPress();
+    if (e.pointerType === 'touch' && this.pointers.size === 1) this.armLongPress(e);
   };
+
+  /** Touchscreens have no right-click, and iOS sends no contextmenu either. */
+  private armLongPress({ clientX, clientY }: PointerEvent): void {
+    const timer = window.setTimeout(() => {
+      this.longPress = null;
+      this.canvas.dispatchEvent(
+        new MouseEvent('contextmenu', { clientX, clientY, button: 2, bubbles: true, cancelable: true })
+      );
+    }, LONG_PRESS_MS);
+    this.longPress = { timer, x: clientX, y: clientY };
+  }
+
+  private cancelLongPress(): void {
+    if (this.longPress) window.clearTimeout(this.longPress.timer);
+    this.longPress = null;
+  }
 
   /** One pointer/finger orbits, two fingers pinch; more fingers are ignored. */
   private readonly onPointerMove = (e: PointerEvent): void => {
     const pointer = this.pointers.get(e.pointerId);
     if (!pointer) return;
+    const press = this.longPress;
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > LONG_PRESS_SLOP_PX) {
+      this.cancelLongPress();
+    }
     if (e.pointerType === 'mouse' && e.buttons === 0) {
       this.pointers.delete(e.pointerId);
       return;
@@ -317,6 +362,7 @@ export class InputManager {
 
   private readonly onPointerEnd = (e: PointerEvent): void => {
     this.pointers.delete(e.pointerId);
+    this.cancelLongPress();
   };
 
   private pinchDistance(): number {

@@ -6,6 +6,8 @@ import type {
   FlightPhase,
   GameSnapshot,
   JumpPhase,
+  LandingTargetState,
+  ManeuverNodeState,
   MissionObjective,
   SASMode,
   ShipState,
@@ -37,6 +39,7 @@ export interface HudActions {
   onSetSAS: (mode: SASMode) => void;
   onToggleGear: () => void;
   onToggleHover: () => void;
+  onToggleSpotlight?: () => void;
   onToggleAutoLand?: () => void;
   onToggleDocking?: () => void;
   onSetTimeWarpDelta: (delta: number) => void;
@@ -50,6 +53,15 @@ export interface HudActions {
   /** Opens the galaxy map on the world the active mission is about. */
   onOpenMissionTarget?: (planetId: string) => void;
   onSkipMission?: () => void;
+  /** Opens the map on the solar system around the ship. */
+  onOpenSystemMap?: () => void;
+  /** The planned burn as a whole, in m/s along each axis (not the change to it). */
+  onUpdateManeuver?: (progradeDv: number, normalDv: number, radialDv: number) => void;
+  onExecuteManeuver?: () => void;
+  /** Deletes the node; while it is being flown this also aborts the burn. */
+  onClearManeuver?: () => void;
+  onAutoLandAtTarget?: () => void;
+  onClearLandingTarget?: () => void;
 }
 
 type Tone = '' | 'good' | 'warn' | 'bad' | 'pad' | 'muted';
@@ -76,14 +88,17 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['V or Alt', 'Vertical descent'],
   ['B', 'Reverse Brake (360° Sub-Engines)'],
   ['G / H', 'Gear / hover assist'],
+  ['F', 'Ship spotlight on/off'],
   ['L', 'Auto-Land Assist'],
   ['K', 'Station Docking / Undock'],
   ['1–9', 'SAS modes (incl. Normal/Radial)'],
   ['T', 'Next SAS mode'],
   [', / .', 'Time warp'],
   ['O', 'Orbit maneuver burn'],
-  ['C / M', 'Camera / galaxy map'],
+  ['C', 'Camera'],
+  ['M / N', 'Galaxy / solar system map'],
   ['Drag / wheel', 'Orbit / zoom camera'],
+  ['Right-click', 'Orbital view: plan burn / set LZ'],
 ];
 
 const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
@@ -94,11 +109,13 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['VTOL LIFT', 'Hold for vertical thrust'],
   ['DESC', 'Hold for vertical descent'],
   ['BRAKE', 'Reverse sub-engines'],
+  ['LIGHT', 'Ship spotlight on/off'],
   ['LAND', 'Auto-Land Assist'],
   ['DOCK', 'Station Docking / Undock'],
   ['NRM / RAD', 'SAS: orbit normal / radial'],
   ['Drag view', 'Orbit camera'],
   ['Pinch view', 'Zoom camera'],
+  ['Hold view', 'Orbital: plan burn / set LZ'],
 ];
 
 const { JUMP_CHARGE_DURATION, JUMP_TUNNEL_DURATION, JUMP_ARRIVE_DURATION } = PHYSICS_CONSTANTS;
@@ -164,6 +181,26 @@ const TITLE_CONTROLS: ReadonlyArray<[key: string, action: string]> = [
   ['K', 'DOCK'],
   ['M', 'GALAXY'],
 ];
+
+/** The axes of a planned burn, in the order onUpdateManeuver takes them. */
+const MANEUVER_AXES = [
+  { key: 'progradeDv', label: 'PRO / RETRO', plus: 'prograde', minus: 'retrograde', kind: 'pro' },
+  { key: 'normalDv', label: 'NRM+ / NRM−', plus: 'normal', minus: 'anti-normal', kind: 'nrm' },
+  { key: 'radialDv', label: 'RAD+ / RAD−', plus: 'radial out', minus: 'radial in', kind: 'rad' },
+] as const;
+type ManeuverAxis = (typeof MANEUVER_AXES)[number]['key'];
+const MANEUVER_STEPS = [-50, -10, 10, 50] as const;
+
+const MANEUVER_TONES: Record<ManeuverNodeState['phase'], string> = {
+  PLANNED: 'info',
+  WARPING: 'warp',
+  ALIGNING: 'warn',
+  BURNING: 'burn',
+};
+/** The VTOL column of the touch controls, with its margin to the screen edge */
+const TOUCH_CLUSTER_HEIGHT = 196;
+/** Burns smaller than this are not worth lighting the engine for. */
+const MIN_BURN_MPS = 0.05;
 
 const PHASE_TONES: Record<FlightPhase, string> = {
   LANDED: 'ready',
@@ -302,6 +339,7 @@ export class HudManager {
   private warpUp!: HTMLButtonElement;
   private warpValue!: HTMLElement;
   private mapButton!: HTMLButtonElement;
+  private systemButton!: HTMLButtonElement;
   private cameraButton!: HTMLButtonElement;
   private orbitButton!: HTMLButtonElement;
   private resetButton!: HTMLButtonElement;
@@ -332,6 +370,27 @@ export class HudManager {
   private missionFooter!: HTMLElement;
   private missionTarget!: HTMLButtonElement;
   private missionTargetId: string | null = null;
+
+  private hint!: HTMLElement;
+
+  private ops!: HTMLElement;
+  private planner!: HTMLElement;
+  private plannerHead!: HTMLButtonElement;
+  private plannerPhase!: HTMLElement;
+  private plannerTime!: HTMLElement;
+  private plannerTotal!: HTMLElement;
+  private plannerRemaining!: HTMLElement;
+  private plannerBar!: HTMLElement;
+  private readonly plannerValues = new Map<ManeuverAxis, HTMLElement>();
+  private readonly plannerSteps: HTMLButtonElement[] = [];
+  private executeButton!: HTMLButtonElement;
+  private clearButton!: HTMLButtonElement;
+  private maneuver: ManeuverNodeState | null = null;
+
+  private zone!: HTMLElement;
+  private zoneCoordinates!: HTMLElement;
+  private zoneDistance!: HTMLElement;
+  private zoneLandButton!: HTMLButtonElement;
 
   private toast!: HTMLElement;
   private toastIcon!: HTMLElement;
@@ -391,6 +450,7 @@ export class HudManager {
   private readonly sasButtons = new Map<SASMode, HTMLButtonElement>();
   private gearButton!: HTMLElement;
   private hoverButton!: HTMLElement;
+  private lightButton!: HTMLElement;
   private landButton!: HTMLButtonElement;
   private dockButton!: HTMLButtonElement;
   private deck!: HTMLElement;
@@ -411,6 +471,7 @@ export class HudManager {
     this.buildSummary();
     this.buildTelemetry();
     this.buildMission();
+    this.buildOps();
     this.buildDeck();
     this.buildLegend();
     this.buildTitle(container);
@@ -437,6 +498,8 @@ export class HudManager {
     setData(this.root, 'covered', String(covered));
     if (covered) return;
 
+    // Read every frame, so that quick taps on the planner always build on the latest plan
+    this.maneuver = snapshot.maneuverNode;
     const { ship, planet, station } = snapshot;
     this.navball.render(ship, planet, station);
     this.main.setLevel(ship.throttle);
@@ -456,6 +519,8 @@ export class HudManager {
     this.updateBanner(snapshot);
     this.updateApproach(snapshot);
     this.updateDocking(snapshot);
+    this.updateHint(snapshot);
+    this.updateOps(snapshot);
     this.updateToast(snapshot);
     this.updateMission(snapshot);
   }
@@ -529,6 +594,8 @@ export class HudManager {
     const nav = el('nav', 'ah-actions', bar);
     this.mapButton = this.keyButton(nav, 'GALAXY MAP', 'M', 'Open the galaxy map', () => this.actions.onToggleGalaxyMap());
     this.mapButton.classList.add('ah-btn--primary');
+    this.systemButton = this.keyButton(nav, 'SYSTEM', 'N', 'Open the map of this solar system', () => this.actions.onOpenSystemMap?.());
+    this.systemButton.classList.add('ah-btn--primary');
     this.cameraButton = this.keyButton(nav, 'CAM: CHASE', 'C', 'Switch camera', () => this.actions.onCycleCamera());
     this.orbitButton = this.keyButton(nav, 'ORBIT BURN', 'O', 'Fly an automated orbital insertion burn', () => this.actions.onQuickOrbit());
     this.resetButton = button('ah-btn', nav, 'LANDPAD RESET', 'Return the ship to the landing pad', () =>
@@ -606,6 +673,9 @@ export class HudManager {
     this.dockingTraffic = new Pill(this.docking, 'TRAFFIC', 'Other ships flying around this world');
     this.dockingTraffic.root.classList.add('ah-docking-traffic');
 
+    this.hint = el('div', 'ah-hint', notices);
+    this.hint.hidden = true;
+
     this.toast = el('div', 'ah-panel ah-toast', notices);
     this.toast.setAttribute('role', 'status');
     this.toast.hidden = true;
@@ -673,6 +743,106 @@ export class HudManager {
         this.actions.onSkipMission?.()
       );
     }
+  }
+
+  /** The maneuver planner and the landing target: each shows while there is one. */
+  private buildOps(): void {
+    this.ops = el('div', 'ah-ops', this.root);
+    this.ops.hidden = true;
+    // The camera zoom would otherwise claim the wheel before the cards can scroll
+    this.ops.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
+    this.buildPlanner(this.ops);
+    this.buildLandingZone(this.ops);
+  }
+
+  private buildPlanner(parent: Element): void {
+    const card = el('section', 'ah-panel ah-planner', parent);
+    this.planner = card;
+    card.hidden = true;
+    card.setAttribute('aria-label', 'Maneuver planner');
+    keepPointer(card);
+
+    this.plannerHead = button('ah-planner-head', card, '', 'Show or hide the burn controls', () =>
+      this.setPlannerOpen(card.dataset.open !== 'true')
+    );
+    el('strong', '', this.plannerHead, 'MANEUVER NODE');
+    this.plannerPhase = el('span', 'ah-badge', this.plannerHead);
+    el('i', 'ah-chevron', this.plannerHead);
+
+    const stats = el('dl', 'ah-ops-stats', card);
+    const stat = (label: string, title: string): HTMLElement => {
+      const item = el('div', '', stats);
+      item.title = title;
+      el('dt', 'ah-label', item, label);
+      return el('dd', 'ah-value', item);
+    };
+    this.plannerTime = stat('T−', 'Time until the ship reaches the node');
+    this.plannerTotal = stat('ΔV', 'Total speed change of the planned burn');
+    this.plannerRemaining = stat('LEFT', 'Speed change still to be flown');
+    this.plannerBar = el('div', 'ah-progress', card);
+    el('i', '', this.plannerBar);
+
+    const axes = el('div', 'ah-axes', card);
+    for (const { key, label, plus, minus, kind } of MANEUVER_AXES) {
+      const row = el('div', 'ah-axis', axes);
+      row.dataset.axis = kind;
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', label);
+      el('span', 'ah-label', row, label);
+      for (const step of MANEUVER_STEPS) {
+        if (step === 10) this.plannerValues.set(key, el('output', 'ah-value', row));
+        const size = Math.abs(step);
+        const node = button(
+          'ah-btn',
+          row,
+          `${step < 0 ? '−' : '+'}${size}`,
+          `${size} m/s more ${step < 0 ? minus : plus}`,
+          () => this.adjustManeuver(key, step)
+        );
+        node.setAttribute('aria-label', node.title);
+        this.plannerSteps.push(node);
+      }
+    }
+
+    const footer = el('div', 'ah-ops-footer', card);
+    this.executeButton = button('ah-cta ah-execute', footer, 'EXECUTE BURN', 'Warp to the node, align and fly the burn', () =>
+      this.actions.onExecuteManeuver?.()
+    );
+    this.clearButton = button('ah-btn', footer, 'CLEAR', 'Delete this maneuver', () => this.actions.onClearManeuver?.());
+    this.setPlannerOpen(true);
+  }
+
+  private buildLandingZone(parent: Element): void {
+    const card = el('section', 'ah-panel ah-zone', parent);
+    this.zone = card;
+    card.hidden = true;
+    card.setAttribute('aria-label', 'Landing target');
+    keepPointer(card);
+    const head = el('div', 'ah-zone-head', card);
+    el('i', 'ah-zone-mark', head);
+    el('strong', '', head, 'TARGET LZ');
+    this.zoneDistance = el('span', 'ah-value', head);
+    this.zoneDistance.title = 'Straight-line distance from the ship';
+    this.zoneCoordinates = el('div', 'ah-value ah-zone-coordinates', card);
+    const footer = el('div', 'ah-ops-footer', card);
+    this.zoneLandButton = button('ah-cta ah-zone-land', footer, 'AUTO-LAND HERE', 'Let the landing computer fly to this spot', () =>
+      this.actions.onAutoLandAtTarget?.()
+    );
+    button('ah-btn', footer, 'CLEAR LZ', 'Remove the landing target', () => this.actions.onClearLandingTarget?.());
+  }
+
+  private setPlannerOpen(open: boolean): void {
+    setData(this.planner, 'open', String(open));
+    this.plannerHead.setAttribute('aria-expanded', String(open));
+  }
+
+  private adjustManeuver(axis: ManeuverAxis, step: number): void {
+    if (!this.maneuver || this.maneuver.executing) return;
+    // A copy, as the snapshot only catches up on the next frame
+    const next = { ...this.maneuver, [axis]: this.maneuver[axis] + step };
+    this.maneuver = next;
+    this.lastTextUpdate = -Infinity;
+    this.actions.onUpdateManeuver?.(next.progradeDv, next.normalDv, next.radialDv);
   }
 
   /** Stands in for the telemetry panel on small screens while it is folded. */
@@ -750,6 +920,8 @@ export class HudManager {
     const toggles = el('div', 'ah-toggles', controls);
     this.gearButton = this.keyButton(toggles, 'GEAR', 'G', 'Landing gear', () => this.actions.onToggleGear());
     this.hoverButton = this.keyButton(toggles, 'HOVER', 'H', 'Hover assist', () => this.actions.onToggleHover());
+    this.lightButton = this.keyButton(toggles, 'LIGHT', 'F', 'Ship spotlight', () => this.actions.onToggleSpotlight?.());
+    this.lightButton.classList.add('ah-btn--light');
     this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-Land Assist', () => this.actions.onToggleAutoLand?.());
     this.landButton.classList.add('ah-btn--land');
     this.dockButton = this.keyButton(toggles, 'DOCK', 'K', 'Station docking or undock', () => this.actions.onToggleDocking?.());
@@ -856,6 +1028,7 @@ export class HudManager {
     this.title.style.fontSize = this.root.style.fontSize;
 
     setText(this.mapButton.firstElementChild as HTMLElement, compact ? 'MAP' : 'GALAXY MAP');
+    setText(this.systemButton.firstElementChild as HTMLElement, compact ? 'SYS' : 'SYSTEM');
     setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'ORBIT BURN');
     setText(this.resetButton, compact ? 'RESET' : 'LANDPAD RESET');
     this.applyMissionOpen();
@@ -912,6 +1085,76 @@ export class HudManager {
     const targetable = recommendedPlanetId !== null && this.actions.onOpenMissionTarget !== undefined;
     setHidden(this.missionTarget, !targetable);
     setHidden(this.missionFooter, !targetable && !this.actions.onSkipMission);
+  }
+
+  private updateHint({ cameraMode, jump, maneuverNode, landingTarget }: GameSnapshot): void {
+    // Once both are set, the pilot knows how
+    const visible = cameraMode === 'ORBITAL' && jump.phase === 'IDLE' && !(maneuverNode && landingTarget);
+    setHidden(this.hint, !visible);
+    const press = this.touch ? 'Hold' : 'Right-click';
+    if (visible) setText(this.hint, `${press} orbit to plan maneuver · ${press} planet to set landing target`);
+  }
+
+  private updateOps({ maneuverNode, landingTarget, ship, planet, jump }: GameSnapshot): void {
+    const appeared =
+      (maneuverNode !== null && this.planner.hidden) || (landingTarget !== null && this.zone.hidden);
+    setHidden(this.planner, !maneuverNode);
+    setHidden(this.zone, !landingTarget);
+    const visible = maneuverNode !== null || landingTarget !== null;
+    setHidden(this.ops, !visible);
+    setData(this.root, 'ops', visible ? 'open' : 'none');
+    if (appeared) this.foldCompactMission();
+    if (maneuverNode) this.updatePlanner(maneuverNode, jump.phase !== 'IDLE');
+    if (landingTarget) {
+      this.updateLandingZone(landingTarget, ship, planet.landable && jump.phase === 'IDLE');
+    }
+    if (visible) this.fitOps();
+  }
+
+  private updatePlanner(node: ManeuverNodeState, jumping: boolean): void {
+    const { executing, phase, totalDv, remainingDv } = node;
+    setText(this.plannerPhase, phase);
+    setData(this.plannerPhase, 'tone', MANEUVER_TONES[phase]);
+    setText(this.plannerTime, phase === 'BURNING' ? 'NOW' : formatCountdown(node.timeToNode));
+    setText(this.plannerTotal, formatSpeed(totalDv));
+    setText(this.plannerRemaining, formatSpeed(executing ? remainingDv : totalDv));
+    setHidden(this.plannerBar, !executing);
+    setLevel(this.plannerBar, totalDv > 0 ? 1 - remainingDv / totalDv : 0);
+
+    for (const { key } of MANEUVER_AXES) {
+      const value = node[key];
+      const output = this.plannerValues.get(key)!;
+      setText(output, `${value > 0.05 ? '+' : ''}${formatNumber(value, Math.abs(value) < 999.95 ? 1 : 0)}`);
+      setData(output, 'zero', String(Math.abs(value) < MIN_BURN_MPS));
+    }
+    for (const step of this.plannerSteps) step.disabled = executing;
+    this.executeButton.disabled = executing || jumping || totalDv < MIN_BURN_MPS;
+    setText(this.executeButton, executing ? 'EXECUTING…' : 'EXECUTE BURN');
+    setText(this.clearButton, executing ? 'ABORT' : 'CLEAR');
+  }
+
+  private updateLandingZone(target: LandingTargetState, ship: ShipState, available: boolean): void {
+    setText(
+      this.zoneCoordinates,
+      `${formatDegrees(target.latDeg, 'N', 'S')}, ${formatDegrees(target.lonDeg, 'E', 'W')}`
+    );
+    this.zoneCoordinates.title = target.label;
+    setText(this.zoneDistance, formatDistance(target.distanceToShip));
+    this.zoneLandButton.disabled = !available;
+    setPressed(this.zoneLandButton, ship.autoLandAssist);
+    setText(this.zoneLandButton, ship.autoLandAssist ? 'AUTO-LANDING…' : 'AUTO-LAND HERE');
+  }
+
+  /** On compact screens the cards scroll rather than reach down to the controls. */
+  private fitOps(): void {
+    const compact = this.layout !== 'wide';
+    let bottom = this.deck.offsetTop;
+    if (this.touch && this.layout === 'landscape' && this.root.clientWidth > 640) {
+      bottom = Math.min(bottom, this.root.clientHeight - TOUCH_CLUSTER_HEIGHT);
+    }
+    const room = bottom - this.ops.offsetTop - 6;
+    const value = compact ? `${Math.max(0, room)}px` : '';
+    if (this.ops.style.maxHeight !== value) this.ops.style.maxHeight = value;
   }
 
   private updateToast({ activeToast }: GameSnapshot): void {
@@ -1037,6 +1280,7 @@ export class HudManager {
     const moving = ship.gearProgress > 0.02 && ship.gearProgress < 0.98;
     setData(this.gearButton, 'busy', String(moving));
     setPressed(this.hoverButton, ship.hoverAssist);
+    setPressed(this.lightButton, ship.spotlightOn);
     setPressed(this.landButton, ship.autoLandAssist);
     // An engaged computer can always be switched off
     this.landButton.disabled =
@@ -1240,6 +1484,12 @@ function formatPressure(pa: number): string {
 /** Time to an orbit point; an escaping ship never returns to a passed one. */
 function formatCountdown(s: number): string {
   return s < 0 ? '—' : formatDuration(s);
+}
+
+/** 12.4°N; the hemisphere is dropped on the line between two. */
+function formatDegrees(deg: number, positive: string, negative: string): string {
+  const text = formatNumber(Math.abs(deg), 1);
+  return `${text}°${text === '0.0' ? '' : deg > 0 ? positive : negative}`;
 }
 
 interface ControlWords {

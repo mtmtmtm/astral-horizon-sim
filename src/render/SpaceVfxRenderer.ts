@@ -4,7 +4,18 @@ import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { SHIP_CONSTANTS } from '../core/constants.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
-import type { CameraMode, JumpState, OrbitPathSample, PlanetDef, ShipState, Vec3 } from '../core/types.ts';
+import { getSystemForPlanet } from '../data/galaxy.ts';
+import type {
+  CameraMode,
+  JumpState,
+  LandingTargetState,
+  ManeuverNodeState,
+  OrbitPathSample,
+  PlanetDef,
+  ShipState,
+  StarSystemDef,
+  Vec3,
+} from '../core/types.ts';
 
 const STAR_COUNT = 5000;
 const HERO_STAR_COUNT = 60;
@@ -36,6 +47,23 @@ const CONTRAIL_LIFE = 2.35;
 const NACELLE_X = 5.45;
 const NACELLE_Y = -0.05;
 const NACELLE_Z = 2.35;
+const SKY_PARENT_DIST = 20_000_000;
+const SKY_MOON_DIST = 22_500_000;
+const SKY_SIBLING_DIST = 30_000_000;
+const SKY_COMET_DIST = 26_000_000;
+const SKY_BELT_DIST = 32_000_000;
+const SKY_PULSAR_DIST = 34_000_000;
+const MANEUVER_MAX_POINTS = 1024;
+const METEOR_COUNT = 18;
+const BELT_COUNT = 420;
+const LZ_BEAM_HEIGHT = 92_000;
+
+export interface SpaceVfxExtras {
+  system?: StarSystemDef;
+  maneuverNode?: ManeuverNodeState | null;
+  maneuverPreviewPoints?: readonly Vec3[];
+  landingTarget?: LandingTargetState | null;
+}
 
 const RETICLE_CYAN = 0x38e8ff;
 const RETICLE_EMERALD = 0x4be89a;
@@ -517,6 +545,256 @@ void main() {
 }
 `;
 
+const SKY_BODY_VERT = /* glsl */ `
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vNormal = normalize(mat3(modelMatrix) * normal);
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  vView = -mvPosition.xyz;
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const SKY_BODY_FRAG = /* glsl */ `
+uniform vec3 uAlbedo;
+uniform vec3 uAtmo;
+uniform vec3 uSunDir;
+uniform float uHasAtmo;
+uniform float uSeed;
+uniform float uTime;
+varying vec3 vNormal;
+varying vec3 vView;
+${PLASMA_NOISE}
+void main() {
+  vec3 n = normalize(vNormal);
+  vec3 view = normalize(vView);
+  float ndotl = dot(n, uSunDir);
+  float wrap = max(0.0, ndotl * 0.82 + 0.18);
+  float day = smoothstep(-0.12, 0.22, ndotl);
+  float continents = fbm(n * 3.4 + vec3(uSeed));
+  float grain = fbm(n * 11.0 - vec3(uSeed * 0.37, uTime * 0.01, 0.0));
+  vec3 albedo = uAlbedo * (0.78 + 0.28 * continents + 0.12 * grain);
+  vec3 night = albedo * vec3(0.10, 0.14, 0.22) + vec3(0.03, 0.045, 0.08);
+  vec3 col = mix(night, albedo * (0.16 + 1.05 * wrap), day);
+  float fres = pow(1.0 - abs(dot(n, view)), 2.15);
+  col += uAtmo * fres * (0.22 + 0.78 * day) * (0.35 + 0.65 * uHasAtmo);
+  col += vec3(0.55, 0.72, 1.05) * fres * 0.08;
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+const SKY_GLOW_FRAG = /* glsl */ `
+uniform vec3 uAtmo;
+uniform vec3 uSunDir;
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vec3 n = normalize(vNormal);
+  vec3 view = normalize(vView);
+  float fres = pow(1.0 - abs(dot(n, view)), 1.65);
+  float lit = 0.35 + 0.65 * smoothstep(-0.2, 0.45, dot(n, uSunDir));
+  float alpha = fres * 0.72 * lit;
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(uAtmo * (0.85 + 0.55 * lit), alpha);
+}
+`;
+
+const SKY_RING_FRAG = /* glsl */ `
+uniform vec3 uRingColor;
+uniform vec3 uSunDir;
+varying vec3 vNormal;
+varying vec3 vView;
+void main() {
+  vec3 n = normalize(vNormal);
+  float lit = 0.28 + 0.72 * abs(dot(n, uSunDir));
+  float fres = pow(1.0 - abs(dot(n, normalize(vView))), 1.2);
+  vec3 col = uRingColor * (0.35 + 0.85 * lit) + vec3(0.9, 0.86, 0.72) * fres * 0.25;
+  gl_FragColor = vec4(col, 0.62);
+}
+`;
+
+const COMET_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const COMET_FRAG = /* glsl */ `
+uniform float uTime;
+uniform float uKind;
+varying vec2 vUv;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float along = clamp(vUv.y, 0.0, 1.0);
+  float radial = abs(p.x);
+  float fade = pow(1.0 - along, 1.35);
+  float core = exp(-radial * radial * mix(18.0, 7.5, uKind));
+  float haze = exp(-radial * radial * mix(5.5, 2.4, uKind));
+  float flicker = 0.86 + 0.14 * sin(uTime * 3.4 + along * 9.0);
+  vec3 ion = vec3(0.45, 1.15, 1.45);
+  vec3 dust = vec3(1.25, 0.92, 0.42);
+  vec3 coma = vec3(1.35, 1.42, 1.55);
+  vec3 col = mix(coma, mix(ion, dust, uKind), along);
+  float alpha = (core * 0.95 + haze * 0.42) * fade * flicker;
+  if (uKind < 0.5) alpha *= 0.92;
+  else alpha *= 0.78;
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col * (1.15 + core * 0.85), clamp(alpha, 0.0, 1.0));
+}
+`;
+
+const PULSAR_FRAG = /* glsl */ `
+uniform float uTime;
+varying vec2 vUv;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  float spin = uTime * 7.5;
+  float beam = exp(-pow(abs(p.x * cos(spin) + p.y * sin(spin)) * 14.0, 1.4));
+  float core = exp(-r * r * 18.0);
+  float halo = exp(-r * r * 4.2) * 0.55;
+  vec3 col = vec3(0.55, 0.85, 1.45) * (core * 2.2 + halo) + vec3(0.85, 0.55, 1.35) * beam * 1.4;
+  float alpha = clamp(core + halo + beam * 0.7, 0.0, 1.0);
+  if (alpha < 0.02) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+const JET_FRAG = /* glsl */ `
+uniform float uTime;
+uniform vec3 uColor;
+varying vec2 vUv;
+void main() {
+  float along = clamp(vUv.y, 0.0, 1.0);
+  float radial = abs(vUv.x * 2.0 - 1.0);
+  float body = pow(1.0 - radial, 1.6) * (1.0 - along * 0.72);
+  float pulse = 0.78 + 0.22 * sin(uTime * 11.0 - along * 18.0);
+  float alpha = body * pulse * 0.85;
+  if (alpha < 0.015) discard;
+  gl_FragColor = vec4(uColor * (1.1 + (1.0 - along) * 0.8), alpha);
+}
+`;
+
+const CORONA_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uTime;
+varying vec2 vUv;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  float ang = atan(p.y, p.x);
+  float flare = 0.55 + 0.45 * sin(ang * 5.0 + uTime * 0.7) * sin(ang * 3.0 - uTime * 0.45);
+  float corona = exp(-r * 2.15) * (0.55 + 0.45 * flare);
+  float prominence = exp(-pow((r - 0.28) * 7.5, 2.0)) * (0.35 + 0.65 * max(0.0, sin(ang * 4.0 + uTime)));
+  float halo = exp(-r * 1.05) * 0.38;
+  vec3 col = uColor * (corona * 1.35 + prominence * 1.6) + vec3(1.2, 0.85, 0.45) * halo;
+  float alpha = clamp(corona + prominence * 0.8 + halo, 0.0, 1.0);
+  if (alpha < 0.01) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+const BELT_VERT = /* glsl */ `
+attribute float aSize;
+attribute float aPhase;
+uniform float uTime;
+uniform float uScale;
+varying float vGlint;
+void main() {
+  float tw = 0.35 + 0.65 * pow(0.5 + 0.5 * sin(uTime * (1.8 + aPhase * 3.4) + aPhase * 12.0), 6.0);
+  vGlint = tw;
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = clamp(aSize * uScale * tw / max(1.0, -mvPosition.z), 1.0, 18.0);
+  gl_Position = projectionMatrix * mvPosition;
+}
+`;
+
+const BELT_FRAG = /* glsl */ `
+varying float vGlint;
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+  float core = exp(-r * r * 8.5);
+  vec3 col = mix(vec3(0.72, 0.62, 0.48), vec3(1.25, 1.18, 0.95), core) * vGlint;
+  float alpha = core * vGlint;
+  if (alpha < 0.03) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+const LZ_BEAM_FRAG = /* glsl */ `
+uniform float uTime;
+varying vec2 vUv;
+void main() {
+  float along = clamp(vUv.y, 0.0, 1.0);
+  float pulse = 0.72 + 0.28 * sin(uTime * 4.6 - along * 10.0);
+  float fade = (1.0 - along) * (0.35 + 0.65 * (1.0 - along));
+  vec3 col = mix(vec3(0.35, 1.25, 0.72), vec3(1.25, 0.95, 0.38), along * 0.55);
+  float alpha = fade * pulse * 0.62;
+  if (alpha < 0.012) discard;
+  gl_FragColor = vec4(col * (1.15 + core * 0.55), alpha);
+}
+`;
+
+function hashString(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function systemHasPulsar(system: StarSystemDef, planet: PlanetDef): boolean {
+  if (system.sector === 'Outer Halo') return true;
+  if (planet.biome === 'crystal') return true;
+  const key = `${system.id} ${system.name}`.toLowerCase();
+  if (key.includes('nyx') || key.includes('crystal')) return true;
+  return hashString(system.id) % 100 < 35;
+}
+
+function makeManeuverBadgeTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 512, 256);
+    ctx.fillStyle = 'rgba(8, 10, 16, 0.82)';
+    ctx.strokeStyle = '#ffc45a';
+    ctx.lineWidth = 10;
+    ctx.shadowColor = '#ffc45a';
+    ctx.shadowBlur = 18;
+    ctx.beginPath();
+    ctx.rect(28, 58, 456, 140);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffe7b0';
+    ctx.font = 'bold 64px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('MANEUVER', 256, 132);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function makeBadgeTexture(label: string, fill: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -877,6 +1155,52 @@ export class SpaceVfxRenderer {
   private lastContrailEmit = 0;
   private tmpNacelle = new THREE.Vector3();
   private tmpShipQuat = new THREE.Quaternion();
+  private skyGroup = new THREE.Group();
+  private phenomenaGroup = new THREE.Group();
+  private skyPlanetId: string | null = null;
+  private skySystemId: string | null = null;
+  private skyBodies: Array<{
+    def: PlanetDef;
+    mesh: THREE.Mesh;
+    glow: THREE.Mesh;
+    rings: THREE.Mesh | null;
+    kind: 'moon' | 'parent' | 'sibling';
+    skyDist: number;
+    visualRadius: number;
+    uniforms: Record<string, THREE.IUniform>;
+  }> = [];
+  private cometGroup: THREE.Group | null = null;
+  private cometUniforms: Record<string, THREE.IUniform> | null = null;
+  private beltPoints: THREE.Points | null = null;
+  private beltUniforms: Record<string, THREE.IUniform> | null = null;
+  private meteorLines: THREE.LineSegments | null = null;
+  private meteorGeom: THREE.BufferGeometry | null = null;
+  private meteorPos: Float32Array | null = null;
+  private meteorPhase: Float32Array | null = null;
+  private meteorDir: Float32Array | null = null;
+  private pulsarGroup: THREE.Group | null = null;
+  private pulsarUniforms: Record<string, THREE.IUniform> | null = null;
+  private coronaMesh: THREE.Mesh | null = null;
+  private coronaUniforms: Record<string, THREE.IUniform> | null = null;
+  private maneuverGroup: THREE.Group;
+  private maneuverDiamond: THREE.LineLoop;
+  private maneuverDiamondMat: THREE.LineBasicMaterial;
+  private maneuverRingMat: THREE.MeshBasicMaterial;
+  private maneuverSprite: THREE.Sprite;
+  private maneuverLine: Line2;
+  private maneuverGeom: LineGeometry;
+  private maneuverMat: LineMaterial;
+  private maneuverScratch: Float32Array;
+  private lzGroup: THREE.Group;
+  private lzRingMat: THREE.MeshBasicMaterial;
+  private lzInnerMat: THREE.MeshBasicMaterial;
+  private lzBeam: THREE.Mesh;
+  private lzBeamUniforms: Record<string, THREE.IUniform>;
+  private eclipticRadial = new THREE.Vector3();
+  private eclipticEast = new THREE.Vector3();
+  private eclipticNorth = new THREE.Vector3();
+  private tmpHelioA = new THREE.Vector3();
+  private tmpHelioB = new THREE.Vector3();
 
   constructor() {
     this.group = new THREE.Group();
@@ -1497,18 +1821,125 @@ export class SpaceVfxRenderer {
     this.contrailMesh.renderOrder = 3;
     this.contrailMesh.visible = false;
     this.group.add(this.contrailMesh);
+
+    this.skyGroup.name = 'SolarSystemSky';
+    this.skyGroup.frustumCulled = false;
+    this.phenomenaGroup.name = 'SpacePhenomena';
+    this.phenomenaGroup.frustumCulled = false;
+    this.group.add(this.skyGroup, this.phenomenaGroup);
+
+    this.coronaUniforms = {
+      uColor: { value: new THREE.Color(1, 0.92, 0.72) },
+      uTime: { value: 0 },
+    };
+    this.coronaMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.ShaderMaterial({
+        uniforms: this.coronaUniforms,
+        vertexShader: SUN_VERT,
+        fragmentShader: CORONA_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.coronaMesh.frustumCulled = false;
+    this.coronaMesh.renderOrder = -7;
+    this.group.add(this.coronaMesh);
+
+    this.maneuverScratch = new Float32Array(MANEUVER_MAX_POINTS * 3);
+    this.maneuverGeom = new LineGeometry();
+    this.maneuverMat = new LineMaterial({
+      color: 0xffc45a,
+      linewidth: 2.8,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      dashed: true,
+      dashSize: 1,
+      gapSize: 0.55,
+    });
+    this.maneuverMat.resolution.set(window.innerWidth, window.innerHeight);
+    this.maneuverLine = new Line2(this.maneuverGeom, this.maneuverMat);
+    this.maneuverLine.frustumCulled = false;
+    this.maneuverLine.visible = false;
+    this.group.add(this.maneuverLine);
+
+    this.maneuverDiamondMat = new THREE.LineBasicMaterial({
+      color: 0xffc45a,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+    });
+    this.maneuverRingMat = makeGlowMaterial(0xffc45a, 0.88);
+    const maneuverDiamondGeom = new THREE.BufferGeometry();
+    maneuverDiamondGeom.setAttribute(
+      'position',
+      new THREE.BufferAttribute(new Float32Array([0, 1.15, 0, 1.15, 0, 0, 0, -1.15, 0, -1.15, 0, 0]), 3)
+    );
+    this.maneuverDiamond = new THREE.LineLoop(maneuverDiamondGeom, this.maneuverDiamondMat);
+    this.maneuverSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: makeManeuverBadgeTexture(),
+        transparent: true,
+        depthTest: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.maneuverGroup = new THREE.Group();
+    this.maneuverGroup.frustumCulled = false;
+    this.maneuverGroup.visible = false;
+    this.maneuverGroup.add(
+      new THREE.Mesh(new THREE.RingGeometry(0.72, 0.98, 48), this.maneuverRingMat),
+      this.maneuverDiamond,
+      this.maneuverSprite
+    );
+    this.group.add(this.maneuverGroup);
+
+    this.lzRingMat = makeGlowMaterial(0x4be89a, 0.9);
+    this.lzInnerMat = makeGlowMaterial(0xffc45a, 0.78);
+    this.lzBeamUniforms = { uTime: { value: 0 } };
+    this.lzBeam = new THREE.Mesh(
+      new THREE.CylinderGeometry(1, 1.35, 1, 20, 1, true),
+      new THREE.ShaderMaterial({
+        uniforms: this.lzBeamUniforms,
+        vertexShader: COMET_VERT,
+        fragmentShader: LZ_BEAM_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.lzGroup = new THREE.Group();
+    this.lzGroup.frustumCulled = false;
+    this.lzGroup.visible = false;
+    const lzReticle = new THREE.Group();
+    lzReticle.add(
+      new THREE.Mesh(new THREE.RingGeometry(0.78, 1.0, 64), this.lzRingMat),
+      new THREE.Mesh(new THREE.RingGeometry(0.28, 0.42, 40), this.lzInnerMat)
+    );
+    this.lzGroup.add(lzReticle, this.lzBeam);
+    this.group.add(this.lzGroup);
   }
 
   setPlanet(planet: PlanetDef): void {
     this.planet = planet;
     const star = planet.palette.star;
     this.sunUniforms.uColor.value.setRGB(star[0], star[1], star[2]);
+    if (this.coronaUniforms) {
+      this.coronaUniforms.uColor.value.setRGB(star[0], star[1] * 0.92, star[2] * 0.72);
+    }
     const mid = planet.palette.mid;
     this.plumeUniforms.uColor.value.setRGB(
       mid[0] * 0.85 + 0.18,
       mid[1] * 0.85 + 0.16,
       mid[2] * 0.85 + 0.14
     );
+    this.rebuildSky(planet, getSystemForPlanet(planet.id));
   }
 
   update(
@@ -1518,10 +1949,15 @@ export class SpaceVfxRenderer {
     jump: JumpState,
     cameraWorldPos: Vec3,
     cameraMode: CameraMode,
-    elapsedTime: number
+    elapsedTime: number,
+    extras?: SpaceVfxExtras
   ): void {
     if (!this.planet || this.planet.id !== planet.id) {
       this.setPlanet(planet);
+    }
+    const system = extras?.system ?? getSystemForPlanet(planet.id);
+    if (this.skyPlanetId !== planet.id || this.skySystemId !== system.id) {
+      this.rebuildSky(planet, system);
     }
 
     const dt = THREE.MathUtils.clamp(elapsedTime - this.lastElapsed, 0, 0.05);
@@ -1547,6 +1983,18 @@ export class SpaceVfxRenderer {
     const sunScale = Math.max(1_200_000, sunDist * 0.085);
     this.sunSprite.scale.set(sunScale * 2.35, sunScale, 1);
     this.sunSprite.lookAt(0, 0, 0);
+    if (this.coronaMesh && this.coronaUniforms) {
+      this.coronaMesh.position.copy(this.sunSprite.position);
+      this.coronaMesh.scale.set(sunScale * 4.4, sunScale * 3.6, 1);
+      this.coronaMesh.lookAt(0, 0, 0);
+      this.coronaUniforms.uTime.value = elapsedTime;
+      this.coronaMesh.visible = jump.tunnelIntensity <= 0.01;
+    }
+
+    this.updateSkyBodies(planet, system, cameraWorldPos, jump, elapsedTime);
+    this.updatePhenomena(planet, system, cameraWorldPos, jump, elapsedTime);
+    this.updateManeuverNode(ship, cameraWorldPos, cameraMode, jump, elapsedTime, extras);
+    this.updateLandingTargetBeacon(planet, cameraWorldPos, jump, elapsedTime, extras);
 
     this.updateOrbit(orbitPath, ship, cameraWorldPos, cameraMode, elapsedTime);
     this.updateLandingAids(planet, ship, cameraWorldPos, jump, elapsedTime);
@@ -1561,6 +2009,7 @@ export class SpaceVfxRenderer {
   }
 
   dispose(): void {
+    this.clearSky();
     disposeTree(this.group);
     this.plumeMap.dispose();
     this.group.clear();
@@ -2411,5 +2860,555 @@ export class SpaceVfxRenderer {
     (this.contrailGeom.getAttribute('uv') as THREE.BufferAttribute).needsUpdate = true;
     this.contrailUniforms.uTime.value = elapsedTime;
     this.contrailMesh.visible = live > 0;
+  }
+
+  private clearSky(): void {
+    disposeTree(this.skyGroup);
+    this.skyGroup.clear();
+    disposeTree(this.phenomenaGroup);
+    this.phenomenaGroup.clear();
+    this.skyBodies = [];
+    this.cometGroup = null;
+    this.cometUniforms = null;
+    this.beltPoints = null;
+    this.beltUniforms = null;
+    this.meteorLines = null;
+    this.meteorGeom = null;
+    this.meteorPos = null;
+    this.meteorPhase = null;
+    this.meteorDir = null;
+    this.pulsarGroup = null;
+    this.pulsarUniforms = null;
+    this.skyPlanetId = null;
+    this.skySystemId = null;
+  }
+
+  private rebuildSky(planet: PlanetDef, system: StarSystemDef): void {
+    this.clearSky();
+    this.skyPlanetId = planet.id;
+    this.skySystemId = system.id;
+    this.buildSkyBodies(planet, system);
+    this.buildPhenomena(planet, system);
+  }
+
+  private updateEcliptic(sun: Vec3): void {
+    this.eclipticRadial.set(sun.x, sun.y, sun.z);
+    if (this.eclipticRadial.lengthSq() < 1e-10) this.eclipticRadial.set(1, 0, 0);
+    this.eclipticRadial.normalize().negate();
+    this.eclipticNorth.set(0, 1, 0);
+    this.eclipticEast.crossVectors(this.eclipticNorth, this.eclipticRadial);
+    if (this.eclipticEast.lengthSq() < 1e-8) this.eclipticEast.set(1, 0, 0);
+    this.eclipticEast.normalize();
+    this.eclipticNorth.crossVectors(this.eclipticRadial, this.eclipticEast).normalize();
+  }
+
+  private helioPosition(body: PlanetDef, system: StarSystemDef, elapsedTime: number, out: THREE.Vector3): void {
+    const host = body.isMoon && body.parentBodyId
+      ? system.planets.find((p) => p.id === body.parentBodyId) ?? body
+      : body;
+    const angle = host.orbitAngle + host.orbitSpeed * elapsedTime;
+    const radius = Math.max(0.18, host.orbitDistance);
+    const inc = (((host.seed % 997) / 997) - 0.5) * 0.09;
+    out.copy(this.eclipticRadial).multiplyScalar(Math.cos(angle) * radius);
+    out.addScaledVector(this.eclipticEast, Math.sin(angle) * radius);
+    out.addScaledVector(this.eclipticNorth, Math.sin(angle) * radius * inc);
+  }
+
+  private moonOrbitDir(moon: PlanetDef, elapsedTime: number, out: THREE.Vector3): void {
+    const angle = moon.orbitAngle + moon.orbitSpeed * elapsedTime;
+    const inc = 0.18 + ((moon.seed % 50) / 50) * 0.22;
+    out.copy(this.eclipticEast).multiplyScalar(Math.cos(angle));
+    out.addScaledVector(this.eclipticNorth, Math.sin(angle) * inc);
+    out.addScaledVector(this.eclipticRadial, Math.sin(angle) * 0.22);
+    if (out.lengthSq() < 1e-10) out.copy(this.eclipticEast);
+    out.normalize();
+  }
+
+  private makeSkyBodyMaterial(def: PlanetDef): {
+    mat: THREE.ShaderMaterial;
+    uniforms: Record<string, THREE.IUniform>;
+  } {
+    const uniforms: Record<string, THREE.IUniform> = {
+      uAlbedo: { value: new THREE.Color(def.palette.mid[0], def.palette.mid[1], def.palette.mid[2]) },
+      uAtmo: { value: new THREE.Color(def.atmosphereColor[0], def.atmosphereColor[1], def.atmosphereColor[2]) },
+      uSunDir: { value: new THREE.Vector3(def.sunDir.x, def.sunDir.y, def.sunDir.z) },
+      uHasAtmo: { value: def.hasAtmosphere ? 1 : 0 },
+      uSeed: { value: (def.seed % 10000) / 1000 },
+      uTime: { value: 0 },
+    };
+    const mat = new THREE.ShaderMaterial({
+      uniforms,
+      vertexShader: SKY_BODY_VERT,
+      fragmentShader: SKY_BODY_FRAG,
+    });
+    return { mat, uniforms };
+  }
+
+  private buildSkyBodies(planet: PlanetDef, system: StarSystemDef): void {
+    const segs = 32;
+    const addBody = (
+      def: PlanetDef,
+      kind: 'moon' | 'parent' | 'sibling',
+      skyDist: number,
+      visualRadius: number
+    ) => {
+      const { mat, uniforms } = this.makeSkyBodyMaterial(def);
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, segs, segs - 8), mat);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = -8;
+      const glow = new THREE.Mesh(
+        new THREE.SphereGeometry(1.08, 24, 16),
+        new THREE.ShaderMaterial({
+          uniforms: {
+            uAtmo: uniforms.uAtmo,
+            uSunDir: uniforms.uSunDir,
+          },
+          vertexShader: SKY_BODY_VERT,
+          fragmentShader: SKY_GLOW_FRAG,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.BackSide,
+        })
+      );
+      glow.frustumCulled = false;
+      glow.renderOrder = -7;
+      let rings: THREE.Mesh | null = null;
+      if (def.hasRings) {
+        rings = new THREE.Mesh(
+          new THREE.RingGeometry(def.ringInnerRatio, def.ringOuterRatio, 64, 1),
+          new THREE.ShaderMaterial({
+            uniforms: {
+              uRingColor: { value: new THREE.Color(def.ringColor[0], def.ringColor[1], def.ringColor[2]) },
+              uSunDir: uniforms.uSunDir,
+            },
+            vertexShader: SKY_BODY_VERT,
+            fragmentShader: SKY_RING_FRAG,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          })
+        );
+        rings.rotation.x = Math.PI / 2 + 0.32;
+        rings.frustumCulled = false;
+        rings.renderOrder = -7;
+      }
+      const holder = new THREE.Group();
+      holder.add(mesh, glow);
+      if (rings) holder.add(rings);
+      this.skyGroup.add(holder);
+      this.skyBodies.push({ def, mesh, glow, rings, kind, skyDist, visualRadius, uniforms });
+    };
+
+    if (planet.isMoon && planet.parentBodyId) {
+      const parent = system.planets.find((p) => p.id === planet.parentBodyId)
+        ?? system.allBodies.find((p) => p.id === planet.parentBodyId);
+      if (parent) {
+        addBody(parent, 'parent', SKY_PARENT_DIST, SKY_PARENT_DIST * 0.155);
+      }
+    } else {
+      const moons = system.moonsByPlanetId[planet.id] ?? [];
+      moons.forEach((moon, i) => {
+        const size = THREE.MathUtils.clamp(moon.radius / Math.max(planet.radius, 1), 0.08, 0.42);
+        addBody(moon, 'moon', SKY_MOON_DIST + i * 700_000, SKY_MOON_DIST * (0.038 + size * 0.07));
+      });
+    }
+
+    const skip = new Set<string>([planet.id]);
+    if (planet.isMoon && planet.parentBodyId) skip.add(planet.parentBodyId);
+    let siblingIndex = 0;
+    for (const sibling of system.planets) {
+      if (skip.has(sibling.id)) continue;
+      const dist = SKY_SIBLING_DIST + siblingIndex * 380_000;
+      const size = THREE.MathUtils.clamp(sibling.radius / 600_000, 0.18, 1.6);
+      addBody(sibling, 'sibling', Math.min(34_000_000, dist), dist * (0.007 + size * 0.011));
+      siblingIndex++;
+    }
+  }
+
+  private updateSkyBodies(
+    planet: PlanetDef,
+    system: StarSystemDef,
+    cameraWorldPos: Vec3,
+    jump: JumpState,
+    elapsedTime: number
+  ): void {
+    const hide = jump.tunnelIntensity > 0.01;
+    this.skyGroup.visible = !hide;
+    if (hide) return;
+    this.updateEcliptic(planet.sunDir);
+    this.helioPosition(planet, system, elapsedTime, this.tmpHelioA);
+
+    for (const body of this.skyBodies) {
+      body.uniforms.uTime.value = elapsedTime;
+      (body.uniforms.uSunDir.value as THREE.Vector3).set(planet.sunDir.x, planet.sunDir.y, planet.sunDir.z);
+      if (body.kind === 'moon') {
+        this.moonOrbitDir(body.def, elapsedTime, this.tmpHelioB);
+      } else if (body.kind === 'parent') {
+        const moon = planet;
+        this.moonOrbitDir(moon, elapsedTime, this.tmpHelioB);
+        this.tmpHelioB.negate();
+      } else {
+        this.helioPosition(body.def, system, elapsedTime, this.tmpHelioB);
+        this.tmpHelioB.sub(this.tmpHelioA);
+        if (this.tmpHelioB.lengthSq() < 1e-8) this.tmpHelioB.copy(this.eclipticEast);
+        this.tmpHelioB.normalize();
+      }
+      const px = this.tmpHelioB.x * body.skyDist - cameraWorldPos.x;
+      const py = this.tmpHelioB.y * body.skyDist - cameraWorldPos.y;
+      const pz = this.tmpHelioB.z * body.skyDist - cameraWorldPos.z;
+      const holder = body.mesh.parent;
+      if (holder) holder.position.set(px, py, pz);
+      body.mesh.scale.setScalar(body.visualRadius);
+      body.glow.scale.setScalar(body.visualRadius);
+      if (body.rings) body.rings.scale.setScalar(body.visualRadius);
+    }
+  }
+
+  private buildPhenomena(planet: PlanetDef, system: StarSystemDef): void {
+    const rng = mulberry32(hashString(system.id) ^ (planet.seed >>> 0));
+
+    this.cometUniforms = { uTime: { value: 0 }, uKind: { value: 0 } };
+    const ionUniforms = { uTime: this.cometUniforms.uTime, uKind: { value: 0 } };
+    const dustUniforms = { uTime: this.cometUniforms.uTime, uKind: { value: 1 } };
+    const cometMat = (uniforms: Record<string, THREE.IUniform>) =>
+      new THREE.ShaderMaterial({
+        uniforms,
+        vertexShader: COMET_VERT,
+        fragmentShader: COMET_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+    this.cometGroup = new THREE.Group();
+    this.cometGroup.frustumCulled = false;
+    const coma = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 20, 14),
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.35, 1.42, 1.55),
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const ion = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(ionUniforms));
+    const ionCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(ionUniforms));
+    const dust = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(dustUniforms));
+    const dustCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), cometMat(dustUniforms));
+    ion.position.set(0, 0.5, 0);
+    ionCross.position.set(0, 0.5, 0);
+    ionCross.rotation.y = Math.PI / 2;
+    dust.position.set(0.18, 0.42, 0);
+    dust.rotation.z = 0.38;
+    dustCross.position.set(0.18, 0.42, 0);
+    dustCross.rotation.z = 0.38;
+    dustCross.rotation.y = Math.PI / 2;
+    this.cometGroup.add(coma, ion, ionCross, dust, dustCross);
+    this.cometGroup.userData.comaScale = 180_000 + rng() * 90_000;
+    this.cometGroup.userData.ionLen = 3_400_000 + rng() * 1_600_000;
+    this.cometGroup.userData.dustLen = 2_600_000 + rng() * 1_200_000;
+    this.cometGroup.userData.phase = rng() * Math.PI * 2;
+    this.cometGroup.userData.incl = (rng() - 0.5) * 0.55;
+    this.phenomenaGroup.add(this.cometGroup);
+
+    const beltPos = new Float32Array(BELT_COUNT * 3);
+    const beltSize = new Float32Array(BELT_COUNT);
+    const beltPhase = new Float32Array(BELT_COUNT);
+    for (let i = 0; i < BELT_COUNT; i++) {
+      const a = rng() * Math.PI * 2;
+      const radial = 0.92 + rng() * 0.16;
+      const y = (rng() - 0.5) * 0.045;
+      beltPos[i * 3] = Math.cos(a) * radial;
+      beltPos[i * 3 + 1] = y;
+      beltPos[i * 3 + 2] = Math.sin(a) * radial;
+      beltSize[i] = 0.7 + rng() * 1.8;
+      beltPhase[i] = rng();
+    }
+    const beltGeom = new THREE.BufferGeometry();
+    beltGeom.setAttribute('position', new THREE.BufferAttribute(beltPos, 3));
+    beltGeom.setAttribute('aSize', new THREE.BufferAttribute(beltSize, 1));
+    beltGeom.setAttribute('aPhase', new THREE.BufferAttribute(beltPhase, 1));
+    this.beltUniforms = {
+      uTime: { value: 0 },
+      uScale: { value: 56000 },
+    };
+    this.beltPoints = new THREE.Points(
+      beltGeom,
+      new THREE.ShaderMaterial({
+        uniforms: this.beltUniforms,
+        vertexShader: BELT_VERT,
+        fragmentShader: BELT_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.beltPoints.frustumCulled = false;
+    this.beltPoints.renderOrder = -8;
+    this.phenomenaGroup.add(this.beltPoints);
+
+    this.meteorPos = new Float32Array(METEOR_COUNT * 2 * 3);
+    this.meteorPhase = new Float32Array(METEOR_COUNT);
+    this.meteorDir = new Float32Array(METEOR_COUNT * 3);
+    for (let i = 0; i < METEOR_COUNT; i++) {
+      this.meteorPhase[i] = rng();
+      const theta = rng() * Math.PI * 2;
+      const phi = 0.18 + rng() * 0.7;
+      this.meteorDir[i * 3] = Math.sin(phi) * Math.cos(theta);
+      this.meteorDir[i * 3 + 1] = Math.cos(phi);
+      this.meteorDir[i * 3 + 2] = Math.sin(phi) * Math.sin(theta);
+    }
+    this.meteorGeom = new THREE.BufferGeometry();
+    this.meteorGeom.setAttribute('position', new THREE.BufferAttribute(this.meteorPos, 3));
+    this.meteorLines = new THREE.LineSegments(
+      this.meteorGeom,
+      new THREE.LineBasicMaterial({
+        color: 0xd8f4ff,
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.meteorLines.frustumCulled = false;
+    this.meteorLines.renderOrder = -6;
+    this.phenomenaGroup.add(this.meteorLines);
+
+    if (systemHasPulsar(system, planet)) {
+      this.pulsarUniforms = { uTime: { value: 0 } };
+      const core = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.ShaderMaterial({
+          uniforms: this.pulsarUniforms,
+          vertexShader: PULSE_VERT,
+          fragmentShader: PULSAR_FRAG,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        })
+      );
+      const jetMat = (color: THREE.Color) =>
+        new THREE.ShaderMaterial({
+          uniforms: { uTime: this.pulsarUniforms!.uTime, uColor: { value: color } },
+          vertexShader: COMET_VERT,
+          fragmentShader: JET_FRAG,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+        });
+      const jetA = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
+      const jetACross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(0.55, 0.95, 1.45)));
+      const jetB = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
+      const jetBCross = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), jetMat(new THREE.Color(1.15, 0.55, 1.35)));
+      jetA.position.y = 0.5;
+      jetACross.position.y = 0.5;
+      jetACross.rotation.y = Math.PI / 2;
+      jetB.position.y = -0.5;
+      jetB.rotation.z = Math.PI;
+      jetBCross.position.y = -0.5;
+      jetBCross.rotation.z = Math.PI;
+      jetBCross.rotation.y = Math.PI / 2;
+      this.pulsarGroup = new THREE.Group();
+      this.pulsarGroup.frustumCulled = false;
+      this.pulsarGroup.add(core, jetA, jetACross, jetB, jetBCross);
+      this.pulsarGroup.userData.phase = rng() * Math.PI * 2;
+      this.phenomenaGroup.add(this.pulsarGroup);
+    }
+  }
+
+  private updatePhenomena(
+    planet: PlanetDef,
+    system: StarSystemDef,
+    cameraWorldPos: Vec3,
+    jump: JumpState,
+    elapsedTime: number
+  ): void {
+    const hide = jump.tunnelIntensity > 0.01;
+    this.phenomenaGroup.visible = !hide;
+    if (hide) return;
+    this.updateEcliptic(planet.sunDir);
+
+    if (this.cometGroup && this.cometUniforms) {
+      this.cometUniforms.uTime.value = elapsedTime;
+      const phase = (this.cometGroup.userData.phase as number) + elapsedTime * 0.012;
+      const incl = this.cometGroup.userData.incl as number;
+      this.tmpHelioB.copy(this.eclipticEast).multiplyScalar(Math.cos(phase));
+      this.tmpHelioB.addScaledVector(this.eclipticRadial, Math.sin(phase) * 0.72);
+      this.tmpHelioB.addScaledVector(this.eclipticNorth, Math.sin(phase * 0.7) * incl + 0.28);
+      this.tmpHelioB.normalize();
+      this.cometGroup.position.set(
+        this.tmpHelioB.x * SKY_COMET_DIST - cameraWorldPos.x,
+        this.tmpHelioB.y * SKY_COMET_DIST - cameraWorldPos.y,
+        this.tmpHelioB.z * SKY_COMET_DIST - cameraWorldPos.z
+      );
+      this.tmpNormal.set(-planet.sunDir.x, -planet.sunDir.y, -planet.sunDir.z).normalize();
+      this.tmpQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.tmpNormal);
+      this.cometGroup.quaternion.copy(this.tmpQuat);
+      const comaScale = this.cometGroup.userData.comaScale as number;
+      const ionLen = this.cometGroup.userData.ionLen as number;
+      const dustLen = this.cometGroup.userData.dustLen as number;
+      const coma = this.cometGroup.children[0];
+      coma.scale.setScalar(comaScale);
+      this.cometGroup.children[1].scale.set(comaScale * 1.6, ionLen, 1);
+      this.cometGroup.children[2].scale.set(comaScale * 1.6, ionLen, 1);
+      this.cometGroup.children[3].scale.set(comaScale * 2.4, dustLen, 1);
+      this.cometGroup.children[4].scale.set(comaScale * 2.4, dustLen, 1);
+    }
+
+    if (this.beltPoints && this.beltUniforms) {
+      this.beltUniforms.uTime.value = elapsedTime;
+      this.beltUniforms.uScale.value = Math.max(240, window.innerHeight * 0.5) * (SKY_BELT_DIST / 820);
+      this.beltPoints.position.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
+      this.beltPoints.scale.setScalar(SKY_BELT_DIST);
+      this.tmpQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.eclipticNorth);
+      this.beltPoints.quaternion.copy(this.tmpQuat);
+      this.beltPoints.rotateY(elapsedTime * 0.008);
+    }
+
+    if (this.meteorLines && this.meteorGeom && this.meteorPos && this.meteorPhase && this.meteorDir) {
+      const atmoBoost = planet.hasAtmosphere ? 1.25 : 0.85;
+      const beltBoost = system.planets.some((p) => p.hasRings || p.biome === 'barren') ? 1.15 : 1;
+      const mat = this.meteorLines.material as THREE.LineBasicMaterial;
+      mat.opacity = 0.55 * atmoBoost;
+      const sky = 18_500_000;
+      for (let i = 0; i < METEOR_COUNT; i++) {
+        const cycle = (this.meteorPhase[i] + elapsedTime * (0.18 + (i % 5) * 0.035) * beltBoost) % 1;
+        const active = cycle < 0.16;
+        const t = active ? cycle / 0.16 : 0;
+        const dx = this.meteorDir[i * 3];
+        const dy = this.meteorDir[i * 3 + 1];
+        const dz = this.meteorDir[i * 3 + 2];
+        const travel = t * 0.22;
+        const hx = dx + this.eclipticEast.x * travel;
+        const hy = dy - travel * 0.35;
+        const hz = dz + this.eclipticRadial.z * travel;
+        const len = Math.hypot(hx, hy, hz) || 1;
+        const px = (hx / len) * sky - cameraWorldPos.x;
+        const py = (hy / len) * sky - cameraWorldPos.y;
+        const pz = (hz / len) * sky - cameraWorldPos.z;
+        const streak = active ? 420_000 + t * 280_000 : 0;
+        const o = i * 6;
+        this.meteorPos[o] = px;
+        this.meteorPos[o + 1] = py;
+        this.meteorPos[o + 2] = pz;
+        this.meteorPos[o + 3] = px - dx * streak;
+        this.meteorPos[o + 4] = py - dy * streak;
+        this.meteorPos[o + 5] = pz - dz * streak;
+      }
+      (this.meteorGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    if (this.pulsarGroup && this.pulsarUniforms) {
+      this.pulsarUniforms.uTime.value = elapsedTime;
+      const phase = this.pulsarGroup.userData.phase as number;
+      this.tmpHelioB.copy(this.eclipticNorth).multiplyScalar(0.62);
+      this.tmpHelioB.addScaledVector(this.eclipticEast, Math.cos(phase) * 0.55);
+      this.tmpHelioB.addScaledVector(this.eclipticRadial, Math.sin(phase) * 0.55);
+      this.tmpHelioB.normalize();
+      this.pulsarGroup.position.set(
+        this.tmpHelioB.x * SKY_PULSAR_DIST - cameraWorldPos.x,
+        this.tmpHelioB.y * SKY_PULSAR_DIST - cameraWorldPos.y,
+        this.tmpHelioB.z * SKY_PULSAR_DIST - cameraWorldPos.z
+      );
+      this.pulsarGroup.lookAt(0, 0, 0);
+      this.pulsarGroup.rotateZ(elapsedTime * 1.8);
+      const coreScale = 520_000;
+      this.pulsarGroup.children[0].scale.set(coreScale, coreScale, 1);
+      for (let i = 1; i < this.pulsarGroup.children.length; i++) {
+        this.pulsarGroup.children[i].scale.set(coreScale * 0.22, 4_800_000, 1);
+      }
+    }
+  }
+
+  private updateManeuverNode(
+    ship: ShipState,
+    cameraWorldPos: Vec3,
+    cameraMode: CameraMode,
+    jump: JumpState,
+    elapsedTime: number,
+    extras?: SpaceVfxExtras
+  ): void {
+    const node = extras?.maneuverNode ?? null;
+    const show = !!node && !ship.landed && jump.tunnelIntensity <= 0.01;
+    this.maneuverGroup.visible = show;
+    this.maneuverLine.visible = false;
+    this.maneuverMat.resolution.set(window.innerWidth, window.innerHeight);
+    if (!show || !node) return;
+
+    const x = node.position.x - cameraWorldPos.x;
+    const y = node.position.y - cameraWorldPos.y;
+    const z = node.position.z - cameraWorldPos.z;
+    this.maneuverGroup.position.set(x, y, z);
+    const dist = Math.hypot(x, y, z);
+    const orbitalBoost = cameraMode === 'ORBITAL' ? 1.35 : 1;
+    const scale = THREE.MathUtils.clamp(dist * 0.042, 14, dist * 0.09) * orbitalBoost;
+    this.maneuverGroup.scale.setScalar(scale);
+    this.maneuverGroup.lookAt(0, 0, 0);
+    this.maneuverSprite.position.set(0, -1.85, 0);
+    this.maneuverSprite.scale.set(3.4, 1.7, 1);
+    const pulse = 0.78 + 0.22 * Math.sin(elapsedTime * (node.executing ? 9.5 : 5.2));
+    this.maneuverRingMat.opacity = 0.62 + 0.3 * pulse;
+    this.maneuverDiamondMat.opacity = 0.75 + 0.22 * pulse;
+
+    const pts = extras?.maneuverPreviewPoints;
+    if (!pts || pts.length < 2) return;
+    const count = Math.min(pts.length, MANEUVER_MAX_POINTS);
+    for (let i = 0; i < count; i++) {
+      const p = pts[i];
+      this.maneuverScratch[i * 3] = p.x - cameraWorldPos.x;
+      this.maneuverScratch[i * 3 + 1] = p.y - cameraWorldPos.y;
+      this.maneuverScratch[i * 3 + 2] = p.z - cameraWorldPos.z;
+    }
+    this.maneuverGeom.setPositions(this.maneuverScratch.subarray(0, count * 3));
+    this.maneuverLine.computeLineDistances();
+    const dash = THREE.MathUtils.clamp(dist * 0.018, 80, 2400);
+    this.maneuverMat.dashSize = dash;
+    this.maneuverMat.gapSize = dash * 0.55;
+    this.maneuverMat.opacity = 0.72 + 0.22 * pulse;
+    this.maneuverLine.visible = true;
+  }
+
+  private updateLandingTargetBeacon(
+    planet: PlanetDef,
+    cameraWorldPos: Vec3,
+    jump: JumpState,
+    elapsedTime: number,
+    extras?: SpaceVfxExtras
+  ): void {
+    const target = extras?.landingTarget ?? null;
+    const show = !!target && jump.tunnelIntensity <= 0.01;
+    this.lzGroup.visible = show;
+    if (!show || !target) return;
+
+    const x = target.position.x - cameraWorldPos.x;
+    const y = target.position.y - cameraWorldPos.y;
+    const z = target.position.z - cameraWorldPos.z;
+    this.lzGroup.position.set(x, y, z);
+    const dist = Math.hypot(x, y, z);
+    const pulse = 0.82 + 0.18 * Math.sin(elapsedTime * 5.8);
+    const reticle = this.lzGroup.children[0];
+    this.orientFlush(reticle, target.normal.x, target.normal.y, target.normal.z);
+    const reticleScale = THREE.MathUtils.clamp(dist * 0.028, 12, dist * 0.07) * pulse;
+    reticle.scale.setScalar(reticleScale);
+    this.lzRingMat.opacity = 0.62 + 0.3 * pulse;
+    this.lzInnerMat.opacity = 0.5 + 0.32 * pulse;
+
+    this.tmpNormal.set(target.normal.x, target.normal.y, target.normal.z);
+    if (this.tmpNormal.lengthSq() < 1e-10) this.tmpNormal.set(0, 1, 0);
+    this.tmpNormal.normalize();
+    this.tmpQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.tmpNormal);
+    this.lzBeam.quaternion.copy(this.tmpQuat);
+    const beamH = Math.max(LZ_BEAM_HEIGHT, planet.radius * 0.12);
+    const beamR = THREE.MathUtils.clamp(dist * 0.012, 18, dist * 0.035);
+    this.lzBeam.scale.set(beamR, beamH, beamR);
+    this.lzBeam.position.set(
+      this.tmpNormal.x * beamH * 0.5,
+      this.tmpNormal.y * beamH * 0.5,
+      this.tmpNormal.z * beamH * 0.5
+    );
+    this.lzBeamUniforms.uTime.value = elapsedTime;
   }
 }
