@@ -1048,6 +1048,84 @@ describe('landing sites and spotlights', () => {
   });
 });
 
+describe('landing gear and automatic flight surfaces', () => {
+  it('taxis on wheels, inhibits a rolling changeover and stops with wheel brakes', () => {
+    const flight = new FlightController(home);
+    const select = { ...neutral, toggleGearMode: true };
+    const start = flight.getShipState();
+    expect(start.gearMode).toBe('PADS');
+    flight.step(0, select);
+    flight.step(2, { ...neutral, setThrottle: 0.7 });
+    const rolling = flight.getShipState();
+    expect(rolling).toMatchObject({ gearMode: 'WHEELS', gearDeployed: true, landed: true });
+    expect(rolling.speed).toBeGreaterThan(4);
+    expect(rolling.wheelAngle).not.toBe(0);
+    expect(rolling.distanceToPad).toBeGreaterThan(start.distanceToPad);
+    expect(flight.step(0, select).statusEvent).toContain('Stop rolling');
+    flight.step(2, { ...neutral, retroBrake: true, setThrottle: 0 });
+    expect(flight.getShipState().speed).toBeCloseTo(0, 6);
+    flight.step(0, select);
+    expect(flight.getShipState().gearMode).toBe('PADS');
+  });
+
+  it('retains forward speed at wheel contact and can take off again', () => {
+    const flight = new FlightController(home);
+    flight.step(1, { ...neutral, toggleGearMode: true, vtolBoost: true });
+    flight.step(0.3, { ...neutral, setThrottle: 0.45 });
+    flight.step(0, { ...neutral, setThrottle: 0 });
+    for (let i = 0; i < 100 && !flight.getShipState().landed; i++) flight.step(0.1, neutral);
+    expect(flight.getShipState().landed).toBe(true);
+    expect(flight.getShipState().speed).toBeGreaterThan(3);
+    flight.step(1, { ...neutral, vtolBoost: true });
+    expect(flight.getShipState().landed).toBe(false);
+    flight.step(1, { ...neutral, toggleGear: true });
+    expect(flight.getShipState()).toMatchObject({ gearMode: 'WHEELS', gearProgress: 0 });
+  });
+
+  it.each([home, moon])('uses the selected wheels and only deploys surfaces in air on $name', planet => {
+    const flight = new FlightController(planet);
+    flight.insertIntoQuickOrbit();
+    flight.step(0, { ...neutral, toggleGearMode: true, toggleAutoLand: true });
+    let sawWings = false;
+    let sawBrake = false;
+    for (let i = 0; i < 1200; i++) {
+      flight.step(0.1, neutral);
+      const ship = flight.getShipState();
+      if (!ship.atmosphericDensity) expect(ship.wingsDeployed || ship.airbrakeDeployed).toBe(false);
+      sawWings ||= ship.wingProgress === 1;
+      sawBrake ||= ship.airbrakeProgress === 1;
+      if (ship.landingStage === 'FINAL_VERTICAL') expect(ship.airbrakeProgress).toBe(0);
+      if (ship.landed) break;
+    }
+    expect(sawWings).toBe(planet.hasAtmosphere);
+    expect(sawBrake).toBe(planet.hasAtmosphere);
+    expect(flight.getShipState()).toMatchObject({
+      landed: true, gearMode: 'WHEELS', gearProgress: 1, airbrakeDeployed: false,
+    });
+  });
+
+  it('uses a lower braking threshold for a short atmospheric approach', () => {
+    const flight = new FlightController(home);
+    flight.step(17, { ...neutral, toggleHoverAssist: true, vtolBoost: true });
+    flight.step(1.3, { ...neutral, setThrottle: 1 });
+    flight.step(0.6, { ...neutral, setThrottle: 0, toggleAutoLand: true });
+    expect(flight.getShipState()).toMatchObject({ wingsDeployed: true, airbrakeProgress: 1 });
+    expect(flight.step(45, neutral).touchdownSpeed).toBeCloseTo(2, 2);
+  });
+
+  it('lets the pilot override each automatic surface during the approach', () => {
+    const flight = new FlightController(home);
+    flight.insertIntoQuickOrbit();
+    flight.step(0, { ...neutral, toggleAutoLand: true });
+    for (let i = 0; i < 800 && !flight.getShipState().wingsDeployed; i++) flight.step(0.1, neutral);
+    expect(flight.getShipState()).toMatchObject({ wingsDeployed: true, airbrakeDeployed: true });
+    flight.step(0.2, { ...neutral, toggleWings: true });
+    expect(flight.getShipState()).toMatchObject({ wingsDeployed: false, airbrakeDeployed: true });
+    flight.step(2, { ...neutral, toggleAirbrake: true });
+    expect(flight.getShipState()).toMatchObject({ autoLandAssist: true, wingProgress: 0, airbrakeProgress: 0 });
+  });
+});
+
 describe('trajectory-first landing', () => {
   for (const world of [home, moon, getPlanetById('pyros-forge')]) {
     it.each(['station lane', '150 km'])('lands on ' + world.name + ' from %s', start => {

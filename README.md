@@ -21,7 +21,8 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `V` or `Alt` | Gentle vertical descent |
 | `J` / WINGS | Deploy or fold wings for extra lift and lower-speed gliding in atmosphere |
 | `I` / AIRBRAKE | Extend or retract aerodynamic brakes without burning fuel |
-| `B` / BRAKE | Hold for powered reverse thrust in air or space |
+| `B` / BRAKE | Hold for powered reverse thrust in flight or wheel braking on the ground |
+| `U` / PADS or WHEELS | Switch between landing pads and wheels in flight or while stopped. Compact screens label wheels TIRES. |
 | `G` / `H` | Toggle landing gear / hover assist |
 | `T` or `1`–`6` | Cycle or select SAS mode (`OFF`, `STAB`, `PROGRADE`, `RETROGRADE`, `RADIAL_OUT`, `SURFACE_LEVEL`) |
 | `,` / `.` | Decrease / increase orbital time warp |
@@ -31,7 +32,11 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `L` | Auto-land with a forward approach and vertical touchdown from about 25 m above ground |
 | Mouse Drag / Wheel | Orbit & zoom camera |
 
-For a slower glide, deploy the wings and trim the nose slightly up. Airbrakes work with either wing position. During auto-land, the computer releases them as horizontal speed falls through 280 m/s. You can extend them again for a steeper approach.
+### Landing and ground handling
+
+Auto-land manages wings and airbrakes in atmosphere. The wings deploy after the fast part of reentry when dynamic pressure allows. Airbrakes extend when needed and retract before the flare. Press `J` or `I` to override either control independently during that approach. Manually deployed reentry brakes still release when horizontal speed drops through 280 m/s. Airless landings use the vectoring engines.
+
+Choose wheels or pads with `U`. Auto-land lowers the selected gear below 70 m and finishes vertically with either option. Pads stop the ship on contact. Wheels carry forward momentum into rollout. Use throttle to taxi, `A` / `D` to steer, `X` to cut power and `B` to stop. Use VTOL for takeoff.
 
 ### Mobile / iPhone Touch Controls
 - Automatically enabled on phones & tablets (toggleable via the **TOUCH** HUD button):

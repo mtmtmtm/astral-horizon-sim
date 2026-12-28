@@ -244,6 +244,8 @@ export interface ShipState {
   retroBrake: boolean; // True while actively firing reverse deceleration thrust
   rcsThrust: Vec3; // -1..1 pitch/yaw/roll visual feedback
   fuel: number; // 0..1 normalized propellant (auto-refuels when landed or docked)
+  gearMode: 'PADS' | 'WHEELS';
+  wheelAngle: number;
   gearDeployed: boolean;
   gearProgress: number; // 0..1 animation
   spotlightOn: boolean; // Forward/downward high-beam hull spotlights (F / LIGHT)
@@ -340,6 +342,7 @@ export interface FlightInput {
   vtolDescend: boolean; // V/Alt optional gentle descent thrust
   retroBrake: boolean; // B / Touch BRAKE: rotate 4 sub-engines 180 deg forward to decelerate
   toggleGear: boolean;
+  toggleGearMode?: boolean;
   toggleWings: boolean;
   toggleAirbrake: boolean;
   toggleSpotlight?: boolean; // F / HUD LIGHT: toggle high-beam hull spotlights

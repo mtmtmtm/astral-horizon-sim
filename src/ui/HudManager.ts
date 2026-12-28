@@ -38,6 +38,7 @@ export interface HudActions {
   onCycleCamera: () => void;
   onSetSAS: (mode: SASMode) => void;
   onToggleGear: () => void;
+  onToggleGearMode: () => void;
   onToggleWings: () => void;
   onToggleAirbrake: () => void;
   onToggleHover: () => void;
@@ -88,9 +89,10 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['Z / X', 'Full / cut throttle'],
   ['Space', 'Vertical thrust'],
   ['V or Alt', 'Vertical descent'],
-  ['B', 'Reverse Brake (360° Sub-Engines)'],
+  ['B', 'Reverse thrust / wheel brakes'],
   ['J', 'Deploy / fold wings'],
   ['I', 'Toggle airbrakes (no fuel)'],
+  ['U', 'Select wheels or landing pads'],
   ['G / H', 'Gear / hover assist'],
   ['F', 'Ship spotlight on/off'],
   ['L', 'Auto-Land Assist'],
@@ -112,7 +114,8 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['THROTTLE', 'Drag, or tap MAX / 0%'],
   ['VTOL LIFT', 'Hold for vertical thrust'],
   ['DESC', 'Hold for vertical descent'],
-  ['BRAKE', 'Reverse sub-engines'],
+  ['BRAKE', 'Reverse thrust / wheel brakes'],
+  ['PADS / TIRES', 'Choose gear type, tap GEAR to deploy'],
   ['WINGS', 'Deploy / fold for extra lift'],
   ['AIRBRAKE', 'Toggle aerodynamic braking'],
   ['LIGHT', 'Ship spotlight on/off'],
@@ -455,6 +458,7 @@ export class HudManager {
   private fuel!: Gauge;
   private readonly sasButtons = new Map<SASMode, HTMLButtonElement>();
   private gearButton!: HTMLElement;
+  private gearModeButton!: HTMLButtonElement;
   private hoverButton!: HTMLElement;
   private lightButton!: HTMLElement;
   private landButton!: HTMLButtonElement;
@@ -926,6 +930,8 @@ export class HudManager {
     this.airbrakeButton = this.keyButton(toggles, 'AIRBRAKE', 'I', 'Toggle atmospheric brakes without using fuel', this.actions.onToggleAirbrake);
     this.wingButton.classList.add('ah-btn--wings');
     this.airbrakeButton.classList.add('ah-btn--airbrake');
+    this.gearModeButton = this.keyButton(toggles, 'PADS', 'U', 'Choose landing pads or wheels', this.actions.onToggleGearMode);
+    this.gearModeButton.classList.add('ah-btn--gear-mode');
     this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-Land Assist', () => this.actions.onToggleAutoLand?.());
     this.landButton.classList.add('ah-btn--land');
     this.dockButton = this.keyButton(toggles, 'DOCK', 'K', 'Station docking or undock', () => this.actions.onToggleDocking?.());
@@ -1290,6 +1296,11 @@ export class HudManager {
     this.fuel.setLabel(percent(ship.fuel), ship.fuel < 0.1 ? 'bad' : ship.fuel < 0.25 ? 'warn' : '');
 
     for (const [mode, node] of this.sasButtons) setPressed(node, mode === ship.sasMode);
+    const wheels = ship.gearMode === 'WHEELS';
+    const wheelLabel = this.layout === 'wide' ? 'WHEELS' : 'TIRES';
+    setText(this.gearModeButton.firstElementChild as HTMLElement, wheels ? wheelLabel : 'PADS');
+    setPressed(this.gearModeButton, wheels);
+    this.gearModeButton.disabled = jump.phase !== 'IDLE' || (ship.landed && ship.speed > 0);
     setPressed(this.gearButton, ship.gearDeployed);
     const moving = ship.gearProgress > 0.02 && ship.gearProgress < 0.98;
     setData(this.gearButton, 'busy', String(moving));
@@ -1557,6 +1568,10 @@ function flightPrompt(
     return [`Docked at ${station.name} — Propellant ${Math.round(clamp01(ship.fuel) * 100)}%. ${docked}`, 'ready'];
   }
   if (ship.landed) {
+    if (ship.gearMode === 'WHEELS') {
+      const brake = touch ? 'BRAKE' : 'B';
+      return [`Wheels down · Throttle to taxi, hold ${brake} to stop or ${lift} to lift off`, 'ready'];
+    }
     if (ship.landingScore) {
       return [
         `Touchdown at ${formatSpeed(ship.lastTouchdownSpeed)}. Hold ${lift} to lift off again`,
@@ -1591,8 +1606,10 @@ function flightPrompt(
         : ship.landingStage === 'TRAJECTORY'
           ? 'Auto-Land 2/4 · Trajectory descent — following curved entry path'
           : ship.landingStage === 'BRAKING'
-            ? 'Auto-Land 3/4 · Forward approach and flare'
-            : 'Auto-Land 4/4 · Final vertical descent — aligning for touchdown';
+            ? ship.airbrakeDeployed ? 'Auto-Land 3/4 · Airbrakes extended'
+              : ship.wingsDeployed ? 'Auto-Land 3/4 · Wings out · Forward approach'
+              : 'Auto-Land 3/4 · Forward approach and flare'
+            : `Auto-Land 4/4 · Vertical descent · ${ship.gearMode === 'WHEELS' ? 'Wheels' : 'Pads'} down`;
     return [`${stageText} (throttle/lift to override)`, 'ready'];
   }
 

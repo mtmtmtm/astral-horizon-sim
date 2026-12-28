@@ -1044,7 +1044,7 @@
 .ah-toggles > * {
   grid-column: span 2;
 }
-.ah-toggles > :is(.ah-btn--wings, .ah-btn--airbrake, .ah-btn--land, .ah-btn--dock) {
+.ah-toggles > :is(.ah-btn--wings, .ah-btn--airbrake) {
   grid-column: span 3;
 }
 .ah-deck .ah-btn {
@@ -1815,10 +1815,10 @@
 .ah-hud:not([data-layout='wide']) .ah-toggles > * {
   grid-column: auto;
 }
-.ah-hud[data-layout='portrait'] .ah-toggles > :is(.ah-btn--airbrake, .ah-btn--dock) {
+.ah-hud[data-layout='portrait'] .ah-toggles > .ah-btn--airbrake {
   grid-column: span 2;
 }
-.ah-hud[data-layout='landscape'] .ah-toggles > :is(.ah-btn--airbrake, .ah-btn--dock) {
+.ah-hud[data-layout='landscape'] .ah-toggles > .ah-btn--airbrake {
   grid-column: span 2;
 }
 .ah-hud[data-layout='landscape'] .ah-toggles > .ah-btn--wings {
@@ -1841,24 +1841,14 @@
     left: calc(50% - 9px);
   }
   .ah-hud[data-layout='landscape'] .ah-deck-controls {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 3px;
-    width: 150px;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    width: 176px;
   }
   .ah-hud[data-layout='landscape'] .ah-deck .ah-btn {
     height: 32px;
-    font-size: 10px;
+    font-size: 9px;
     letter-spacing: 0;
-  }
-  .ah-hud[data-layout='landscape'] .ah-toggles > :is(.ah-btn--wings, .ah-btn--airbrake, .ah-btn--dock) {
-    grid-column: auto;
-  }
-  .ah-hud[data-layout='landscape'] .ah-btn--airbrake span {
-    font-size: 0;
-  }
-  .ah-hud[data-layout='landscape'] .ah-btn--airbrake span::after {
-    content: 'AIR';
-    font-size: 10px;
   }
   .ah-hud[data-layout='landscape'] .ah-telemetry {
     width: 290px;

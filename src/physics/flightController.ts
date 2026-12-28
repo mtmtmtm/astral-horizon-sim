@@ -49,6 +49,7 @@ function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolea
     ...(landed ? createLandedState(planet) : traffic.captureState()),
     angularVelocity: zero(), rcsThrust: zero(), throttle: 0, vtolThrottle: 0,
     subEngineAngle: landed ? Math.PI / 2 : 0, subEngineThrottle: 0, retroBrake: false, fuel: 1,
+    gearMode: 'PADS', wheelAngle: 0,
     gearDeployed: landed, gearProgress: landed ? 1 : 0, spotlightOn: true, hoverAssist: false, autoLandAssist: false,
     landingStage: null, orbitAssist: false, orbitStage: null, dockingAssist: false, dockingPhase: 'FREE',
     wingsDeployed: false, wingProgress: 0, airbrakeDeployed: false, airbrakeProgress: 0,
@@ -246,7 +247,6 @@ function orbitGuidance(s: ShipState, planet: PlanetDef, radial: Vec3, r: number)
 }
 
 const FINAL_VERTICAL_AGL = 25;
-const AIRBRAKE_RELEASE_SPEED = 280;
 
 /** Conservative terminal speed in a straight fall, excluding extra crossflow,
  * deployed brakes and lift. This is a planning reference, never a speed cap. */
@@ -665,6 +665,9 @@ export class FlightController {
   private traffic: OrbitalTraffic;
   private clearingPort = false;
   private touchdownBurst = 0;
+  private manualWings = false;
+  private manualBrakes = false;
+  private brakeReleaseSpeed = 150;
   private landingHeading: Vec3 | null = null;
   private deorbitDepth = 0.28;
   private landingTarget: LandingTargetState | null = null;
@@ -908,7 +911,7 @@ export class FlightController {
     this.clearManeuverNode();
     this.clearLandingTarget();
     this.traffic = new OrbitalTraffic(this.planet);
-    this.ship = initialState(this.planet, this.traffic, landed);
+    this.ship = { ...initialState(this.planet, this.traffic, landed), gearMode: this.ship.gearMode };
     this.clearingPort = false;
     this.touchdownBurst = 0;
     this.jump = idleJump();
@@ -949,7 +952,7 @@ export class FlightController {
         this.traffic = new OrbitalTraffic(this.planet);
         this.clearingPort = false;
         this.touchdownBurst = 0;
-        this.ship = { ...initialState(this.planet, this.traffic, false), spotlightOn: this.ship.spotlightOn };
+        this.ship = { ...initialState(this.planet, this.traffic, false), gearMode: this.ship.gearMode, spotlightOn: this.ship.spotlightOn };
         jump.phase = 'ARRIVING';
         result.justArrivedPlanet = this.planet;
         result.statusEvent = 'Orbital capture — ' + this.planet.name;
@@ -1056,6 +1059,14 @@ export class FlightController {
         this.clearManeuverNode();
         result.statusEvent = 'Maneuver cancelled by pilot';
       }
+      if (input.toggleGearMode) {
+        if (s.landed && length(s.velocity) > 0) {
+          result.statusEvent = 'Stop rolling before changing landing gear';
+        } else {
+          s.gearMode = s.gearMode === 'PADS' ? 'WHEELS' : 'PADS';
+          result.statusEvent = s.gearMode === 'WHEELS' ? 'Wheels selected · Hold B to stop' : 'Landing pads selected';
+        }
+      }
       if (input.toggleWings || input.toggleAirbrake) {
         if (!s.atmosphericDensity) {
           result.statusEvent = 'Wings and airbrakes require atmosphere';
@@ -1063,10 +1074,12 @@ export class FlightController {
           result.statusEvent = 'Cancel orbit burn to use flight surfaces';
         } else {
           if (input.toggleWings) {
+            if (s.autoLandAssist) this.manualWings = true;
             s.wingsDeployed = !s.wingsDeployed;
             result.statusEvent = s.wingsDeployed ? 'Deploying wings' : 'Folding wings';
           }
           if (input.toggleAirbrake) {
+            if (s.autoLandAssist) this.manualBrakes = true;
             s.airbrakeDeployed = !s.airbrakeDeployed;
             result.statusEvent = s.airbrakeDeployed ? 'Airbrakes extended' : 'Airbrakes retracted';
           }
@@ -1110,6 +1123,9 @@ export class FlightController {
         else {
           s.autoLandAssist = !s.autoLandAssist;
           if (s.autoLandAssist) {
+            this.manualWings = this.manualBrakes = false;
+            // Short atmospheric approaches need a lower braking band than orbital entries.
+            this.brakeReleaseSpeed = clamp(s.horizontalSpeed * 0.55, 40, 150);
             // Freeze the burn cutoff before the target starts moving under the orbit.
             const site = this.landingTarget;
             const arc = site && Math.acos(clamp(dot(site.normal, unit(s.position)), -1, 1));
@@ -1126,6 +1142,7 @@ export class FlightController {
             s.landingStage = null;
             this.landingHeading = null;
             s.throttle = 0;
+            if (!this.manualBrakes) s.airbrakeDeployed = false;
             result.statusEvent = 'Auto-land disengaged';
           }
         }
@@ -1139,6 +1156,7 @@ export class FlightController {
         s.autoLandAssist = false;
         s.landingStage = null;
         s.throttle = clamp(input.setThrottle ?? s.throttle + input.throttleDelta * dt * 0.5);
+        if (!this.manualBrakes) s.airbrakeDeployed = false;
         result.statusEvent = 'Auto-land disengaged by pilot';
       }
       const pilotOrbitOverride =
@@ -1243,7 +1261,25 @@ export class FlightController {
       guidance?.targetOrientation ??
       undefined;
     const rho = density(p, r - p.radius);
-    if (!rho) s.wingsDeployed = s.airbrakeDeployed = false;
+    if (!rho) {
+      s.wingsDeployed = s.airbrakeDeployed = false;
+    } else if (guidance && guidance.stage !== 'DEORBIT') {
+      // Keep the surfaces tucked through hot entry. Hysteresis prevents
+      // cycling near the deployment limits or during a terrain correction.
+      const speed = length(s.velocity);
+      const q = 0.5 * rho * speed ** 2;
+      if (!this.manualWings) {
+        if (speed < 650 && q < 110_000) s.wingsDeployed = true;
+        if (speed > 750 || q > 135_000) s.wingsDeployed = false;
+      }
+      if (!this.manualBrakes) {
+        const horizontal = length(cross(radial, s.velocity));
+        const release = this.brakeReleaseSpeed;
+        const flare = guidance.stage === 'FINAL_VERTICAL' || s.altitudeAGL < 80;
+        if (flare || speed > 750 || q < 300 || horizontal < release) s.airbrakeDeployed = false;
+        else if (speed < 650 && q > 800 && horizontal > release + 25) s.airbrakeDeployed = true;
+      }
+    }
     s.wingProgress = clamp(s.wingProgress + (s.wingsDeployed ? 1 : -1) * dt / 1.5);
     s.airbrakeProgress = clamp(s.airbrakeProgress + (s.airbrakeDeployed ? 1 : -1) * dt / 0.4);
     updateAttitude(
@@ -1272,18 +1308,17 @@ export class FlightController {
       ? clamp((rho ** 0.72) * ((speed - 220) ** 2.35) / 2.6e6)
       : 0;
     s.reentryHeat += (heat - s.reentryHeat) * (1 - Math.exp(-dt * 2.2));
-    if (s.landed && !lifting) return;
+    if (s.landed && !lifting) {
+      if (s.gearMode === 'WHEELS') this.rollOnWheels(dt, radial, input.retroBrake);
+      return;
+    }
     s.landed = false;
     s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * (s.throttle + Math.max(s.vtolThrottle, s.subEngineThrottle * 0.6)) * dt);
 
-    // Check the threshold across the same physics step regardless of frame rate.
-    // A pilot who wants a steeper approach can extend the brakes again below it.
-    const entryBraking = s.autoLandAssist && s.airbrakeDeployed
-      && length(cross(radial, s.velocity)) >= AIRBRAKE_RELEASE_SPEED;
+    const entryBraking = s.autoLandAssist && this.manualBrakes && s.airbrakeDeployed
+      && length(cross(radial, s.velocity)) >= 280;
     const altitude = this.drift(dt, thrust, rho);
-    if (entryBraking && length(cross(unit(s.position), s.velocity)) < AIRBRAKE_RELEASE_SPEED) {
-      s.airbrakeDeployed = false;
-    }
+    if (entryBraking && length(cross(unit(s.position), s.velocity)) < 280) s.airbrakeDeployed = false;
     const node = this.maneuver?.node;
     if (node?.executing) {
       // Freeze the planned inertial frame through the finite burn. The osculating
@@ -1330,6 +1365,29 @@ export class FlightController {
     return altitude;
   }
 
+  /** Wheel rollout follows the local tangent. Low-speed taxi uses main
+   * throttle and yaw, with friction brakes independent of reverse thrust. */
+  private rollOnWheels(dt: number, radial: Vec3, braking: boolean) {
+    const s = this.ship;
+    const nose = rotate(s.orientation, FORWARD);
+    const forward = unit(difference(nose, scale(radial, dot(nose, radial))));
+    const speed = dot(s.velocity, forward);
+    const drive = braking || !s.fuel ? 0 : s.throttle * 6 * clamp(1 - speed / 40);
+    const rolling = speed + drive * dt;
+    const next = Math.sign(rolling) * Math.max(0, Math.abs(rolling) - (braking ? 12 : 0.7) * dt);
+    if (!next && !speed) return;
+    const distance = (speed + next) * dt / 2;
+    const newUp = unit(add(s.position, scale(forward, distance)));
+    const ground = samplePlanetTerrain(this.planet, newUp).collisionRadius;
+    s.position = scale(newUp, ground + S.GEAR_HEIGHT);
+    s.surfaceNormal = sampleSurfaceNormal(this.planet, newUp).normal;
+    const tangent = unit(difference(forward, scale(s.surfaceNormal, dot(forward, s.surfaceNormal))));
+    s.orientation = facing(tangent, s.surfaceNormal);
+    s.velocity = scale(unit(difference(forward, scale(newUp, dot(newUp, forward)))), next);
+    s.wheelAngle = (s.wheelAngle - distance / S.WHEEL_RADIUS) % (2 * Math.PI);
+    s.fuel = Math.max(0, s.fuel - S.FUEL_BURN_RATE * drive / S.MAIN_ENGINE_ACCEL * dt);
+  }
+
   private contact(ground: number, result: StepResult) {
     const s = this.ship;
     const radial = unit(s.position);
@@ -1350,7 +1408,12 @@ export class FlightController {
       s.orientation = multiply(align(rotate(s.orientation, UP), surface.normal), s.orientation);
       s.angularVelocity = zero();
       s.rcsThrust = zero();
-      s.velocity = zero();
+      // Preserve longitudinal momentum on wheels. Pads arrest all motion.
+      const nose = rotate(s.orientation, FORWARD);
+      const tangent = unit(difference(nose, scale(radial, dot(nose, radial))));
+      const roll = dot(s.velocity, tangent);
+      s.velocity = s.gearMode === 'WHEELS' && Math.abs(roll) > 0.1 ? scale(tangent, roll) : zero();
+      s.airbrakeDeployed = false;
       s.landed = true;
       s.dockingAssist = false;
       s.dockingPhase = 'FREE';

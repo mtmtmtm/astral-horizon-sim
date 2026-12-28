@@ -106,6 +106,7 @@ export class GameEngine {
   private pendingSAS: SASMode | null = null;
   private pendingToggleWings = false;
   private pendingToggleAirbrake = false;
+  private pendingToggleGearMode = false;
   private pendingToggleGear = false;
   private pendingToggleSpotlight = false;
   private pendingToggleHover = false;
@@ -289,6 +290,7 @@ export class GameEngine {
       },
       onToggleWings: () => { this.pendingToggleWings = true; },
       onToggleAirbrake: () => { this.pendingToggleAirbrake = true; },
+      onToggleGearMode: () => { this.pendingToggleGearMode = true; },
       onToggleGear: () => {
         this.pendingToggleGear = true;
       },
@@ -681,6 +683,7 @@ export class GameEngine {
       setSAS: this.pendingSAS ?? base.setSAS,
       toggleWings: base.toggleWings || this.pendingToggleWings,
       toggleAirbrake: base.toggleAirbrake || this.pendingToggleAirbrake,
+      toggleGearMode: base.toggleGearMode || this.pendingToggleGearMode,
       toggleGear: base.toggleGear || this.pendingToggleGear,
       toggleSpotlight: Boolean(base.toggleSpotlight || this.pendingToggleSpotlight),
       toggleHoverAssist: base.toggleHoverAssist || this.pendingToggleHover,
@@ -691,7 +694,7 @@ export class GameEngine {
     };
     this.pendingSAS = null;
     this.pendingToggleWings = this.pendingToggleAirbrake = false;
-    this.pendingToggleGear = false;
+    this.pendingToggleGearMode = this.pendingToggleGear = false;
     this.pendingToggleSpotlight = false;
     this.pendingToggleHover = false;
     this.pendingToggleAutoLand = false;

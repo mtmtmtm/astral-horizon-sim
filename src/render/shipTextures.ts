@@ -535,6 +535,9 @@ export interface BridgeTelemetry {
   fuel: number;
   heat: number;
   gear: number;
+  gearMode: 'WHEELS' | 'PADS';
+  wings: number;
+  brake: number;
   jump: number;
   gForce: number;
   speed: number;
@@ -682,7 +685,7 @@ export class BridgeDisplay {
     const hot = s.heat > 0.05;
     ctx.save();
     ctx.translate(112, 146);
-    ctx.scale(11.6, 11.6);
+    ctx.scale(8.7, 8.7);
     ctx.lineWidth = 0.2;
     ctx.strokeStyle = hot ? AMBER : CYAN;
     ctx.fillStyle = hot ? `rgba(255,90,50,${0.12 + s.heat * 0.45})` : 'rgba(92,236,255,0.12)';
@@ -693,18 +696,26 @@ export class BridgeDisplay {
       ctx.fill();
       ctx.stroke();
     };
-    poly([[1.8, -3.7], [4, -1.4], [4, 2.2], [2.2, 4.6], [-2.2, 4.6], [-4, 2.2], [-4, -1.4], [-1.8, -3.7]]);
-    poly([[0.9, -3.7], [0.9, -6.7], [1.2, -7.1], [1.85, -7.1], [2.3, -6.5], [2.6, -3.2]]);
-    poly([[-0.9, -3.7], [-0.9, -6.7], [-1.2, -7.1], [-1.85, -7.1], [-2.3, -6.5], [-2.6, -3.2]]);
+    poly([[0,-7.4],[4,-1],[4,2],[2.2,5.8],[-2.2,5.8],[-4,2],[-4,-1]]);
+    for (const side of [1,-1]) {
+      ctx.save();
+      ctx.scale(side,1);
+      ctx.translate(4.12,-1.38);
+      ctx.rotate((1 - s.wings*s.wings*(3-2*s.wings))*55*Math.PI/180);
+      poly([[0,-0.7],[7.36,1.98],[7.36,3.06],[3.3,2.12],[0,0.57]]);
+      ctx.fillStyle = s.brake > 0.1 ? AMBER : DIM;
+      ctx.fillRect(2.1,0.96,2.5,0.55);
+      ctx.restore();
+    }
     ctx.fillStyle = s.gear > 0.98 ? '#8dffb0' : s.gear < 0.02 ? DIM : AMBER;
     for (const [x, y] of [[1.9, -1.9], [-1.9, -1.9], [1.9, 2.6], [-1.9, 2.6]]) ctx.fillRect(x - 0.4, y - 0.4, 0.8, 0.8);
     ctx.restore();
-    this.label('GEAR', 232, 74, DIM);
+    this.label(s.gearMode, 232, 74, DIM);
     this.label(s.gear > 0.98 ? 'LOCKED' : s.gear < 0.02 ? 'STOWED' : 'MOVING', 232, 98, s.gear > 0.98 ? '#8dffb0' : AMBER, 22);
     this.label('SKIN', 232, 138, DIM);
     this.label(`${Math.round(240 + s.heat * 1650)}K`, 232, 162, hot ? RED : CYAN, 22);
-    this.label('SEAL', 232, 202, DIM);
-    this.label('NOMINAL', 232, 226, CYAN, 22);
+    this.label('WING / BRAKE', 232, 202, DIM);
+    this.label(String(Math.round(s.wings*100)) + ' / ' + Math.round(s.brake*100) + '%', 232, 226, s.brake > 0 ? AMBER : CYAN, 21);
   }
 
   dispose(): void {
