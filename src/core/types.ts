@@ -170,7 +170,7 @@ export type JumpPhase = 'IDLE' | 'CHARGING' | 'JUMPING' | 'ARRIVING';
 
 export type DockingPhase = 'FREE' | 'RENDEZVOUS' | 'APPROACH' | 'DOCKED';
 
-export type LandingStage = 'DEORBIT' | 'TRAJECTORY' | 'BRAKING' | 'FINAL_VERTICAL';
+export type LandingStage = 'DEORBIT' | 'TRAJECTORY' | 'BRAKING' | 'FINAL_VERTICAL' | 'RUNWAY' | 'FLARE' | 'ROLLOUT';
 
 export type OrbitStage = 'LAUNCH' | 'GRAVITY_TURN' | 'COAST_AP' | 'CIRCULARIZE';
 
@@ -250,7 +250,7 @@ export interface ShipState {
   gearProgress: number; // 0..1 animation
   spotlightOn: boolean; // Forward/downward high-beam hull spotlights (F / LIGHT)
   hoverAssist: boolean;
-  autoLandAssist: boolean; // Precision trajectory-to-vertical landing computer
+  autoLandAssist: boolean; // Pad or runway landing computer
   landingStage: LandingStage | null;
   orbitAssist: boolean; // Physical orbital ascent & circularization maneuver computer
   orbitStage: OrbitStage | null;

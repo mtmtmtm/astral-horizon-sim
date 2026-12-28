@@ -29,14 +29,19 @@ A browser-based 3D WebGL2/Three.js space flight simulator featuring **2,001 orig
 | `C` | Cycle camera (`CHASE` / `COCKPIT` / `ORBITAL`) |
 | `M` | Open / close Galaxy Map (2,001 worlds) |
 | `O` | Start or cancel orbital ascent. Starting the burn stows wings and airbrakes. |
-| `L` | Auto-land with a forward approach and vertical touchdown from about 25 m above ground |
+| `L` | Start or cancel auto-landing using the selected gear |
 | Mouse Drag / Wheel | Orbit & zoom camera |
 
 ### Landing and ground handling
 
 Auto-land manages wings and airbrakes in atmosphere. The wings deploy after the fast part of reentry when dynamic pressure allows. Airbrakes extend when needed and retract before the flare. Press `J` or `I` to override either control independently during that approach. Manually deployed reentry brakes still release when horizontal speed drops through 280 m/s. Airless landings use the vectoring engines.
 
-Choose wheels or pads with `U`. Auto-land lowers the selected gear below 70 m and finishes vertically with either option. Pads stop the ship on contact. Wheels carry forward momentum into rollout. Use throttle to taxi, `A` / `D` to steer, `X` to cut power and `B` to stop. Use VTOL for takeoff.
+Choose the landing mode with `U`, then press `L` or LAND.
+
+- **WHEELS** routes to runway 09 beside the starport on each landable world. The ship lines up, follows a 3.5° glide path, lowers its wheels and flares over the threshold. It touches down at about 75 m/s forward speed and brakes automatically. Hold `B` for stronger braking. Applying throttle or steering takes over the rollout.
+- **PADS** uses the selected landing site or the current descent path. The ship switches to vertical descent for the last 25 m and stops on contact. Any custom site stays saved while you use wheels.
+
+On wheels, use throttle to taxi, `A` / `D` to steer, `X` to cut power and `B` to stop. Use VTOL for takeoff.
 
 ### Mobile / iPhone Touch Controls
 - Automatically enabled on phones & tablets (toggleable via the **TOUCH** HUD button):

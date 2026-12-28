@@ -2,6 +2,8 @@ export const SHIP_CONSTANTS = {
   /** Height from ship center of mass to landing gear feet (m) */
   GEAR_HEIGHT: 3.4,
   WHEEL_RADIUS: 0.42,
+  /** Rear axle distance aft of the centre of mass (m). */
+  REAR_AXLE: 3.33,
   /** Height from ship center of mass to hull belly when gear retracted (m) */
   HULL_RADIUS: 2.2,
   /** Main forward fusion drive max acceleration (m/s^2) — ~8.7g for fun 40-60s ascents to 2.2 km/s orbit */

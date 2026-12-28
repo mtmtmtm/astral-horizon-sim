@@ -95,7 +95,7 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['U', 'Select wheels or landing pads'],
   ['G / H', 'Gear / hover assist'],
   ['F', 'Ship spotlight on/off'],
-  ['L', 'Auto-Land Assist'],
+  ['L', 'Auto-land on pads or runway'],
   ['K', 'Station Docking / Undock'],
   ['1–9', 'SAS modes (incl. Normal/Radial)'],
   ['T', 'Next SAS mode'],
@@ -119,7 +119,7 @@ const TOUCH_CONTROLS: ReadonlyArray<[control: string, action: string]> = [
   ['WINGS', 'Deploy / fold for extra lift'],
   ['AIRBRAKE', 'Toggle aerodynamic braking'],
   ['LIGHT', 'Ship spotlight on/off'],
-  ['LAND', 'Auto-Land Assist'],
+  ['LAND', 'Auto-land on pads or runway'],
   ['DOCK', 'Station Docking / Undock'],
   ['NRM / RAD', 'SAS: orbit normal / radial'],
   ['Drag view', 'Orbit camera'],
@@ -932,7 +932,7 @@ export class HudManager {
     this.airbrakeButton.classList.add('ah-btn--airbrake');
     this.gearModeButton = this.keyButton(toggles, 'PADS', 'U', 'Choose landing pads or wheels', this.actions.onToggleGearMode);
     this.gearModeButton.classList.add('ah-btn--gear-mode');
-    this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-Land Assist', () => this.actions.onToggleAutoLand?.());
+    this.landButton = this.keyButton(toggles, 'LAND', 'L', 'Auto-land on pads or runway', () => this.actions.onToggleAutoLand?.());
     this.landButton.classList.add('ah-btn--land');
     this.dockButton = this.keyButton(toggles, 'DOCK', 'K', 'Station docking or undock', () => this.actions.onToggleDocking?.());
     this.dockButton.classList.add('ah-btn--dock');
@@ -1162,7 +1162,9 @@ export class HudManager {
     setText(this.zoneDistance, formatDistance(target.distanceToShip));
     this.zoneLandButton.disabled = !available;
     setPressed(this.zoneLandButton, ship.autoLandAssist);
-    setText(this.zoneLandButton, ship.autoLandAssist ? 'AUTO-LANDING…' : 'AUTO-LAND HERE');
+    const wheels = ship.gearMode === 'WHEELS';
+    this.zoneLandButton.title = wheels ? 'Use pads to land at this site' : 'Let the landing computer fly to this spot';
+    setText(this.zoneLandButton, ship.autoLandAssist ? 'AUTO-LANDING…' : wheels ? 'LAND ON RWY 09' : 'AUTO-LAND HERE');
   }
 
   /** On compact screens the cards scroll rather than reach down to the controls. */
@@ -1381,7 +1383,14 @@ export class HudManager {
     // Higher up, speeds far above the touchdown limits are how it should be
     const near = agl < TOUCHDOWN_LIMITS_AGL_M;
     this.approachSink.setSpeed(ship.verticalSpeed, near ? limitTone(sink, 6, 14) : '');
-    this.approachDrift.setSpeed(drift, near ? limitTone(drift, 4, 12) : '');
+    const wheels = ship.gearMode === 'WHEELS';
+    const driftLabel = this.approachDrift.root.firstElementChild as HTMLElement;
+    const label = wheels ? 'GND SPD' : 'DRIFT';
+    if (driftLabel.textContent !== label) {
+      setText(driftLabel, label);
+      this.approachDrift.root.title = wheels ? 'Ground speed' : 'Horizontal speed: keep below 4 m/s';
+    }
+    this.approachDrift.setSpeed(drift, near && !wheels ? limitTone(drift, 4, 12) : '');
     this.approachSlope.set(
       `${formatNumber(slope)}°`,
       slope > 24 ? 'bad' : slope > 18 ? 'warn' : 'good'
@@ -1391,7 +1400,7 @@ export class HudManager {
     this.approachBurn.show(burn);
     if (burn) this.approachBurn.set(formatDistance(burnAt), agl <= burnAt * 1.1 ? 'bad' : 'warn');
 
-    this.approachPad.show(pad < PAD_RANGE_M);
+    this.approachPad.show(!wheels && pad < PAD_RANGE_M);
     if (pad < ON_PAD_M) this.approachPad.set('ON PAD', 'pad');
     else this.approachPad.set(formatDistance(pad));
   }
@@ -1570,6 +1579,9 @@ function flightPrompt(
   if (ship.landed) {
     if (ship.gearMode === 'WHEELS') {
       const brake = touch ? 'BRAKE' : 'B';
+      if (ship.landingStage === 'ROLLOUT') {
+        return [`Runway 09 · Braking automatically · Hold ${brake} for stronger braking`, 'ready'];
+      }
       return [`Wheels down · Throttle to taxi, hold ${brake} to stop or ${lift} to lift off`, 'ready'];
     }
     if (ship.landingScore) {
@@ -1600,6 +1612,12 @@ function flightPrompt(
   }
 
   if (ship.autoLandAssist) {
+    if (ship.gearMode === 'WHEELS') {
+      const phase = ship.landingStage === 'FLARE' ? 'Flare'
+        : ship.landingStage === 'RUNWAY' ? (ship.gearDeployed ? 'Final · Wheels down' : 'Lining up')
+        : ship.landingStage === 'DEORBIT' ? 'De-orbit burn' : 'Inbound to starport';
+      return [`Auto-land · Runway 09 · ${phase} (throttle/lift to override)`, 'ready'];
+    }
     const stageText =
       ship.landingStage === 'DEORBIT'
         ? 'Auto-Land 1/4 · De-orbit burn — shaping descent trajectory'
@@ -1609,7 +1627,7 @@ function flightPrompt(
             ? ship.airbrakeDeployed ? 'Auto-Land 3/4 · Airbrakes extended'
               : ship.wingsDeployed ? 'Auto-Land 3/4 · Wings out · Forward approach'
               : 'Auto-Land 3/4 · Forward approach and flare'
-            : `Auto-Land 4/4 · Vertical descent · ${ship.gearMode === 'WHEELS' ? 'Wheels' : 'Pads'} down`;
+            : 'Auto-Land 4/4 · Vertical descent · Pads down';
     return [`${stageText} (throttle/lift to override)`, 'ready'];
   }
 

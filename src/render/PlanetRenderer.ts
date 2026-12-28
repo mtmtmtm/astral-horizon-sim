@@ -1,3 +1,4 @@
+import { buildRunway } from './Runway.ts';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SHIP_CONSTANTS } from '../core/constants.ts';
@@ -1488,6 +1489,7 @@ export class PlanetRenderer {
   private buildStarportLandmarks(): THREE.Group {
     const g = new THREE.Group();
     g.name = 'Starport Landmarks';
+    g.add(buildRunway(this.planet));
     const { tangent, right } = this.padTangentFrame();
     this.runwayLightMats = [];
 

@@ -341,7 +341,7 @@ export class GameEngine {
         if (!ship.autoLandAssist) {
           this.pendingToggleAutoLand = true;
         }
-        this.showStatus('Auto-Land targeting custom LZ', 3.4);
+        this.showStatus(ship.gearMode === 'WHEELS' ? 'Auto-land · Runway 09' : 'Auto-Land targeting custom LZ', 3.4);
       },
       onClearLandingTarget: () => {
         this.sound.unlock();
@@ -584,7 +584,8 @@ export class GameEngine {
         const ns = lz.latDeg >= 0 ? 'N' : 'S';
         const ew = lz.lonDeg >= 0 ? 'E' : 'W';
         this.showStatus(
-          `Landing Target assigned (${Math.abs(lz.latDeg).toFixed(1)}°${ns}, ${Math.abs(lz.lonDeg).toFixed(1)}°${ew}) — click AUTO-LAND HERE or press L`,
+          ship.gearMode === 'WHEELS' ? 'Site saved for pads · Wheels use runway 09'
+            : `Landing Target assigned (${Math.abs(lz.latDeg).toFixed(1)}°${ns}, ${Math.abs(lz.lonDeg).toFixed(1)}°${ew}) — click AUTO-LAND HERE or press L`,
           4.2
         );
       }
@@ -847,6 +848,7 @@ export class GameEngine {
         .normalize();
 
       const descendingNearGround =
+        ship.gearMode === 'PADS' &&
         planet.landable &&
         !ship.landed &&
         jump.tunnelIntensity < 0.05 &&

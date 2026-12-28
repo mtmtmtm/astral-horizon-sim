@@ -1,3 +1,4 @@
+import { RUNWAY, runwayCoordinates, runwayFrame, starportElevation } from './runway.ts';
 import type { PlanetDef, TerrainSample, Vec3 } from './types.ts';
 
 /**
@@ -191,7 +192,7 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
   let isLaunchpad = false;
 
   // Target elevation for the launchpad is safely above sea level
-  const padTargetElev = planet.hasOcean ? 0.14 : 0.05;
+  const padTargetElev = starportElevation(planet);
   if (angleFromLP < flatBlend) {
     const t =
       angleFromLP <= flatCore
@@ -201,6 +202,14 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
     if (angleFromLP <= flatCore * 0.85) {
       isLaunchpad = true;
     }
+  }
+
+  // Grade the strip and clear a wider turning area at the approach end.
+  if (angleFromLP * planet.radius < 8500) {
+    const { along, lateral } = runwayCoordinates(runwayFrame(planet), { x: nx, y: ny, z: nz });
+    const width = 240 + 1060 * fade(Math.min(1, Math.max(0, (-along - 1000) / 2000)));
+    const edge = Math.max(0, Math.abs(lateral) - width, RUNWAY.intercept - 1800 - along, along - RUNWAY.end - 250);
+    if (edge < 1400) elevation = lerp(padTargetElev, elevation, fade(edge / 1400));
   }
 
   const heightOffset = elevation * planet.terrainAmplitude;

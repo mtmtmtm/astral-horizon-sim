@@ -1706,7 +1706,7 @@ export class ShipRenderer {
     for (const side of [1, -1]) {
       for (const end of [-1, 1]) {
         // Front legs fold aft and rear legs fold forward, so all four stow under the belly.
-        const hinge = v3(side * 1.6, hingeY, end < 0 ? -2.05 : 2.95);
+        const hinge = v3(side * 1.6, hingeY, end < 0 ? -2.05 : SHIP_CONSTANTS.REAR_AXLE - 0.38);
         const reach = v3(side * 0.68, reachY, end * 0.38);
         const fold = end * (Math.PI / 2 + Math.atan2(0.38, -reachY) - 0.03);
 

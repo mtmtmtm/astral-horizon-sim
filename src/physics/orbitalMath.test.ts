@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
+import { RUNWAY, runwayCoordinates, runwayDirection, runwayFrame } from '../core/runway.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { FlightInput, Vec3 } from '../core/types.ts';
 import { GALAXY_WORLDS, getPlanetById } from '../data/galaxy.ts';
@@ -1082,26 +1083,86 @@ describe('landing gear and automatic flight surfaces', () => {
     expect(flight.getShipState()).toMatchObject({ gearMode: 'WHEELS', gearProgress: 0 });
   });
 
-  it.each([home, moon])('uses the selected wheels and only deploys surfaces in air on $name', planet => {
+  it.each([home, moon])('flies a runway approach, flare and automatic rollout on $name', planet => {
     const flight = new FlightController(planet);
     flight.insertIntoQuickOrbit();
     flight.step(0, { ...neutral, toggleGearMode: true, toggleAutoLand: true });
     let sawWings = false;
     let sawBrake = false;
+    let sawFinal = false;
+    let sawFlare = false;
+    const frame = runwayFrame(planet);
     for (let i = 0; i < 1200; i++) {
       flight.step(0.1, neutral);
       const ship = flight.getShipState();
       if (!ship.atmosphericDensity) expect(ship.wingsDeployed || ship.airbrakeDeployed).toBe(false);
       sawWings ||= ship.wingProgress === 1;
       sawBrake ||= ship.airbrakeProgress === 1;
-      if (ship.landingStage === 'FINAL_VERTICAL') expect(ship.airbrakeProgress).toBe(0);
+      expect(ship.landingStage).not.toBe('FINAL_VERTICAL');
+      if (ship.landingStage === 'RUNWAY' && ship.altitudeAGL < 50) {
+        sawFinal = true;
+        expect(ship.horizontalSpeed).toBeGreaterThan(70);
+        expect(ship.verticalSpeed / ship.horizontalSpeed).toBeCloseTo(-Math.tan(3.5 * Math.PI / 180), 2);
+        expect(ship.airbrakeProgress).toBe(0);
+      }
+      if (ship.landingStage === 'FLARE') {
+        sawFlare = true;
+        expect(dot(rotate(ship.orientation, FORWARD), frame.forward)).toBeGreaterThan(0.98);
+        expect(ship.gearProgress).toBe(1);
+      }
       if (ship.landed) break;
     }
     expect(sawWings).toBe(planet.hasAtmosphere);
     expect(sawBrake).toBe(planet.hasAtmosphere);
-    expect(flight.getShipState()).toMatchObject({
-      landed: true, gearMode: 'WHEELS', gearProgress: 1, airbrakeDeployed: false,
+    expect(sawFinal && sawFlare).toBe(true);
+    const contact = flight.getShipState();
+    expect(contact).toMatchObject({
+      landed: true, gearMode: 'WHEELS', gearProgress: 1, airbrakeDeployed: false, landingStage: 'ROLLOUT',
     });
+    const touchdown = runwayCoordinates(frame, unit(contact.position));
+    expect(Math.abs(touchdown.lateral)).toBeLessThan(1);
+    expect(Math.abs(touchdown.along)).toBeLessThan(60);
+    expect(contact.lastTouchdownSpeed).toBeLessThan(2.5);
+    expect(dot(contact.velocity, frame.forward)).toBeGreaterThan(70);
+    expect(dot(rotate(contact.orientation, FORWARD), unit(contact.position))).toBeGreaterThan(0.08);
+    flight.step(2.5, neutral);
+    const rolling = flight.getShipState();
+    expect(dot(rotate(rolling.orientation, FORWARD), unit(rolling.position))).toBeCloseTo(0, 3);
+    expect(rolling.horizontalSpeed).toBeGreaterThan(60);
+    flight.step(17.5, neutral);
+    const stopped = flight.getShipState();
+    expect(stopped).toMatchObject({ landed: true, landingStage: null, speed: 0 });
+    const stop = runwayCoordinates(frame, unit(stopped.position));
+    expect(Math.abs(stop.lateral)).toBeLessThan(2);
+    expect(stop.along).toBeGreaterThan(touchdown.along + 500);
+    expect(stop.along).toBeLessThan(RUNWAY.end);
+  });
+
+  it('flies a circuit after local liftoff and keeps the custom pad target available', () => {
+    const flight = new FlightController(home);
+    flight.setLandingTarget(home.launchpadDir, 'Alpha');
+    flight.step(2, { ...neutral, vtolBoost: true });
+    flight.step(0, { ...neutral, toggleGearMode: true, toggleAutoLand: true });
+    for (let i = 0; i < 120 && !flight.getShipState().landed; i++) flight.step(1, neutral);
+    expect(flight.getShipState()).toMatchObject({ landingStage: 'ROLLOUT', landingScore: 'RUNWAY TOUCHDOWN' });
+    flight.step(7, { ...neutral, retroBrake: true });
+    expect(flight.getShipState().speed).toBe(0);
+    flight.step(0, { ...neutral, toggleGearMode: true });
+    expect(flight.getLandingTarget()?.label).toBe('Alpha');
+  });
+
+  it('grades the full width of each runway to the same height as the rendered deck', () => {
+    for (const world of GALAXY_WORLDS.filter(w => w.landable)) {
+      const frame = runwayFrame(world);
+      for (const along of [RUNWAY.start, 0, RUNWAY.end]) {
+        for (const side of [-1, 1]) {
+          const dir = runwayDirection(frame, along, side * RUNWAY.halfWidth);
+          const terrain = samplePlanetTerrain(world, dir);
+          expect(terrain.collisionRadius).toBeCloseTo(frame.radius, 4);
+          expect(terrain.isOcean).toBe(false);
+        }
+      }
+    }
   });
 
   it('uses a lower braking threshold for a short atmospheric approach', () => {
