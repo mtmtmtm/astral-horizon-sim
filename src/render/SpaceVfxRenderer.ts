@@ -1143,6 +1143,7 @@ export class SpaceVfxRenderer {
       })
     );
     this.dust.frustumCulled = false;
+    this.dust.visible = false;
     this.group.add(this.dust);
 
     this.plumePositions = new Float32Array(PLUME_COUNT * 3);
@@ -1846,55 +1847,10 @@ export class SpaceVfxRenderer {
     }
   }
 
-  private updateDust(ship: ShipState, cameraWorldPos: Vec3, jump: JumpState, dt: number): void {
-    const jumping = jump.tunnelIntensity > 0.01;
-    const engineBurning =
-      ship.throttle > 0.02 || ship.vtolThrottle > 0.02 || (ship.subEngineThrottle || 0) > 0.02;
-    // In vacuum space, show no white speed lines unless engines are actively burning
-    const inAir = ship.atmosphericDensity > 0.015 && ship.speed > 20;
-    const show = !jumping && (engineBurning || inAir);
-    this.dust.visible = show;
-    if (!show) return;
-
-    const vx = ship.velocity.x;
-    const vy = ship.velocity.y;
-    const vz = ship.velocity.z;
-    const speed = ship.speed;
-    const stretch = speed > 25 ? Math.min(3.4, (speed - 25) * 0.035) : 0.045;
-    const inv = speed > 0.001 ? 1 / speed : 0;
-    const dx = -vx * inv * stretch;
-    const dy = -vy * inv * stretch;
-    const dz = -vz * inv * stretch;
-    const thrustFactor = engineBurning
-      ? THREE.MathUtils.clamp(Math.max(ship.throttle, ship.vtolThrottle, ship.subEngineThrottle || 0), 0.15, 1)
-      : 0;
-    const atmo = THREE.MathUtils.clamp(ship.atmosphericDensity * 0.45, 0, 0.28);
-    const mat = this.dust.material as THREE.LineBasicMaterial;
-    mat.opacity = Math.max(thrustFactor * 0.22, atmo);
-
-    for (let i = 0; i < DUST_COUNT; i++) {
-      let wx = this.dustWorld[i * 3] - vx * dt;
-      let wy = this.dustWorld[i * 3 + 1] - vy * dt;
-      let wz = this.dustWorld[i * 3 + 2] - vz * dt;
-      wx = wrapAxis(wx - cameraWorldPos.x, DUST_HALF) + cameraWorldPos.x;
-      wy = wrapAxis(wy - cameraWorldPos.y, DUST_HALF) + cameraWorldPos.y;
-      wz = wrapAxis(wz - cameraWorldPos.z, DUST_HALF) + cameraWorldPos.z;
-      this.dustWorld[i * 3] = wx;
-      this.dustWorld[i * 3 + 1] = wy;
-      this.dustWorld[i * 3 + 2] = wz;
-      const sx = wx - cameraWorldPos.x;
-      const sy = wy - cameraWorldPos.y;
-      const sz = wz - cameraWorldPos.z;
-      const o = i * 6;
-      this.dustPositions[o] = sx - dx;
-      this.dustPositions[o + 1] = sy - dy;
-      this.dustPositions[o + 2] = sz - dz;
-      this.dustPositions[o + 3] = sx + dx;
-      this.dustPositions[o + 4] = sy + dy;
-      this.dustPositions[o + 5] = sz + dz;
-    }
-    const attr = this.dustGeom.getAttribute('position') as THREE.BufferAttribute;
-    attr.needsUpdate = true;
+  private updateDust(_ship: ShipState, _cameraWorldPos: Vec3, _jump: JumpState, _dt: number): void {
+    // White speed lines are disabled outside of Space Jump warping (handled by hyperspace streaks).
+    this.dust.visible = false;
+    void wrapAxis;
   }
 
   private hideLandingAids(): void {
