@@ -9,6 +9,10 @@ export interface InputCallbacks {
   onUserGesture?: () => void;
   /** N: open, close or switch to the solar system map. Also fires while a modal is open. */
   onToggleSystemMap?: () => void;
+  /** P: toggle the Shipworks Hangar when landed or docked. */
+  onToggleHangar?: () => void;
+  /** Escape: close active modal (Hangar or Galaxy Atlas). */
+  onEscapeModal?: () => void;
 }
 
 const SAS_KEYS: Record<string, SASMode> = {
@@ -33,7 +37,7 @@ const HELD_KEYS = new Set([
 
 /** One-shot controls, reported on exactly one frame per press. */
 const EDGE_KEYS = new Set([
-  'KeyZ', 'KeyX', 'KeyG', 'KeyU', 'KeyJ', 'KeyI', 'KeyF', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyN', 'KeyO',
+  'KeyZ', 'KeyX', 'KeyG', 'KeyU', 'KeyJ', 'KeyI', 'KeyF', 'KeyH', 'KeyL', 'KeyK', 'KeyT', 'KeyC', 'KeyM', 'KeyN', 'KeyO', 'KeyP',
   'Period', 'Comma', 'Escape',
   ...Object.keys(SAS_KEYS),
 ]);
@@ -61,15 +65,15 @@ function isInteractiveUiTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return (
     target.closest(
-      'button, a, input, textarea, select, [role="button"], .ah-touch-btn, .ah-stick, .ah-throttle, .ah-atlas, .ah-legend-panel'
+      'button, a, input, textarea, select, [role="button"], .ah-touch-btn, .ah-stick, .ah-throttle, .ah-atlas, .ah-legend-panel, .ah-hangar-panel'
     ) !== null
   );
 }
 
-/** True when a wheel event is over a scrollable UI overlay (Galaxy Atlas or open controls legend). */
+/** True when a wheel event is over a scrollable UI overlay (Galaxy Atlas, Hangar panels, or open controls legend). */
 function isScrollableUiTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
-  return target.closest('.ah-atlas, .ah-legend-panel') !== null;
+  return target.closest('.ah-atlas, .ah-legend-panel, .ah-hangar-panel') !== null;
 }
 
 export class InputManager {
@@ -137,14 +141,16 @@ export class InputManager {
     );
   }
 
-  consumeFrameInput(isModalOpen: boolean): FlightInput {
-    this.modalOpen = isModalOpen;
+  consumeFrameInput(isModalOpen: boolean, allowCameraOrbit = false): FlightInput {
+    this.modalOpen = isModalOpen && !allowCameraOrbit;
     if (isModalOpen) {
-      // A key or pointer held while the map opens must not stay stuck when it closes.
+      // A key held while a modal opens must not stay stuck when it closes.
       this.held.clear();
       this.tapped.clear();
-      this.pointers.clear();
-      this.cancelLongPress();
+      if (!allowCameraOrbit) {
+        this.pointers.clear();
+        this.cancelLongPress();
+      }
     }
 
     const down = (...codes: string[]): boolean =>
@@ -182,7 +188,13 @@ export class InputManager {
     for (const code of this.edges) {
       if (code === 'KeyM') input.toggleGalaxyMap = true;
       else if (code === 'KeyN') this.callbacks.onToggleSystemMap?.();
-      else if (code === 'Escape') input.toggleGalaxyMap ||= isModalOpen;
+      else if (code === 'KeyP') this.callbacks.onToggleHangar?.();
+      else if (code === 'Escape') {
+        if (isModalOpen) {
+          this.callbacks.onEscapeModal?.();
+          input.toggleGalaxyMap = true;
+        }
+      }
       else if (!isModalOpen) this.applyEdge(code, input);
     }
 

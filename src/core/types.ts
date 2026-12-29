@@ -426,6 +426,7 @@ export interface GameSnapshot {
   cameraMode: CameraMode;
   timeWarp: number;
   galaxyMapOpen: boolean;
+  hangarOpen: boolean;
   titleScreenOpen: boolean;
   audioMuted: boolean;
   statusMessage: string | null;

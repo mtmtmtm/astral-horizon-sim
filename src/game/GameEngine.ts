@@ -6,21 +6,37 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { SoundEngine } from '../audio/SoundEngine.ts';
 import { GALAXY_CONSTANTS } from '../core/constants.ts';
 import { getQualityProfile, type QualityProfile } from '../core/device.ts';
+import {
+  loadSavedShipConfig,
+  saveShipConfig,
+  SLOT_META,
+  type MechanicalSlotId,
+  type ShipConfig,
+} from '../core/shipConfig.ts';
 import type {
   CameraMode,
   FlightInput,
   GameSnapshot,
+  JumpState,
   OrbitPathSample,
   SASMode,
+  ShipState,
   Vec3,
 } from '../core/types.ts';
 import { GALAXY_WORLDS, getPlanetById, getSystemForPlanet } from '../data/galaxy.ts';
 import { FlightController } from '../physics/flightController.ts';
+import { HangarBayRenderer } from '../render/HangarBayRenderer.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
 import { COCKPIT_EYE, ShipRenderer } from '../render/ShipRenderer.ts';
 import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
 import { StationAndNpcRenderer } from '../render/StationAndNpcRenderer.ts';
 import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
+import {
+  defaultTestbenchState,
+  HangarUI,
+  type HangarCameraPreset,
+  type HangarTestbenchState,
+} from '../ui/HangarUI.ts';
 import { HudManager } from '../ui/HudManager.ts';
 import { InputManager } from '../ui/InputManager.ts';
 import { TouchControls } from '../ui/TouchControls.ts';
@@ -49,6 +65,7 @@ export class GameEngine {
   private readonly missionManager: MissionManager;
   private readonly planetRenderer: PlanetRenderer;
   private readonly shipRenderer: ShipRenderer;
+  private readonly hangarBay: HangarBayRenderer;
   private readonly stationRenderer: StationAndNpcRenderer;
   private readonly vfxRenderer: SpaceVfxRenderer;
   private readonly sound: SoundEngine;
@@ -56,9 +73,25 @@ export class GameEngine {
   private readonly touchControls: TouchControls;
   private readonly hud: HudManager;
   private readonly galaxyMap: GalaxyMapUI;
+  private readonly hangarUI: HangarUI;
 
+  private activeShipConfig: ShipConfig;
   private cameraMode: CameraMode = 'CHASE';
   private galaxyMapOpen = false;
+  private hangarOpen = false;
+  private hangarCamPreset: HangarCameraPreset = 'overview';
+  private hangarYaw = 2.42;
+  private hangarPitch = 0.28;
+  private hangarDistance = 26;
+  private hangarTargetYaw = 2.42;
+  private hangarTargetPitch = 0.28;
+  private hangarTargetDistance = 26;
+  private readonly hangarFocus = new THREE.Vector3(0, 0.2, -0.5);
+  private readonly hangarTargetFocus = new THREE.Vector3(0, 0.2, -0.5);
+  private hangarTestbench: HangarTestbenchState = defaultTestbenchState();
+  private hangarCycleTime = 0;
+  private readonly spaceBgColor = new THREE.Color(0x02050b);
+  private readonly hangarBgColor = new THREE.Color(0x0d121a);
   private titleScreenOpen = true;
   private touchControlsEnabled: boolean;
   private contextLost = false;
@@ -222,18 +255,22 @@ export class GameEngine {
 
     // 4. Simulation & Render Subsystems (PlanetRenderer owns dynamic sun/sky lighting)
     const homeworld = getPlanetById(GALAXY_CONSTANTS.HOMEWORLD_ID);
-    this.flight = new FlightController(homeworld);
+    this.activeShipConfig = loadSavedShipConfig();
+    this.flight = new FlightController(homeworld, this.activeShipConfig);
     this.missionManager = new MissionManager(homeworld);
     this.orbitalDistance = homeworld.radius * 2.35;
 
     this.planetRenderer = new PlanetRenderer(homeworld);
     this.scene.add(this.planetRenderer.group);
 
-    this.shipRenderer = new ShipRenderer();
+    this.shipRenderer = new ShipRenderer(this.activeShipConfig);
     this.scene.add(this.shipRenderer.group);
     // Mount cockpit in scene space oriented to ship attitude so cockpit freelook turns the pilot's head
     this.cockpitMount.add(this.shipRenderer.cockpitGroup);
     this.scene.add(this.cockpitMount);
+
+    this.hangarBay = new HangarBayRenderer();
+    this.scene.add(this.hangarBay.group);
 
     this.stationRenderer = new StationAndNpcRenderer();
     this.scene.add(this.stationRenderer.group);
@@ -247,13 +284,27 @@ export class GameEngine {
     this.input = new InputManager(canvas, {
       onUserGesture: () => this.sound.unlock(),
       onToggleSystemMap: () => {
-        if (this.titleScreenOpen) return;
+        if (this.titleScreenOpen || this.hangarOpen) return;
         this.sound.unlock();
         this.sound.playUiClick();
         if (this.galaxyMapOpen) {
           this.setGalaxyMapOpen(false);
         } else {
           this.openMapInMode('system');
+        }
+      },
+      onToggleHangar: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        if (this.hangarOpen) {
+          this.closeHangar(false);
+        } else {
+          this.tryOpenHangar();
+        }
+      },
+      onEscapeModal: () => {
+        if (this.hangarOpen) {
+          this.closeHangar(false);
         }
       },
     });
@@ -364,6 +415,11 @@ export class GameEngine {
       onToggleTouchControls: () => {
         this.setTouchControlsEnabled(!this.touchControlsEnabled);
       },
+      onOpenHangar: () => {
+        this.sound.unlock();
+        this.sound.playUiClick();
+        this.tryOpenHangar();
+      },
     });
     this.hud.setTouchMode(this.touchControlsEnabled);
     hudRoot.appendChild(this.touchControls.element);
@@ -372,6 +428,40 @@ export class GameEngine {
       onClose: () => this.setGalaxyMapOpen(false),
       onJumpToPlanet: (planetId) => this.handleJumpRequest(planetId, false),
       onQuickOrbitAndJump: (planetId) => this.handleJumpRequest(planetId, true),
+    });
+
+    this.hangarUI = new HangarUI(galaxyMapRoot, {
+      onConfigPreview: (config) => {
+        this.sound.playUiClick();
+        this.shipRenderer.rebuild(config);
+      },
+      onApplyAndClose: (config) => {
+        this.sound.playUiClick();
+        this.activeShipConfig = { ...config };
+        saveShipConfig(this.activeShipConfig);
+        this.flight.setShipConfig(this.activeShipConfig);
+        this.shipRenderer.rebuild(this.activeShipConfig);
+        this.closeHangar(true);
+      },
+      onCancel: () => {
+        this.sound.playUiClick();
+        this.closeHangar(false);
+      },
+      onSelectCameraPreset: (preset) => {
+        this.sound.playUiClick();
+        this.applyHangarCameraPreset(preset);
+      },
+      onFocusSlot: (slot) => {
+        this.sound.playUiClick();
+        this.focusHangarSlot(slot);
+      },
+      onTestbenchChange: (state) => {
+        this.hangarTestbench = state;
+      },
+      onDropTest: () => {
+        this.sound.playTouchdown(7.5, 'SOFT TOUCHDOWN');
+        this.shipRenderer.triggerTouchdownCompression(9.5);
+      },
     });
 
     window.addEventListener('resize', this.onResize);
@@ -406,6 +496,8 @@ export class GameEngine {
     this.touchControls.dispose();
     this.hud.dispose();
     this.galaxyMap.dispose();
+    this.hangarUI.dispose();
+    this.hangarBay.dispose();
     this.planetRenderer.dispose();
     this.shipRenderer.dispose();
     this.stationRenderer.dispose();
@@ -606,15 +698,92 @@ export class GameEngine {
   private setTouchControlsEnabled(enabled: boolean): void {
     this.touchControlsEnabled = enabled;
     this.hud.setTouchMode(enabled);
-    this.touchControls.setVisible(enabled && !this.galaxyMapOpen && !this.titleScreenOpen);
+    this.touchControls.setVisible(enabled && !this.galaxyMapOpen && !this.hangarOpen && !this.titleScreenOpen);
     this.showStatus(enabled ? 'Touch flight controls enabled' : 'Touch flight controls hidden', 2.4);
   }
 
   private setGalaxyMapOpen(open: boolean): void {
     if (this.galaxyMapOpen === open) return;
     this.galaxyMapOpen = open;
-    this.touchControls.setVisible(this.touchControlsEnabled && !open && !this.titleScreenOpen);
+    this.touchControls.setVisible(this.touchControlsEnabled && !open && !this.hangarOpen && !this.titleScreenOpen);
     this.galaxyMap.setOpen(open, this.buildSnapshot());
+  }
+
+  private tryOpenHangar(): void {
+    const ship = this.flight.getShipState();
+    const jump = this.flight.getJumpState();
+    if (!this.titleScreenOpen && (jump.phase !== 'IDLE' || (!ship.landed && ship.dockingPhase !== 'DOCKED'))) {
+      this.showStatus('Land on a planet or dock at a station to enter Shipworks Hangar', 3.4);
+      return;
+    }
+    this.setGalaxyMapOpen(false);
+    this.hangarOpen = true;
+    this.hangarCycleTime = 0;
+    this.hangarTestbench = defaultTestbenchState();
+    this.applyHangarCameraPreset('overview');
+    this.hangarYaw = this.hangarTargetYaw;
+    this.hangarPitch = this.hangarTargetPitch;
+    this.hangarDistance = this.hangarTargetDistance;
+    this.hangarFocus.copy(this.hangarTargetFocus);
+    this.cockpitYaw = this.cockpitTargetYaw = 0;
+    this.cockpitPitch = this.cockpitTargetPitch = 0;
+    this.planetRenderer.group.visible = false;
+    this.stationRenderer.group.visible = false;
+    this.vfxRenderer.group.visible = false;
+    this.hangarBay.setVisible(true);
+    this.scene.background = this.hangarBgColor;
+    this.touchControls.setVisible(false);
+    this.hangarUI.setOpen(true, this.activeShipConfig);
+  }
+
+  private closeHangar(applied: boolean): void {
+    if (!this.hangarOpen) return;
+    this.hangarOpen = false;
+    this.hangarUI.setOpen(false);
+    if (!applied) {
+      this.shipRenderer.rebuild(this.activeShipConfig);
+    }
+    this.hangarBay.setVisible(false);
+    this.planetRenderer.group.visible = true;
+    this.stationRenderer.group.visible = true;
+    this.vfxRenderer.group.visible = true;
+    this.scene.background = this.spaceBgColor;
+    this.cameraInitialized = false;
+    this.touchControls.setVisible(this.touchControlsEnabled && !this.galaxyMapOpen && !this.titleScreenOpen);
+    if (applied && !this.titleScreenOpen) {
+      this.showStatus('Shipworks build applied · Bounded specs updated', 3.4);
+    }
+  }
+
+  private applyHangarCameraPreset(preset: HangarCameraPreset): void {
+    this.hangarCamPreset = preset;
+    const presets: Record<Exclude<HangarCameraPreset, 'cockpit'>, { yaw: number; pitch: number; dist: number; target: [number, number, number] }> = {
+      overview: { yaw: 2.42, pitch: 0.28, dist: 26, target: [0, 0.2, -0.5] },
+      bow: { yaw: 2.65, pitch: 0.2, dist: 20, target: [0, 0.4, -3.2] },
+      chase: { yaw: 0.46, pitch: 0.26, dist: 25, target: [0, 0.5, 1.2] },
+      profile: { yaw: Math.PI * 0.5, pitch: 0.08, dist: 26, target: [0, 0.0, -0.6] },
+      belly: { yaw: 2.2, pitch: -0.55, dist: 23, target: [0, -1.6, -0.4] },
+    };
+    if (preset === 'cockpit') {
+      this.cockpitYaw = this.cockpitTargetYaw = 0;
+      this.cockpitPitch = this.cockpitTargetPitch = 0;
+      return;
+    }
+    const p = presets[preset];
+    this.hangarTargetYaw = p.yaw;
+    this.hangarTargetPitch = p.pitch;
+    this.hangarTargetDistance = p.dist;
+    this.hangarTargetFocus.set(...p.target);
+  }
+
+  private focusHangarSlot(slot: MechanicalSlotId): void {
+    this.hangarCamPreset = 'overview';
+    const meta = SLOT_META.find((s) => s.id === slot);
+    if (!meta) return;
+    this.hangarTargetYaw = meta.cameraFocus.yaw;
+    this.hangarTargetPitch = meta.cameraFocus.pitch;
+    this.hangarTargetDistance = meta.cameraFocus.distance;
+    this.hangarTargetFocus.set(...meta.cameraFocus.target);
   }
 
   private handleJumpRequest(planetId: string, autoOrbitFirst: boolean): void {
@@ -659,6 +828,7 @@ export class GameEngine {
       cameraMode: this.cameraMode,
       timeWarp: this.flight.getTimeWarp(),
       galaxyMapOpen: this.galaxyMapOpen,
+      hangarOpen: this.hangarOpen,
       titleScreenOpen: this.titleScreenOpen,
       audioMuted: this.sound.isMuted(),
       statusMessage: activeStatus,
@@ -988,7 +1158,18 @@ export class GameEngine {
     this.elapsedTime += dt;
 
     // 1. Gather keyboard + touch + HUD button inputs
-    const rawInput = this.input.consumeFrameInput(this.galaxyMapOpen || this.titleScreenOpen);
+    const rawInput = this.input.consumeFrameInput(
+      this.galaxyMapOpen || this.hangarOpen || this.titleScreenOpen,
+      this.hangarOpen
+    );
+
+    if (this.hangarOpen) {
+      this.renderHangarFrame(dt);
+      const snapshot = this.buildSnapshot();
+      this.hud.update(snapshot);
+      return;
+    }
+
     if (!this.titleScreenOpen && rawInput.toggleGalaxyMap) {
       if (this.galaxyMapOpen) this.setGalaxyMapOpen(false);
       else this.openMapInMode('galaxy');
@@ -1044,6 +1225,7 @@ export class GameEngine {
     }
     if (stepRes.justLanded) {
       this.sound.playTouchdown(stepRes.touchdownSpeed, ship.landingScore);
+      this.shipRenderer.triggerTouchdownCompression(stepRes.touchdownSpeed);
       this.landingImpactJolt = Math.min(1.25, 0.45 + stepRes.touchdownSpeed / 9);
       this.shakeImpulse = Math.min(1.1, 0.35 + stepRes.touchdownSpeed / 10);
     }
@@ -1145,4 +1327,133 @@ export class GameEngine {
       this.galaxyMap.update(snapshot);
     }
   };
+
+  /** Renders the live 3D Shipworks Hangar bay using the real ShipRenderer.update(). */
+  private renderHangarFrame(dt: number): void {
+    const orbitDelta = this.input.consumeCameraOrbitDelta();
+    const isCockpit = this.hangarCamPreset === 'cockpit';
+
+    if (isCockpit) {
+      this.cockpitTargetYaw = THREE.MathUtils.clamp(this.cockpitTargetYaw - orbitDelta.dx * 0.0055, -2.55, 2.55);
+      this.cockpitTargetPitch = THREE.MathUtils.clamp(this.cockpitTargetPitch - orbitDelta.dy * 0.0045, -1.3, 1.42);
+      const blend = 1 - Math.exp(-16 * dt);
+      this.cockpitYaw += (this.cockpitTargetYaw - this.cockpitYaw) * blend;
+      this.cockpitPitch += (this.cockpitTargetPitch - this.cockpitPitch) * blend;
+
+      this.cameraWorldPos.x = COCKPIT_EYE.x;
+      this.cameraWorldPos.y = COCKPIT_EYE.y;
+      this.cameraWorldPos.z = COCKPIT_EYE.z;
+      this.cockpitMount.position.set(0, 0, 0);
+      this.cockpitMount.quaternion.identity();
+      this.tmpCockpitEuler.set(this.cockpitPitch, this.cockpitYaw, 0, 'YXZ');
+      this.camera.quaternion.setFromEuler(this.tmpCockpitEuler);
+      this.camera.position.set(0, 0, 0);
+    } else {
+      this.hangarTargetYaw -= orbitDelta.dx * 0.0058;
+      this.hangarTargetPitch = THREE.MathUtils.clamp(
+        this.hangarTargetPitch + orbitDelta.dy * 0.0048,
+        -0.95,
+        1.28
+      );
+      if (orbitDelta.zoomDelta !== 0) {
+        this.hangarTargetDistance = THREE.MathUtils.clamp(
+          this.hangarTargetDistance * Math.pow(1.13, orbitDelta.zoomDelta),
+          10.5,
+          56
+        );
+      }
+      const blend = 1 - Math.exp(-10 * dt);
+      this.hangarYaw += (this.hangarTargetYaw - this.hangarYaw) * blend;
+      this.hangarPitch += (this.hangarTargetPitch - this.hangarPitch) * blend;
+      this.hangarDistance += (this.hangarTargetDistance - this.hangarDistance) * blend;
+      this.hangarFocus.lerp(this.hangarTargetFocus, blend);
+
+      const cosP = Math.cos(this.hangarPitch);
+      const camX = this.hangarFocus.x + Math.sin(this.hangarYaw) * cosP * this.hangarDistance;
+      const camY = this.hangarFocus.y + Math.sin(this.hangarPitch) * this.hangarDistance;
+      const camZ = this.hangarFocus.z + Math.cos(this.hangarYaw) * cosP * this.hangarDistance;
+
+      this.cameraWorldPos.x = camX;
+      this.cameraWorldPos.y = camY;
+      this.cameraWorldPos.z = camZ;
+      this.tmpTarget.set(this.hangarFocus.x - camX, this.hangarFocus.y - camY, this.hangarFocus.z - camZ);
+      this.tmpLookMat.lookAt(new THREE.Vector3(0, 0, 0), this.tmpTarget, new THREE.Vector3(0, 1, 0));
+      this.camera.quaternion.setFromRotationMatrix(this.tmpLookMat);
+      this.camera.position.set(0, 0, 0);
+    }
+
+    if (Math.abs(this.camera.fov - BASE_FOV) > 0.05) {
+      this.camera.fov += (BASE_FOV - this.camera.fov) * Math.min(1, 8 * dt);
+      this.camera.updateProjectionMatrix();
+    }
+
+    const tb = this.hangarTestbench;
+    let wings = tb.wings;
+    let airbrakes = tb.airbrakes;
+    let gear = tb.gear;
+    let gimbalDeg = tb.gimbalDeg;
+
+    if (tb.cycleAll) {
+      this.hangarCycleTime += dt;
+      const t = this.hangarCycleTime;
+      wings = 0.5 + 0.5 * Math.sin(t * 0.9);
+      airbrakes = 0.5 + 0.5 * Math.sin(t * 1.45 - 0.6);
+      gear = 0.5 + 0.5 * Math.sin(t * 0.65 + 1.1);
+      gimbalDeg = ((t * 55) % 360) - 180;
+      this.hangarUI.syncAnimatedTestbench(wings, airbrakes, gear, gimbalDeg);
+    }
+
+    const base = this.flight.getShipState();
+    const syntheticShip: ShipState = {
+      ...base,
+      position: { x: 0, y: 0, z: 0 },
+      velocity: { x: 0, y: 0, z: 0 },
+      orientation: { x: 0, y: 0, z: 0, w: 1 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      rcsThrust: { x: 0, y: 0, z: 0 },
+      throttle: tb.burnPreview ? 0.85 : 0,
+      vtolThrottle: tb.burnPreview ? 0.45 : tb.retroPreview ? 0.8 : 0,
+      subEngineAngle: THREE.MathUtils.degToRad(gimbalDeg),
+      subEngineThrottle: tb.burnPreview ? 0.72 : tb.retroPreview ? 0.9 : 0,
+      retroBrake: tb.retroPreview,
+      gearMode: tb.gearMode,
+      gearDeployed: gear > 0.02,
+      gearProgress: gear,
+      wheelAngle: tb.gearMode === 'WHEELS' && tb.burnPreview ? this.elapsedTime * 8 : 0,
+      wingsDeployed: wings > 0.5,
+      wingProgress: wings,
+      airbrakeDeployed: airbrakes > 0.5,
+      airbrakeProgress: airbrakes,
+      spotlightOn: tb.spotlightOn,
+      reentryHeat: 0,
+      landed: gear > 0.95,
+      altitudeAGL: 0,
+      surfaceNormal: { x: 0, y: 1, z: 0 },
+    };
+
+    const syntheticJump: JumpState = tb.jumpPreview
+      ? {
+          phase: 'CHARGING',
+          targetPlanetId: null,
+          phaseProgress: 0.5 + 0.5 * Math.sin(this.elapsedTime * 1.4),
+          tunnelIntensity: 0.35,
+          blockedReason: null,
+        }
+      : { phase: 'IDLE', targetPlanetId: null, phaseProgress: 0, tunnelIntensity: 0, blockedReason: null };
+
+    this.hangarBay.syncCamera(this.tmpOffset.set(this.cameraWorldPos.x, this.cameraWorldPos.y, this.cameraWorldPos.z));
+    this.shipRenderer.update(
+      syntheticShip,
+      this.cameraWorldPos,
+      isCockpit ? 'COCKPIT' : 'CHASE',
+      this.elapsedTime,
+      syntheticJump
+    );
+
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
 }

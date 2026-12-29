@@ -65,6 +65,8 @@ export interface HudActions {
   onClearManeuver?: () => void;
   onAutoLandAtTarget?: () => void;
   onClearLandingTarget?: () => void;
+  /** Opens the modular 3D Shipworks Hangar (title screen or while landed/docked). */
+  onOpenHangar?: () => void;
 }
 
 type Tone = '' | 'good' | 'warn' | 'bad' | 'pad' | 'muted';
@@ -103,6 +105,7 @@ const CONTROLS: ReadonlyArray<[keys: string, action: string]> = [
   ['O', 'Orbit maneuver burn'],
   ['C', 'Camera'],
   ['M / N', 'Galaxy / solar system map'],
+  ['P', 'Shipworks Hangar (when landed)'],
   ['Drag / wheel', 'Look / orbit / zoom camera'],
   ['Right-click', 'Orbital view: plan burn / set LZ'],
 ];
@@ -349,6 +352,7 @@ export class HudManager {
   private warpValue!: HTMLElement;
   private mapButton!: HTMLButtonElement;
   private systemButton!: HTMLButtonElement;
+  private hangarButton!: HTMLButtonElement;
   private cameraButton!: HTMLButtonElement;
   private orbitButton!: HTMLButtonElement;
   private resetButton!: HTMLButtonElement;
@@ -504,7 +508,7 @@ export class HudManager {
 
   update(snapshot: GameSnapshot): void {
     this.updateTitle(snapshot);
-    const covered = snapshot.galaxyMapOpen || snapshot.titleScreenOpen;
+    const covered = snapshot.galaxyMapOpen || snapshot.hangarOpen || snapshot.titleScreenOpen;
     setData(this.root, 'covered', String(covered));
     if (covered) return;
 
@@ -567,9 +571,15 @@ export class HudManager {
     this.titleRank = el('span', 'ah-badge', this.titlePilot);
     this.titleCredits = el('span', 'ah-value', this.titlePilot);
     this.titleWorlds = el('span', 'ah-value', this.titlePilot);
-    this.launchButton = button('ah-cta ah-launch', launch, 'LAUNCH MISSION', '', () =>
+    const titleActions = el('div', 'ah-title-cta-row', launch);
+    this.launchButton = button('ah-cta ah-launch', titleActions, 'LAUNCH MISSION', '', () =>
       this.actions.onStartGame?.()
     );
+    if (this.actions.onOpenHangar) {
+      button('ah-btn ah-title-hangar', titleActions, 'SHIPWORKS HANGAR', 'Customize modular spacecraft & inspect mechanisms', () =>
+        this.actions.onOpenHangar?.()
+      );
+    }
     const controls = el('ul', 'ah-title-controls', launch);
     controls.setAttribute('aria-label', 'Main controls');
     for (const [key, action] of TITLE_CONTROLS) {
@@ -606,6 +616,8 @@ export class HudManager {
     this.mapButton.classList.add('ah-btn--primary');
     this.systemButton = this.keyButton(nav, 'SYSTEM', 'N', 'Open the map of this solar system', () => this.actions.onOpenSystemMap?.());
     this.systemButton.classList.add('ah-btn--primary');
+    this.hangarButton = this.keyButton(nav, 'HANGAR', 'P', 'Open Shipworks Hangar (landed or docked)', () => this.actions.onOpenHangar?.());
+    this.hangarButton.classList.add('ah-btn--hangar');
     this.cameraButton = this.keyButton(nav, 'CAM: CHASE', 'C', 'Switch camera', () => this.actions.onCycleCamera());
     this.orbitButton = this.keyButton(nav, 'ORBIT BURN', 'O', 'Fly an automated orbital insertion burn', () => this.actions.onQuickOrbit());
     this.resetButton = button('ah-btn', nav, 'LANDPAD RESET', 'Return the ship to the landing pad', () =>
@@ -1039,6 +1051,7 @@ export class HudManager {
 
     setText(this.mapButton.firstElementChild as HTMLElement, compact ? 'MAP' : 'GALAXY MAP');
     setText(this.systemButton.firstElementChild as HTMLElement, compact ? 'SYS' : 'SYSTEM');
+    setText(this.hangarButton.firstElementChild as HTMLElement, compact ? 'BAY' : 'HANGAR');
     setText(this.orbitButton.firstElementChild as HTMLElement, compact ? 'ORBIT' : 'ORBIT BURN');
     setText(this.resetButton, compact ? 'RESET' : 'LANDPAD RESET');
     this.applyMissionOpen();
@@ -1048,8 +1061,8 @@ export class HudManager {
 
   // --------------------------------------------------------------- update
 
-  private updateTitle({ titleScreenOpen, galaxyMapOpen, profile }: GameSnapshot): void {
-    const visible = titleScreenOpen && !galaxyMapOpen;
+  private updateTitle({ titleScreenOpen, galaxyMapOpen, hangarOpen, profile }: GameSnapshot): void {
+    const visible = titleScreenOpen && !galaxyMapOpen && !hangarOpen;
     const opened = visible && this.title.hidden;
     setHidden(this.title, !visible);
     if (!visible) return;
@@ -1228,6 +1241,11 @@ export class HudManager {
     this.resetButton.title = runway ? 'Line up at the start of runway 09' : 'Return to Launchpad Alpha';
     this.resetButton.disabled = jumping || !planet.landable;
     this.orbitButton.disabled = jumping || ship.takeoffStage === 'ABORT';
+    const canHangar = !jumping && (ship.landed || ship.dockingPhase === 'DOCKED');
+    this.hangarButton.disabled = !canHangar;
+    this.hangarButton.title = canHangar
+      ? 'Open Shipworks Hangar [P]'
+      : 'Land on a planet or dock at a station to enter Shipworks Hangar';
     setText(this.muteButton, compact ? (audioMuted ? 'MUTED' : 'AUDIO') : audioMuted ? 'AUDIO OFF' : 'AUDIO ON');
     setPressed(this.muteButton, !audioMuted);
   }
