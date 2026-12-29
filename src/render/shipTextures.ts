@@ -141,7 +141,7 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
     let g: number;
     let b: number;
     if (style === 'armor') {
-      const v = gun ? 128 + tone * 26 : 184 + tone * 34;
+      const v = gun ? 128 + tone * 26 : 200 + tone * 30;
       const warm = gun ? -4 : (rng() - 0.35) * 9;
       [r, g, b] = [v + warm, v + 1, v + 4 - warm * 0.6];
     } else if (style === 'mech') {
@@ -343,12 +343,12 @@ export function createReflectionEnvironment(): THREE.Texture {
   const h = 256;
   const ctx = makeCanvas(w, h);
   const sky = ctx.createLinearGradient(0, 0, 0, h);
-  sky.addColorStop(0, '#0d141d');
-  sky.addColorStop(0.36, '#243242');
-  sky.addColorStop(0.49, '#8294a6');
-  sky.addColorStop(0.53, '#4b4d50');
-  sky.addColorStop(0.7, '#1d1c1c');
-  sky.addColorStop(1, '#0b0a0a');
+  sky.addColorStop(0, '#535e6c');
+  sky.addColorStop(0.36, '#697787');
+  sky.addColorStop(0.49, '#a8b4bd');
+  sky.addColorStop(0.53, '#8a8986');
+  sky.addColorStop(0.7, '#4c4a48');
+  sky.addColorStop(1, '#302e30');
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, w, h);
   const blob = (x: number, y: number, rx: number, ry: number, color: string, a: number): void => {
@@ -370,6 +370,32 @@ export function createReflectionEnvironment(): THREE.Texture {
   tex.mapping = THREE.EquirectangularReflectionMapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+/** Ambient occlusion beneath the keel, booms and four wheel or pad contacts. */
+export function createContactShadowTexture(size: number, rearAxle: number): THREE.Texture {
+  const ctx = makeCanvas(512, 512);
+  ctx.translate(256, 256);
+  ctx.scale(512 / size, 512 / size);
+  const patch = (x: number, z: number, width: number, length: number, opacity: number) => {
+    ctx.save();
+    ctx.translate(x, z);
+    ctx.scale(width, length);
+    const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gradient.addColorStop(0, 'white');
+    gradient.addColorStop(0.5, 'rgba(255,255,255,0.65)');
+    gradient.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.globalAlpha = opacity;
+    ctx.fillStyle = gradient;
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+  };
+  patch(0, -0.3, 6, 10, 0.66);
+  for (const side of [-1, 1]) {
+    patch(side * 3.22, -1.2, 3.6, 9.4, 0.58);
+    for (const z of [-4.57, rearAxle]) patch(side * 3.42, z, 0.97, 0.73, 0.98);
+  }
+  return new THREE.CanvasTexture(ctx.canvas);
 }
 
 export function createGlowTexture(): THREE.Texture {

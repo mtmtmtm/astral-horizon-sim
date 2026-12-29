@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import {
+  geometryFromTriangles, latheZ, loft, PartBatch, slabGeometry, v3,
+  type HullMaterials, type PartOptions, type Point2, type Quad, type Triple,
+} from './shipParts.ts';
+import { buildGearWheels, buildRivetBooms } from './RivetBooms.ts';
+import { buildRivetDrive } from './RivetDrive.ts';
+import { buildLockjawWings } from './LockjawWings.ts';
 import { SHIP_CONSTANTS } from '../core/constants.ts';
 import type { CameraMode, JumpState, ShipState, Vec3 } from '../core/types.ts';
 import {
@@ -8,6 +14,7 @@ import {
   createCanopyGlareTexture,
   createDecalTexture,
   createGlowTexture,
+  createContactShadowTexture,
   createReflectionEnvironment,
   createSurfaceMaps,
   DECAL_REGIONS,
@@ -19,238 +26,6 @@ import {
 const { clamp, lerp, smoothstep } = THREE.MathUtils;
 const TAU = Math.PI * 2;
 
-type Point2 = readonly [x: number, z: number];
-type Triple = readonly [number, number, number];
-
-const v3 = (x: number, y: number, z: number): THREE.Vector3 => new THREE.Vector3(x, y, z);
-
-// ---------------------------------------------------------------------------
-// Geometry helpers
-// ---------------------------------------------------------------------------
-
-function signedArea(pts: readonly Point2[]): number {
-  let a = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    const q = pts[(i + 1) % pts.length];
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a * 0.5;
-}
-
-/** Normalizes winding so that `up x edge` points out of the outline. */
-function orient(pts: readonly Point2[]): Point2[] {
-  return signedArea(pts) < 0 ? [...pts].reverse() : [...pts];
-}
-
-/** Parallel inset of a convex outline (positive = inward). */
-function insetOutline(pts: readonly Point2[], d: number): Point2[] {
-  const n = pts.length;
-  return pts.map((p, i) => {
-    const a = pts[(i + n - 1) % n];
-    const b = pts[(i + 1) % n];
-    const l1 = Math.hypot(p[0] - a[0], p[1] - a[1]) || 1;
-    const l2 = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
-    const n1x = -(p[1] - a[1]) / l1;
-    const n1z = (p[0] - a[0]) / l1;
-    const n2x = -(b[1] - p[1]) / l2;
-    const n2z = (b[0] - p[0]) / l2;
-    const k = d / Math.max(0.2, 1 + n1x * n2x + n1z * n2z);
-    return [p[0] + (n1x + n2x) * k, p[1] + (n1z + n2z) * k] as const;
-  });
-}
-
-function geometryFromTriangles(tris: readonly THREE.Vector3[]): THREE.BufferGeometry {
-  const pos = new Float32Array(tris.length * 3);
-  tris.forEach((p, i) => p.toArray(pos, i * 3));
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  return g;
-}
-
-/** Skins matching outlines at rising heights into one faceted shell. */
-function skinOutlines(
-  rings: ReadonlyArray<{ y: number; pts: readonly Point2[] }>,
-  capBottom = true,
-  capTop = true
-): THREE.BufferGeometry {
-  const tris: THREE.Vector3[] = [];
-  const at = (r: number, i: number): THREE.Vector3 => {
-    const ring = rings[r];
-    const p = ring.pts[i % ring.pts.length];
-    return v3(p[0], ring.y, p[1]);
-  };
-  const n = rings[0].pts.length;
-  for (let r = 0; r < rings.length - 1; r++) {
-    for (let i = 0; i < n; i++) {
-      tris.push(at(r, i), at(r + 1, i), at(r, i + 1));
-      tris.push(at(r, i + 1), at(r + 1, i), at(r + 1, i + 1));
-    }
-  }
-  for (let i = 1; i < n - 1; i++) {
-    if (capBottom) tris.push(at(0, 0), at(0, i), at(0, i + 1));
-    if (capTop) tris.push(at(rings.length - 1, 0), at(rings.length - 1, i + 1), at(rings.length - 1, i));
-  }
-  return geometryFromTriangles(tris);
-}
-
-function loft(
-  outline: readonly Point2[],
-  layers: ReadonlyArray<readonly [y: number, inset: number]>,
-  capBottom = true,
-  capTop = true
-): THREE.BufferGeometry {
-  const pts = orient(outline);
-  return skinOutlines(
-    layers.map(([y, d]) => ({ y, pts: insetOutline(pts, d) })),
-    capBottom,
-    capTop
-  );
-}
-
-type Quad = readonly [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3];
-
-function quadNormal(q: Quad, outwardHint: THREE.Vector3): THREE.Vector3 {
-  const n = q[2].clone().sub(q[0]).cross(q[3].clone().sub(q[1])).normalize();
-  return n.dot(outwardHint) < 0 ? n.negate() : n;
-}
-
-/** A beveled armor slab standing proud of a quad, separated from neighbours by `gap`. */
-function slabGeometry(quad: Quad, outwardHint: THREE.Vector3, thickness: number, gap: number, bevel: number): THREE.BufferGeometry {
-  const n = quadNormal(quad, outwardHint);
-  const flipped = quad[2].clone().sub(quad[0]).cross(quad[3].clone().sub(quad[1])).dot(n) < 0;
-  const q = flipped ? [quad[3], quad[2], quad[1], quad[0]] : [...quad];
-  const shrink = (d: number, lift: number): THREE.Vector3[] =>
-    q.map((p, i) => {
-      const next = q[(i + 1) % 4].clone().sub(p).normalize();
-      const prev = q[(i + 3) % 4].clone().sub(p).normalize();
-      return p.clone().addScaledVector(next, d).addScaledVector(prev, d).addScaledVector(n, lift);
-    });
-  const base = shrink(gap, -0.01);
-  const mid = shrink(gap, thickness * 0.55);
-  const top = shrink(gap + bevel, thickness);
-  const tris: THREE.Vector3[] = [];
-  for (const [lo, hi] of [[base, mid], [mid, top]]) {
-    for (let i = 0; i < 4; i++) {
-      const j = (i + 1) % 4;
-      tris.push(lo[i], lo[j], hi[j], lo[i], hi[j], hi[i]);
-    }
-  }
-  tris.push(top[0], top[1], top[2], top[0], top[2], top[3]);
-  return geometryFromTriangles(tris);
-}
-
-function latheZ(profile: ReadonlyArray<readonly [radius: number, z: number]>, segments: number): THREE.BufferGeometry {
-  const g = new THREE.LatheGeometry(profile.map(([r, z]) => new THREE.Vector2(r, z)), segments);
-  g.rotateX(Math.PI / 2);
-  return g;
-}
-
-interface PartOptions {
-  pos?: Triple;
-  rot?: Triple;
-  quat?: THREE.Quaternion;
-  scale?: Triple;
-  tint?: number;
-  /** Keep authored vertex normals instead of faceting. */
-  smooth?: boolean;
-  /** Also add a copy mirrored across the ship centreline (x -> -x). */
-  mirror?: boolean;
-}
-
-/**
- * Collects static parts per material, box-projects hull UVs at a constant texel
- * density, and merges everything so the detailed hull costs only a few draw calls.
- */
-class PartBatch {
-  private readonly buckets = new Map<THREE.Material, THREE.BufferGeometry[]>();
-
-  constructor(private readonly uvMeters = 4) {}
-
-  add(mat: THREE.Material, source: THREE.BufferGeometry, o: PartOptions = {}): void {
-    const q = o.quat ?? new THREE.Quaternion().setFromEuler(new THREE.Euler(...(o.rot ?? [0, 0, 0])));
-    const m = new THREE.Matrix4().compose(v3(...(o.pos ?? [0, 0, 0])), q, v3(...(o.scale ?? [1, 1, 1])));
-    this.push(mat, source, m, o);
-    if (o.mirror) this.push(mat, source, new THREE.Matrix4().makeScale(-1, 1, 1).multiply(m), o);
-    source.dispose();
-  }
-
-  box(mat: THREE.Material, size: Triple, o: PartOptions = {}): void {
-    this.add(mat, new THREE.BoxGeometry(...size), o);
-  }
-
-  /** Square-section beam between two points. */
-  beam(mat: THREE.Material, a: THREE.Vector3, b: THREE.Vector3, w: number, d: number, o: PartOptions = {}): void {
-    const dir = b.clone().sub(a);
-    const len = dir.length();
-    const quat = new THREE.Quaternion().setFromUnitVectors(v3(0, 1, 0), dir.normalize());
-    const mid = a.clone().add(b).multiplyScalar(0.5);
-    this.add(mat, new THREE.BoxGeometry(w, len, d), { ...o, quat, pos: [mid.x, mid.y, mid.z] });
-  }
-
-  /** Round pipe between two points. */
-  pipe(mat: THREE.Material, a: THREE.Vector3, b: THREE.Vector3, r: number, o: PartOptions = {}): void {
-    const dir = b.clone().sub(a);
-    const len = dir.length();
-    const quat = new THREE.Quaternion().setFromUnitVectors(v3(0, 1, 0), dir.normalize());
-    const mid = a.clone().add(b).multiplyScalar(0.5);
-    this.add(mat, new THREE.CylinderGeometry(r, r, len, 8), { smooth: true, ...o, quat, pos: [mid.x, mid.y, mid.z] });
-  }
-
-  build(parent: THREE.Object3D): void {
-    for (const [mat, geos] of this.buckets) {
-      const merged = mergeGeometries(geos, false);
-      for (const g of geos) g.dispose();
-      if (merged) parent.add(new THREE.Mesh(merged, mat));
-    }
-    this.buckets.clear();
-  }
-
-  private push(mat: THREE.Material, source: THREE.BufferGeometry, m: THREE.Matrix4, o: PartOptions): void {
-    const g = source.index ? source.toNonIndexed() : source.clone();
-    if (!o.smooth) g.deleteAttribute('normal');
-    g.applyMatrix4(m);
-    const pos = g.getAttribute('position') as THREE.BufferAttribute;
-    if (m.determinant() < 0) {
-      // Mirroring reverses winding; swap two corners of each triangle to restore it.
-      const attrs = [pos, g.getAttribute('normal') as THREE.BufferAttribute | undefined];
-      for (const attr of attrs) {
-        if (!attr) continue;
-        for (let i = 0; i < attr.count; i += 3) {
-          const [x, y, z] = [attr.getX(i + 1), attr.getY(i + 1), attr.getZ(i + 1)];
-          attr.setXYZ(i + 1, attr.getX(i + 2), attr.getY(i + 2), attr.getZ(i + 2));
-          attr.setXYZ(i + 2, x, y, z);
-        }
-      }
-    }
-    if (!g.getAttribute('normal')) g.computeVertexNormals();
-
-    const uv = new Float32Array(pos.count * 2);
-    const color = new Float32Array(pos.count * 3);
-    const c = new THREE.Color(o.tint ?? 0xffffff);
-    const [a, b, d] = [v3(0, 0, 0), v3(0, 0, 0), v3(0, 0, 0)];
-    for (let i = 0; i < pos.count; i += 3) {
-      a.fromBufferAttribute(pos, i);
-      b.fromBufferAttribute(pos, i + 1).sub(a);
-      d.fromBufferAttribute(pos, i + 2).sub(a);
-      b.cross(d);
-      const [ax, ay, az] = [Math.abs(b.x), Math.abs(b.y), Math.abs(b.z)];
-      for (let k = i; k < i + 3; k++) {
-        const [x, y, z] = [pos.getX(k), pos.getY(k), pos.getZ(k)];
-        const [u, w] = ay >= ax && ay >= az ? [x, z] : ax >= az ? [z, y] : [x, y];
-        uv[k * 2] = u / this.uvMeters;
-        uv[k * 2 + 1] = w / this.uvMeters;
-        c.toArray(color, k * 3);
-      }
-    }
-    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    g.setAttribute('color', new THREE.BufferAttribute(color, 3));
-    const bucket = this.buckets.get(mat);
-    if (bucket) bucket.push(g);
-    else this.buckets.set(mat, [g]);
-  }
-}
-
 function disposeTree(root: THREE.Object3D): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
@@ -260,6 +35,7 @@ function disposeTree(root: THREE.Object3D): void {
     // Sprites share one module-wide geometry inside three.js; leave it alone.
     if (mesh.geometry && !(obj as THREE.Sprite).isSprite) geometries.add(mesh.geometry);
     if (mesh.material) for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) materials.add(m);
+    if (obj instanceof THREE.InstancedMesh) obj.dispose();
     const light = obj as THREE.Light;
     if (light.isLight) light.dispose();
   });
@@ -601,43 +377,37 @@ const MEMBRANE_FRAGMENT = /* glsl */ `
 // ---------------------------------------------------------------------------
 
 const AFT_Y = 0.15;
-const RING_Z = 6.42;
+const ENGINE_EXIT_Z = 7.25;
+const RING_Z = ENGINE_EXIT_Z + 0.12;
 const RING_RADIUS = 2.55;
-const ENGINE_EXIT_Z = 6.3;
-const ENGINE_POSITIONS: readonly Point2[] = [
-  [1.34, AFT_Y + 0.72],
-  [-1.34, AFT_Y + 0.72],
-  [1.34, AFT_Y - 0.72],
-  [-1.34, AFT_Y - 0.72],
-];
 /**
  * Gimbal centres of the four vectoring sub-engines, mirrored to port. The aft pair sits
  * further outboard, so its reverse exhaust passes outside the forward nacelles.
  */
 const SUB_ENGINE_MOUNTS = [
-  { pos: [4.72, -0.1, -1.9], root: [3.2, -0.04, -1.72], front: true },
-  { pos: [5.45, -0.05, 2.35], root: [3.5, -0.02, 2.1], front: false },
+  { pos: [5.42, -0.38, -4.3], root: [4.03, -0.14, -4.3], front: true },
+  { pos: SHIP_CONSTANTS.REAR_NACELLE, root: [4.03, -0.14, 3.45], front: false },
 ] as const satisfies ReadonlyArray<{ pos: Triple; root: Triple; front: boolean }>;
 /** Distance from the gimbal axis to the nozzle lip; nothing on a nacelle reaches further out. */
 const SUB_ENGINE_REACH = 1.14;
 /** Half-width of a nacelle along its gimbal axis. */
-const SUB_ENGINE_SCALE = 1.15;
+const SUB_ENGINE_SCALE = 1.34;
 const SUB_ENGINE_HALF_WIDTH = 0.38 * SUB_ENGINE_SCALE;
 /** Differential pitch trim of the front against the rear pair at full pitch command (rad). */
 const SUB_ENGINE_TRIM = 0.14;
 const BELLY_Y = -1.25;
 
 /** Recessed chine lamps on either side of the docking collar. */
-const HEADLAMP: Triple = [1.07, -0.26, -6.16];
+const HEADLAMP: Triple = [0.69, -0.32, -7.96];
 /** Both beams, in ship axes. The headlamps share one light, centred between them. */
 const SPOT_COLOR = 0xffe4bd;
 const SPOT_RANGE = 420;
 const SPOT_DECAY = 1.35;
 const SPOT_PENUMBRA = 0.55;
-const NOSE_SPOT = { pos: v3(0, 0.3, -7.3), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 1.65 };
+const NOSE_SPOT = { pos: v3(0, -0.12, -8.4), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 1.65 };
 const BELLY_SPOT = { pos: v3(0, BELLY_Y - 0.3, -1), dir: v3(0, -0.993, -0.12), angle: 0.95, surfacePower: 0.95 };
 /** The pilot's eye, where the cockpit group sits. */
-const COCKPIT_EYE = v3(0, 1.15, -1.9);
+export const COCKPIT_EYE = v3(0, 1.38, -4.88);
 
 /** Height of the ankle joint above the bottom face of the footpad. */
 const ANKLE_HEIGHT = 0.3;
@@ -685,18 +455,6 @@ interface SubEngine {
   halo: THREE.Sprite;
 }
 
-interface HullMaterials {
-  armor: THREE.MeshStandardMaterial;
-  mech: THREE.MeshStandardMaterial;
-  thermal: THREE.MeshStandardMaterial;
-  metal: THREE.MeshStandardMaterial;
-  chrome: THREE.MeshStandardMaterial;
-  void: THREE.MeshStandardMaterial;
-  cyan: THREE.MeshStandardMaterial;
-  vent: THREE.MeshStandardMaterial;
-  warm: THREE.MeshStandardMaterial;
-}
-
 function createSpotLight(angle: number): THREE.SpotLight {
   return new THREE.SpotLight(SPOT_COLOR, 0, SPOT_RANGE, angle, SPOT_PENUMBRA, SPOT_DECAY);
 }
@@ -718,11 +476,20 @@ export class ShipRenderer {
   readonly cockpitGroup: THREE.Group;
 
   private readonly hull = new THREE.Group();
+  private readonly canopy = new THREE.Group();
+  private readonly gearWheels: THREE.Group[];
   private readonly time: THREE.IUniform<number> = { value: 0 };
   private readonly spin: THREE.IUniform<number> = { value: 0 };
   private readonly jumpLevel: THREE.IUniform<number> = { value: 0 };
   private readonly mats: HullMaterials;
   private readonly plumeGeometry: THREE.BufferGeometry;
+  private readonly contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(22, 22).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({
+      color: 0x070a10, transparent: true, depthWrite: false,
+      map: createContactShadowTexture(22, SHIP_CONSTANTS.REAR_AXLE),
+    })
+  );
   private readonly glowTexture = createGlowTexture();
 
   private readonly enginePlumes: Array<{ outer: Plume; mid: Plume; core: Plume; halo: THREE.Sprite }> = [];
@@ -760,7 +527,7 @@ export class ShipRenderer {
   private readonly driveCyan = new THREE.Color(0x5fd8ff);
   private readonly driveViolet = new THREE.Color(0x7a3cff);
 
-  private readonly wings: { pivot: THREE.Group; brake: THREE.Group }[] = [];
+  private readonly updateWings: (sweep: number, brake: number) => void;
 
   private readonly driveField = new THREE.Group();
   private readonly navGlows: THREE.Sprite[] = [];
@@ -800,7 +567,7 @@ export class ShipRenderer {
     this.cockpitGroup = new THREE.Group();
     this.cockpitGroup.name = 'ShipCockpit';
     this.cockpitGroup.visible = false;
-    this.group.add(this.hull);
+    this.group.add(this.hull, this.contactShadow);
 
     this.mats = this.createMaterials();
     this.coilMat = this.mats.cyan.clone();
@@ -811,11 +578,16 @@ export class ShipRenderer {
     this.plumeGeometry.translate(0, 0.5, 0);
 
     const batch = new PartBatch();
+    buildRivetBooms(batch, this.mats);
     this.buildFuselage(batch);
-    this.buildBridge(batch);
+    this.gearWheels = buildGearWheels(this.hull, this.mats);
+    const canopyParts = new PartBatch();
+    this.buildBridge(canopyParts);
+    canopyParts.build(this.canopy);
+    this.hull.add(this.canopy);
     this.buildTail(batch);
     this.buildAftBlock(batch);
-    this.buildWings(batch);
+    this.updateWings = buildLockjawWings(this.hull, batch, this.mats);
     this.buildSubEngines(batch);
     this.buildLandingGear(batch);
     this.buildRcs(batch);
@@ -850,7 +622,10 @@ export class ShipRenderer {
     this.group.quaternion.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
 
     const cockpit = cameraMode === 'COCKPIT';
-    this.group.visible = !cockpit;
+    // The pilot sees the real booms, pivots and moving engines through the windows.
+    this.canopy.visible = !cockpit;
+    this.engineLight.visible = this.subLight.visible = !cockpit;
+    this.noseSpot.visible = this.bellySpot.visible = !cockpit;
     this.cockpitGroup.visible = cockpit;
 
     const dt = this.lastTime === null ? 0 : clamp(elapsedTime - this.lastTime, 0, 0.1);
@@ -868,20 +643,27 @@ export class ShipRenderer {
 
     if (cockpit) {
       this.updateCockpit(ship, throttle, Math.max(sub, clamp(ship.vtolThrottle, 0, 1)), jumpLevel, elapsedTime);
-      return;
     }
-    this.cockpitGroup.position.set(0, 0, 0);
-    this.cockpitGroup.rotation.set(0, 0, 0);
 
     this.updateEngines(throttle, jumpLevel, elapsedTime);
     this.updateSubEngines(ship, sub, elapsedTime, dt);
     this.updateRcs(ship.rcsThrust, elapsedTime);
     this.updateGear(ship);
-    this.updateShockwave(ship);
-    for (const { pivot, brake } of this.wings) {
-      pivot.rotation.y = -THREE.MathUtils.degToRad(55) * (1 - smoothstep(ship.wingProgress, 0, 1));
-      brake.rotation.x = -THREE.MathUtils.degToRad(68) * smoothstep(ship.airbrakeProgress, 0, 1);
+    this.contactShadow.visible = ship.altitudeAGL < 8 && ship.gearDeployed;
+    if (this.contactShadow.visible) {
+      const normal = this.tmpA.copy(ship.surfaceNormal).applyQuaternion(this.tmpQ.copy(this.group.quaternion).invert());
+      const shadow = this.contactShadow;
+      shadow.quaternion.setFromUnitVectors(this.up, normal);
+      // Project onto the local tangent plane, accounting for rotation about the rear wheels.
+      const clearance = ship.gearMode === 'WHEELS'
+        ? SHIP_CONSTANTS.WHEEL_RADIUS + (SHIP_CONSTANTS.GEAR_HEIGHT - SHIP_CONSTANTS.WHEEL_RADIUS) * normal.y
+          - SHIP_CONSTANTS.REAR_AXLE * normal.z
+        : SHIP_CONSTANTS.GEAR_HEIGHT;
+      shadow.position.copy(normal).multiplyScalar(0.085 - clearance - ship.altitudeAGL);
+      shadow.material.opacity = 0.88 * (1 - smoothstep(ship.altitudeAGL, 0, 8));
     }
+    this.updateShockwave(ship);
+    this.updateWings(ship.wingProgress, ship.airbrakeProgress);
     this.updateAmbientSystems(jumpLevel, elapsedTime);
   }
 
@@ -912,12 +694,12 @@ export class ShipRenderer {
     this.enginePlumes.forEach((e, i) => {
       const flicker = 0.93 + 0.05 * Math.sin(t * 43 + i * 1.9) + 0.03 * Math.sin(t * 91 + i * 4.1);
       const on = smoothstep(drive, 0.005, 0.12);
-      const len = (1.1 + drive * 5.4) * flicker;
-      e.outer.set(on * (0.1 + drive * 0.2), len, 0.5 + drive * 0.1);
-      e.mid.set(on * (0.14 + drive * 0.26), len * 0.66, 0.36);
-      e.core.set(on * (0.3 + drive * 0.55) * flicker, len * 0.62, 0.17);
+      const len = (1.8 + drive * 8.4) * flicker;
+      e.outer.set(on * (0.1 + drive * 0.2), len, 1.03 + drive * 0.18);
+      e.mid.set(on * (0.14 + drive * 0.26), len * 0.73, 0.75);
+      e.core.set(on * (0.3 + drive * 0.55) * flicker, len * 0.64, 0.43);
       e.halo.material.opacity = 0.05 + drive * 0.16 * flicker;
-      e.halo.scale.setScalar(1.3 + drive * 1.7);
+      e.halo.scale.setScalar(2.6 + drive * 2.4);
     });
     const throat = 0.35 + drive * 1.7;
     this.throatMat.color.setRGB(0.28 * throat, 0.85 * throat, 1.1 * throat);
@@ -949,7 +731,7 @@ export class ShipRenderer {
       const flicker = 0.93 + 0.05 * Math.sin(t * 51 + i * 2.3) + 0.03 * Math.sin(t * 97 + i * 4.7);
       let length = (0.8 + power * 3.4) * flicker;
       // Firing aft, the front pair stops short of the rear pylons.
-      const aftStop = e.front ? 2.0 : Infinity;
+      const aftStop = e.front ? 2.93 : Infinity;
       const aft = Math.cos(a);
       if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / (aft * SUB_ENGINE_SCALE) - SUB_ENGINE_REACH);
       e.outer.set(on * (0.14 + power * 0.26), length, 0.3 + power * 0.05);
@@ -988,6 +770,7 @@ export class ShipRenderer {
     const door = smoothstep(progress, 0, 0.32);
     const travel = smoothstep(progress, 0.16, 1);
     const locked = smoothstep(progress, 0.78, 1);
+    for (const wheel of this.gearWheels) wheel.rotation.x = travel * 2.45;
     for (const g of this.gearLegs) {
       for (const d of g.doors) d.pivot.rotation.z = d.sign * 1.72 * (d.recloses ? door * (1 - locked) : door);
       const visible = progress > 0.01;
@@ -1018,7 +801,7 @@ export class ShipRenderer {
 
   private updateShockwave(ship: ShipState): void {
     const heat = clamp(ship.reentryHeat, 0, 1);
-    this.shockGroup.visible = heat > 0.02;
+    this.shockGroup.visible = !this.cockpitGroup.visible && heat > 0.02;
     this.shockHeat.value = Math.pow(heat, 0.75);
     this.mats.thermal.emissiveIntensity = heat * 1.6;
     if (!this.shockGroup.visible) return;
@@ -1165,11 +948,11 @@ export class ShipRenderer {
     thermal.emissiveMap = thermal.map;
     thermal.emissiveIntensity = 0;
     return {
-      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.85, 0.6),
-      mech: surface(createSurfaceMaps('mech', 512, 23), 1, 0.78, 0xd4dae2),
+      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.85, 1.18),
+      mech: surface(createSurfaceMaps('mech', 512, 23), 1, 1.05, 0xd4dae2),
       thermal,
-      metal: solid(0x8b8f96, 0.84, 0.4, 0.65),
-      chrome: solid(0xd8dee6, 0.93, 0.28, 0.72),
+      metal: solid(0xaeb5bf, 0.84, 0.4, 1.04),
+      chrome: solid(0xd8dee6, 0.93, 0.28, 0.9),
       void: solid(0x0a0c0f, 0.3, 0.85, 0.15),
       cyan: lamp(0x38dcff, 1.25),
       vent: lamp(0x22cfff, 1.5),
@@ -1203,115 +986,91 @@ export class ShipRenderer {
   // Hull construction
   // -------------------------------------------------------------------------
 
-  /** Longitudinal sections describe the chines, flat belly and canopy deck.
-   * The underside uses the same keel datum as the landing bays and lamps. */
+  /** A suspended pressure hull with a stepped armored nose. The two open
+   * channels alongside it leave the load paths out to the booms visible. */
   private buildFuselage(batch: PartBatch): void {
-    const { armor, thermal, mech, metal, cyan, void: dark } = this.mats;
+    const { armor, thermal, mech, metal, chrome, warm, void: dark } = this.mats;
     const twin = { mirror: true };
-    const frames = [
-      // z, half beam, keel, crown
-      [-7.18, 0.52, -0.28, 0.32], [-6.05, 1.28, -0.59, 0.53],
-      [-4.32, 2.02, -0.92, 0.8], [-2.15, 3.36, -1.23, 1.08],
-      [-0.85, 4.04, BELLY_Y, 1.27], [2.1, 4.02, BELLY_Y, 1.38],
-      [4.68, 2.78, -1.19, 1.42], [5.16, 2.16, -1.18, 1.43],
-    ];
-    const shell = (top: boolean) => skinOutlines(frames.map(([z, w, bottom, crown]) => {
-      const half: Point2[] = top
-        ? [[w, 0], [0.97*w, -0.22*crown], [0.67*w, -0.84*crown], [0.4*w, -crown]]
-        : [[w, 0], [0.97*w, -0.29*bottom], [0.74*w, -0.9*bottom], [0.58*w, -bottom]];
-      const outline: Point2[] = [...half, ...half.slice().reverse().map(([x, y]): Point2 => [-x, y])];
-      return { y: z, pts: orient(outline) };
-    })).rotateX(Math.PI / 2);
-    batch.add(thermal, shell(false), { tint: TINT.dark });
-    batch.add(armor, shell(true), { tint: TINT.white });
-
-    // Flush nose port, sensor mask, and twin amber identification bars.
-    const port: PartOptions = { rot: [Math.PI / 2, 0, 0], smooth: true };
-    batch.add(metal, new THREE.CylinderGeometry(0.35, 0.29, 0.27, 12), { ...port, pos: [0, 0, -7.25] });
-    batch.add(dark, new THREE.CylinderGeometry(0.24, 0.24, 0.04, 12), { ...port, pos: [0, 0, -7.395] });
-    batch.add(cyan, new THREE.TorusGeometry(0.255, 0.018, 6, 24), { pos: [0, 0, -7.42] });
-    for (let i = 1; i < frames.length; i++) {
-      const [z, x] = frames[i - 1], [endZ, endX] = frames[i];
-      batch.pipe(mech, v3(x, 0, z), v3(endX, 0, endZ), 0.072, { ...twin, tint: TINT.dark });
-      batch.pipe(armor, v3(x, 0.072, z), v3(endX, 0.072, endZ), 0.04, { ...twin, tint: TINT.orange });
+    const gold = 0xe59b34;
+    const nose: Point2[] = [[-0.74,-8.24],[0.74,-8.24],[1.28,-6.52],[1.4,-3.92],
+      [1.21,1.48],[1.04,3.64],[-1.04,3.64],[-1.21,1.48],[-1.4,-3.92],[-1.28,-6.52]];
+    batch.add(thermal, loft(nose, [[-1.45,0.52],[-1.28,0.23],[-0.72,0],[-0.44,0]]));
+    batch.add(mech, loft(nose, [[-0.5,0.07],[-0.35,0], [0.41,0],[0.72,0.17]]));
+    // Interlocking cheek plates with a continuous dark sensor strip.
+    const deck: Point2[] = [[-0.73,-8.31],[0.73,-8.31],[1.37,-6.41],[1.45,-3.54],[-1.45,-3.54],[-1.37,-6.41]];
+    batch.add(armor, loft(deck, [[0.04,0.06],[0.16,0],[0.48,0.01],[0.72,0.19]]), { tint:TINT.bone });
+    batch.add(armor, loft([[-0.52,-8.04],[0.52,-8.04],[0.82,-6.54],[-0.82,-6.54]],
+      [[0.64,0],[0.77,0.07]]), { tint:TINT.slate });
+    batch.box(mech, [1.07,0.26,0.24], {pos:[0,-0.1,-8.24], tint:TINT.dark});
+    for (let i=0;i<5;i++) batch.box(i===2 ? warm : dark, [0.134,0.076,0.04], {pos:[(i-2)*0.18,-0.1,-8.368]});
+    for (let i=0;i<3;i++) {
+      const z = -5.94 + i*1.04;
+      batch.add(armor, loft([[1.06,z-0.48],[1.38,z-0.48],[1.47,z-0.29],[1.47,z+0.48],[1.06,z+0.48]],
+        [[-0.57,0.08],[-0.32,0],[0.04,0],[0.18,0.055]]), {...twin, tint:i===0 ? gold : TINT.steel});
+      batch.box(dark,[0.04,0.08,0.43],{...twin,pos:[1.475,-0.18,z]});
     }
-    batch.add(armor, loft([[0.22,-6.97],[0.47,-6.73],[1.47,-3.52],[0.72,-3.62]],
-      [[-0.07,0],[0.04,0.04]]), { ...twin, rot: [-0.17,0,0], pos: [0,1.53,0], tint: TINT.orange });
-    batch.add(mech, loft([[-0.28,-6.48],[0.28,-6.48],[0.78,-3.19],[-0.78,-3.19]],
-      [[-0.08,0],[0.035,0.03]]), { rot: [-0.17,0,0], pos: [0,1.55,0], tint: TINT.dark });
-
-    // Swept, load-bearing shoulder fairings enclose the wing roots and
-    // the fuel lines running aft to the two vectoring pairs.
-    batch.add(armor, loft([[1.52,-4.14],[2.07,-3.85],[4.27,-1.48],[3.68,2.15],[2.87,3.96],[1.6,3.26]],
-      [[0.18,0.11],[0.68,0],[1.18,0.27],[1.4,0.57]]), { ...twin, tint: TINT.bone });
-    batch.add(mech, loft([[1.65,-3.3],[2.3,-3.05],[3.47,-1.47],[2.98,0.85],[1.68,1.7]],
-      [[1.12,0],[1.43,0.19]]), { ...twin, tint: TINT.dark });
-    batch.add(armor, loft([[1.61,-3.53],[1.91,-3.32],[2.08,1.41],[1.66,1.78]],
-      [[1.15,0],[1.49,0.07]]), { ...twin, tint: TINT.orange });
-    for (let i = 0; i < 7; i++) {
-      batch.box(metal, [0.63 + i*0.04,0.085,0.11], { ...twin, pos: [2.55,1.45,-1.94+i*0.22],
-        rot: [-0.38,0.16,0], tint: TINT.slate });
+    // A narrow, ribbed spine runs from the cockpit bulkhead to the drive.
+    batch.add(mech,loft([[-1.32,-3.62],[1.32,-3.62],[1.16,2.97],[-1.16,2.97]],
+      [[0.3,0],[1.08,0.06],[1.6,0.39]]),{tint:TINT.steel});
+    for (let i=0; i<5; i++) {
+      const z=-1.95+i*0.91;
+      batch.add(armor,loft([[-0.88,-0.42],[0.88,-0.42],[0.88,0.42],[-0.88,0.42]],
+        [[-0.19,0],[0,0],[0.09,0.08]]), {pos:[0,1.63,z],tint:i===4 ? gold : TINT.slate});
+      batch.box(dark,[1.12,0.018,0.42],{pos:[0,1.728,z]});
+      for (const dz of [-0.14,0,0.14]) batch.box(metal,[1.05,0.09,0.055],{rot:[0.45,0,0],pos:[0,1.76,z+dz]});
     }
-    batch.box(thermal, [1.65,0.27,5.75], { pos:[0,-1.22,0.42], tint:TINT.slate });
-    batch.box(metal, [0.12,0.09,4.6], { ...twin, pos:[0.71,-1.38,0.42], tint:TINT.steel });
-    batch.add(armor, loft([[0.45,-0.38],[1.39,-0.15],[1.72,4.37],[0.43,4.72]],
-      [[1.12,0],[1.51,0.09]]), { ...twin, tint:TINT.white });
-    batch.box(mech,[0.9,0.18,4.28],{pos:[0,1.45,2.35],tint:TINT.dark});
-    batch.box(cyan,[0.42,0.04,3.72],{pos:[0,1.55,2.35]});
-    for (let k=0;k<11;k++) {
-      batch.box(armor,[0.77,0.085,0.2],{pos:[0,1.6,0.64+k*0.34],rot:[0.3,0,0],tint:TINT.slate});
+    // Two-level Warren trusses, compression sleeves and copper return lines.
+    for (const z of [-4.95,-2.9,-0.85,1.2,3.25]) {
+      batch.box(mech,[1.46,0.39,0.44],{...twin,pos:[1.8,-0.5,z]});
+      batch.beam(armor,v3(1.09,0.78,z),v3(2.58,0.59,z),0.23,0.25,{...twin,tint:TINT.steel});
+      batch.beam(metal,v3(1.18,-0.5,z),v3(2.46,0.62,z),0.14,0.18,twin);
+      batch.box(armor,[0.31,0.47,0.49],{...twin,pos:[2.2,0.62,z],tint:gold});
+      batch.add(chrome,new THREE.CylinderGeometry(0.09,0.09,0.055,8),{...twin,pos:[2.2,0.866,z]});
+      if (z<3) {
+        batch.beam(metal,v3(1.14,0.78,z),v3(2.37,0.57,z+2.05),0.14,0.16,twin);
+        batch.beam(armor,v3(2.4,0.57,z),v3(1.13,0.78,z+2.05),0.115,0.11,{...twin,tint:TINT.steel});
+      }
+    }
+    for (const x of [1.65,1.94]) {
+      batch.pipe(armor,v3(x,0.12,-4.98),v3(x,0.12,3.24),0.078,{...twin,tint:x<1.8?0xa6643e:TINT.steel});
+      for (let i=0;i<7;i++) batch.pipe(mech,v3(x,0.12,-4.52+i*1.16),v3(x,0.12,-4.37+i*1.16),0.105,twin);
     }
   }
 
   private buildBridge(batch: PartBatch): void {
-    const { armor, mech, void: dark, warm } = this.mats;
+    const { armor, mech, metal } = this.mats;
     const PANES = 7;
-    const SWEEP = 1.83;
-    const arc = (rx: number, rz: number, cz: number): Point2[] =>
-      Array.from({ length: PANES + 1 }, (_, i) => {
-        const a = lerp(-SWEEP, SWEEP, i / PANES);
-        return [Math.sin(a) * rx, cz - Math.cos(a) * rz] as const;
-      });
-
-    // Long raked canopy over the pilot station.
-    const plinth: Point2[] = [...arc(1.46, 2.24, -1.3), [1.42, 0.7], [-1.42, 0.7]];
-    batch.add(armor, loft(plinth, [[0.22, 0.1], [0.5, 0], [0.9, 0], [1.04, 0.14]]), { tint: TINT.bone });
-    batch.add(armor, loft(arc(1.52, 2.3, -1.3), [[0.6, 0.04], [0.63, 0], [0.74, 0], [0.77, 0.04]]), { tint: TINT.slate });
-
-    const sill = arc(1.38, 3.22, -1.18);
-    const brow = arc(0.94, 1.64, -1.18);
-    const SILL_Y = 1.0;
-    const BROW_Y = 1.99;
-    const low = (i: number): THREE.Vector3 => v3(sill[i][0], SILL_Y, sill[i][1]);
-    const high = (i: number): THREE.Vector3 => v3(brow[i][0], BROW_Y, brow[i][1]);
-    const axis = v3(0, 1.3, -1.1);
-
-    // Glass panes over a warm emissive cabin backdrop, split by armored mullions.
+    // Straight windscreen panels and a deep brow echo the stepped boom armor.
+    const belt: Point2[] = [[-1.32,-2.35],[-1.29,-4.8],[-1.04,-6.28],[-0.55,-6.83],
+      [0.55,-6.83],[1.04,-6.28],[1.29,-4.8],[1.32,-2.35]];
+    const brow: Point2[] = [[-1.02,-2.5],[-1,-4.36],[-0.82,-5.19],[-0.5,-5.59],
+      [0.5,-5.59],[0.82,-5.19],[1,-4.36],[1.02,-2.5]];
+    batch.add(mech,loft(belt,[[0.47,0],[0.84,0.015]]),{tint:TINT.dark});
+    const low = (i:number) => v3(belt[i][0],0.78,belt[i][1]);
+    const high = (i:number) => v3(brow[i][0],1.98,brow[i][1]);
+    const axis = v3(0,1.32,-4.25);
     const glassTris: THREE.Vector3[] = [];
     const cabinTris: THREE.Vector3[] = [];
     const cabinUv: number[] = [];
-    for (let i = 0; i < PANES; i++) {
-      const q: Quad = [low(i), low(i + 1), high(i + 1), high(i)];
-      if (i === 0 || i === PANES - 1) {
-        const mid = q[0].clone().add(q[2]).multiplyScalar(0.5).sub(axis);
-        batch.add(armor, slabGeometry(q, mid, 0.05, 0.01, 0.03), { tint: TINT.steel });
+    for (let i=0;i<PANES;i++) {
+      const q: Quad = [low(i),low(i+1),high(i+1),high(i)];
+      if (!i || i===PANES-1) {
+        batch.add(armor,slabGeometry(q,q[0].clone().sub(axis),0.09,0.012,0.055),{tint:TINT.steel});
       } else {
-        glassTris.push(q[0], q[2], q[1], q[0], q[3], q[2]);
-        const inner = q.map((p) => p.clone().sub(axis).multiplyScalar(0.86).add(axis));
-        cabinTris.push(inner[0], inner[2], inner[1], inner[0], inner[3], inner[2]);
-        const [u0, u1] = [(i - 1) / (PANES - 2), i / (PANES - 2)];
-        cabinUv.push(u0, 0, u1, 1, u1, 0, u0, 0, u0, 1, u1, 1);
+        glassTris.push(q[0],q[2],q[1],q[0],q[3],q[2]);
+        const inner = q.map(p=>p.clone().lerp(axis,0.14));
+        cabinTris.push(inner[0],inner[2],inner[1],inner[0],inner[3],inner[2]);
+        const u0 = (i-1)/(PANES-2), u1 = i/(PANES-2);
+        cabinUv.push(u0,0,u1,1,u1,0,u0,0,u0,1,u1,1);
       }
+      batch.beam(mech,low(i),low(i+1),0.13,0.14);
+      batch.beam(armor,high(i),high(i+1),0.13,0.18,{tint:TINT.slate});
+      batch.beam(metal,low(i),high(i),0.087,0.095);
     }
-    for (let i = 1; i < PANES; i++) batch.beam(armor, low(i), high(i), 0.07, 0.07, { tint: TINT.dark });
-    for (let i = 0; i < PANES; i++) {
-      batch.beam(armor, low(i), low(i + 1), 0.09, 0.09, { tint: TINT.dark });
-      batch.beam(armor, high(i), high(i + 1), 0.07, 0.07, { tint: TINT.dark });
-    }
-
+    batch.beam(metal,low(PANES),high(PANES),0.087,0.095);
     const cabinGeo = geometryFromTriangles(cabinTris);
     cabinGeo.setAttribute('uv', new THREE.Float32BufferAttribute(cabinUv, 2));
-    this.hull.add(
+    this.canopy.add(
       new THREE.Mesh(cabinGeo, new THREE.MeshBasicMaterial({ map: createCabinTexture(), side: THREE.DoubleSide, color: new THREE.Color(1.5, 1.4, 1.3) }))
     );
     const glassGeo = geometryFromTriangles(glassTris);
@@ -1327,93 +1086,57 @@ export class ShipRenderer {
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    this.hull.add(new THREE.Mesh(glassGeo, glass));
+    this.canopy.add(new THREE.Mesh(glassGeo, glass));
 
-    const roof: Point2[] = [...arc(0.99, 1.7, -1.18), [0.9, 0.13], [-0.9, 0.13]];
-    batch.add(armor, loft(roof, [[1.96,0],[2.08,0.11]]), { tint: TINT.dark });
-    batch.add(armor, loft([[-1.32,-1.05],[1.32,-1.05],[0.93,1.36],[-0.93,1.36]],
-      [[1.09,0],[1.65,0.11],[2.05,0.41]]), { tint:TINT.bone });
-    batch.box(armor, [0.4,0.075,1.6], {pos:[0,2.09,-0.22],tint:TINT.orange});
+    batch.add(armor,loft(brow,[[1.91,0],[2.09,0.05],[2.17,0.19]]),{tint:TINT.bone});
+    batch.add(armor,loft([[-1.27,-3.25],[1.27,-3.25],[0.96,-1.42],[-0.96,-1.42]],
+      [[0.72,0],[1.62,0.1],[2.09,0.3]]),{tint:TINT.slate});
+    batch.box(armor,[1.13,0.075,1.38],{pos:[0,2.19,-3.93],tint:0xd89a36});
+    batch.box(mech,[0.87,0.035,1.09],{pos:[0,2.237,-3.93]});
+    batch.box(armor,[0.8,0.025,1.01],{pos:[0,2.26,-3.93],tint:TINT.steel});
+    for (const x of [-0.69,0.69]) batch.pipe(metal,v3(x,2.18,-4.92),v3(x,2.18,-3.1),0.045);
   }
 
-  /** Canted stabilizers share a spar with the rear engine fairings. */
   private buildTail(batch: PartBatch): void {
-    const { armor, mech, metal, cyan, warm, void: dark } = this.mats;
-    const twin = { mirror: true };
-    batch.add(armor, loft([[1.54,0.15],[2.68,0.51],[3.38,3.04],[3.1,5.24],[1.83,5.6]],
-      [[-0.83,0.18],[-0.31,0],[0.93,0],[1.37,0.3]]), { ...twin, tint: TINT.steel });
-    const fin = (outline: Point2[], halfWidth: number, tint: number) => {
-      batch.add(armor, loft(outline,[[-halfWidth,0.04],[-halfWidth*0.65,0],[halfWidth*0.65,0],[halfWidth,0.04]]),
-        { ...twin, rot:[0,0,1.18], pos:[2.16,1.14,0], tint });
+    const { armor, mech, metal } = this.mats;
+    const twin = {mirror:true};
+    // Keep the canted fins inboard of the swept wings.
+    batch.box(mech,[0.87,0.46,3.02],{...twin,pos:[2.12,0.97,3.65]});
+    batch.beam(metal,v3(1.22,0.8,4.28),v3(2.53,0.95,4.28),0.42,0.7,twin);
+    const fin = (shape:Point2[],halfWidth:number,tint:number) => {
+      batch.add(armor,loft(shape,[[-halfWidth,0.04],[-halfWidth*0.65,0],[halfWidth*0.65,0],[halfWidth,0.04]]),
+        {...twin,rot:[0,0,1.32],pos:[1.97,1.13,0],tint});
     };
-    fin([[0,0.7],[2.94,3.6],[2.94,4.75],[0,4.98]],0.135,TINT.white);
-    fin([[0.24,1.13],[2.21,3.2],[2.21,4.61],[0.24,4.78]],0.146,TINT.dark);
-    fin([[2.31,3.07],[2.92,3.68],[2.92,4.71],[2.31,4.74]],0.151,TINT.orange);
-    fin([[1.66,3.28],[1.94,3.55],[1.94,4.57],[1.66,4.6]],0.162,TINT.white);
-    batch.pipe(metal,v3(2.27,1.4,4.98),v3(3.22,3.7,4.78),0.068,twin);
-    batch.pipe(cyan,v3(2.39,1.7,5.02),v3(3.05,3.28,4.89),0.026,twin);
-    batch.box(dark,[0.76,0.9,0.38],{...twin,pos:[2.52,0.1,5.32]});
-    for (let i=0;i<4;i++) {
-      batch.box(i===3 ? warm : mech,[0.62,0.09,0.05],{...twin,pos:[2.52,-0.19+i*0.18,5.53],tint:TINT.steel});
-    }
+    fin([[0,1.91],[2.78,4.3],[2.78,5.25],[0,5.08]],0.15,TINT.steel);
+    fin([[0.22,2.38],[2.14,4.03],[2.14,5.06],[0.22,4.94]],0.16,TINT.dark);
+    fin([[2.18,3.9],[2.72,4.36],[2.72,5.2],[2.18,5.16]],0.161,0xf3a732);
+    fin([[1.52,3.55],[1.76,3.75],[1.76,4.64],[1.52,4.63]],0.17,TINT.bone);
+    batch.pipe(metal,v3(2,1.22,5.08),v3(2.63,3.75,5.25),0.065,twin);
   }
 
   private buildAftBlock(batch: PartBatch): void {
-    const { armor, mech, metal, void: dark, cyan } = this.mats;
-    const forwardZ: Triple = [Math.PI / 2, 0, 0];
-
-    // Twin engine packs with a recessed jump coil on the centreline.
-    batch.add(mech, loft([[-2.35,3.4],[2.35,3.4],[2.15,5.37],[-2.15,5.37]],
-      [[-1.36,0.16],[-1.03,0],[1.26,0],[1.6,0.16]]), { tint: TINT.dark });
-    for (const y of [-1.29, 1.55]) {
-      batch.box(armor,[1.81,0.18,1.22],{pos:[1.35,y,4.96],mirror:true,tint:TINT.bone});
-      batch.box(cyan,[1.19,0.044,0.06],{pos:[1.35,y,5.58],mirror:true});
-    }
-
-    // Four sculpted thruster bells with nested coils.
-    ENGINE_POSITIONS.forEach(([x, y], i) => {
-      batch.add(mech, new THREE.CylinderGeometry(0.4, 0.46, 0.5, 12), { rot: forwardZ, pos: [x, y, 5.1], tint: TINT.steel });
-      batch.add(
-        metal,
-        latheZ([[0.34, 5.25], [0.42, 5.38], [0.44, 5.55], [0.52, 5.85], [0.585, 6.18], [0.6, ENGINE_EXIT_Z], [0.545, ENGINE_EXIT_Z + 0.02], [0.52, 6.12], [0.42, 5.75], [0.3, 5.5], [0.26, 5.42]], 28),
-        { smooth: true, pos: [x, y, 0], tint: 0x8a8079 }
-      );
-      for (const [r, z] of [[0.48, 5.62], [0.56, 5.94]] as const) {
-        batch.add(armor, new THREE.TorusGeometry(r, 0.04, 6, 20), { pos: [x, y, z], tint: TINT.slate });
-      }
-      // Armored petals wrap the outboard side of each bell.
-      for (let k = 0; k < 6; k++) {
-        const a = (k * TAU) / 6 + 0.26;
-        const quat = new THREE.Quaternion().setFromAxisAngle(v3(0, 0, 1), a - Math.PI / 2);
-        batch.box(armor, [0.26, 0.05, 0.62], { quat, pos: [x + Math.cos(a) * 0.57, y + Math.sin(a) * 0.57, 5.7], tint: k % 2 ? TINT.steel : TINT.bone });
-      }
-      const throat = new THREE.Mesh(new THREE.CircleGeometry(0.31, 24), this.throatMat);
-      throat.position.set(x, y, 5.5);
-      this.hull.add(throat);
-      const coils = new PartBatch();
-      for (const [r, z] of [[0.33, 5.56], [0.43, 5.82], [0.5, 6.08]] as const) {
-        coils.add(this.coilMat, new THREE.TorusGeometry(r, 0.016, 6, 28), { pos: [x, y, z], smooth: true });
-      }
-      coils.build(this.hull);
-
-      const outer = this.plume({ hot: new THREE.Color(0.5, 1.5, 2.3), cool: new THREE.Color(0.08, 0.32, 1.3), tip: 0.3, bulge: 0.28, soft: 1.7, fall: 1.5 }, i);
-      const mid = this.plume({ hot: new THREE.Color(1.1, 2.1, 2.6), cool: new THREE.Color(0.18, 0.75, 1.9), tip: 0.12, soft: 1.3, fall: 1.4 }, i + 11);
-      const core = this.plume({ hot: new THREE.Color(2.5, 2.8, 3), cool: new THREE.Color(0.9, 1.7, 2.5), tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 }, i + 23);
-      for (const p of [outer, mid, core]) {
-        p.mesh.position.set(x, y, p === outer ? ENGINE_EXIT_Z - 0.06 : 5.62);
-        p.setDirection(v3(0, 0, 1));
-      }
-      this.enginePlumes.push({ outer, mid, core, halo: this.glow(0x6fdcff, 1.4, [x, y, ENGINE_EXIT_Z + 0.12]) });
-    });
-
-    // Centreline jump aperture between the paired engines.
-    batch.add(metal, new THREE.TorusGeometry(0.3, 0.07, 8, 24), { pos: [0, AFT_Y, 5.63], smooth: true, tint: TINT.steel });
-    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.25, 20, 12), this.coreMat);
-    lens.position.set(0, AFT_Y, 5.6);
+    const { metal } = this.mats;
+    buildRivetDrive(batch, this.mats, this.coilMat);
+    const throat = new THREE.Mesh(new THREE.CircleGeometry(0.755,40),this.throatMat);
+    throat.position.set(0,AFT_Y,5.96);
+    this.hull.add(throat);
+    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.22,20,12),this.coreMat);
+    lens.position.set(0,AFT_Y,6.04);
     this.hull.add(lens);
-
-    batch.add(metal, new THREE.CylinderGeometry(0.52,0.54,0.46,12), { rot:forwardZ, pos:[0,AFT_Y,5.44] });
-    batch.add(this.ringCoilMat, new THREE.TorusGeometry(0.47,0.045,8,32), {pos:[0,AFT_Y,5.69]});
+    // Radial injection vanes cross the illuminated main throat.
+    for (let k=0;k<16;k++) {
+      const a = TAU*k/16;
+      batch.box(metal,[0.53,0.046,0.12],{pos:[0.485*Math.cos(a),AFT_Y+0.485*Math.sin(a),6.02],rot:[0,0,a+0.19]});
+    }
+    batch.add(metal,new THREE.TorusGeometry(0.31,0.08,7,32),{pos:[0,AFT_Y,6.1]});
+    const outer = this.plume({ hot: new THREE.Color(0.5,1.5,2.3), cool: new THREE.Color(0.08,0.32,1.3), tip:0.3,bulge:0.28,soft:1.7,fall:1.5 },0);
+    const mid = this.plume({ hot: new THREE.Color(1.1,2.1,2.6), cool: new THREE.Color(0.18,0.75,1.9),tip:0.12,soft:1.3,fall:1.4 },11);
+    const core = this.plume({ hot: new THREE.Color(2.5,2.8,3),cool: new THREE.Color(0.9,1.7,2.5),tip:0.25,soft:0.8,fall:1.1,diamonds:6 },23);
+    for (const p of [outer,mid,core]) {
+      p.mesh.position.set(0,AFT_Y,p===outer ? ENGINE_EXIT_Z-0.06 : 6.17);
+      p.setDirection(v3(0,0,1));
+    }
+    this.enginePlumes.push({outer,mid,core,halo:this.glow(0x6fdcff,2.8,[0,AFT_Y,RING_Z])});
     this.driveField.position.set(0, AFT_Y, ENGINE_EXIT_Z + 0.12);
     this.hull.add(this.driveField);
 
@@ -1433,84 +1156,6 @@ export class ShipRenderer {
     rotor.build(this.ringRotor);
   }
 
-  /** Variable-sweep wings. The shoulders sit above the nacelles' full gimbal envelope. */
-  private buildWings(batch: PartBatch): void {
-    const { armor, thermal, mech, metal, cyan, warm } = this.mats;
-    const root: Triple = [4.12, 1.62, -1.38];
-    batch.add(armor, loft([[2.84, -1.98], [4.22, -1.86], [4.53, -1.37], [4.1, -0.78], [2.95, -0.53]],
-      [[0.48, 0.12], [1.13, 0], [1.46, 0.15]]), { mirror: true, tint: TINT.steel });
-    batch.add(mech, new THREE.CylinderGeometry(0.44, 0.51, 0.49, 16),
-      { pos: root, mirror: true, tint: TINT.dark });
-    batch.add(metal, new THREE.CylinderGeometry(0.34, 0.37, 0.05, 16),
-      { pos: [root[0], 1.88, root[2]], mirror: true, tint: TINT.bronze });
-
-    const foil = new PartBatch();
-    const plan: Point2[] = [[-0.28, -0.38], [0.48, -0.81], [7.36, 1.98],
-      [7.36, 3.06], [3.3, 2.12], [0, 0.57]];
-    foil.add(thermal, loft(plan, [[-0.16, 0.18], [-0.04, 0], [0.035, 0]]), { tint: TINT.slate });
-    foil.add(armor, loft(plan, [[0.035, 0.035], [0.115, 0.17]]), { tint: TINT.bone });
-    // Reinforced leading edge, high-visibility tip bands and segmented trailing edge.
-    const stripe = (x: number, width: number, tint: number): void => {
-      const leading = (u: number) => -0.81 + (u - 0.48) * 0.4055;
-      const trailing = (u: number) => 2.12 + (u - 3.3) * 0.2315;
-      foil.add(armor, loft([[x, leading(x) + 0.18], [x + width, leading(x + width) + 0.18],
-        [x + width, trailing(x + width) - 0.17], [x, trailing(x) - 0.17]],
-        [[0.108, 0], [0.123, 0]]), { tint });
-    };
-    stripe(6.18, 0.1, TINT.dark);
-    stripe(5.37, 0.18, TINT.slate);
-    stripe(5.68, 0.34, TINT.steel);
-    stripe(6.39, 0.48, TINT.orange);
-    stripe(6.96, 0.21, TINT.dark);
-    foil.beam(metal, v3(0.51, 0.079, -0.72), v3(7.22, 0.079, 2.0), 0.08, 0.09, { tint: TINT.slate });
-    foil.add(armor, loft([[0.56, -0.46], [3.68, 0.8], [2.06, 0.39], [0.66, 0.17]],
-      [[0.11, 0], [0.15, 0.027]]), { tint: TINT.steel });
-    for (let k = 0; k < 3; k++) {
-      const x = 3.35 + k * 0.92;
-      const z = 2.12 + (x - 3.3) * 0.2315;
-      foil.add(mech, loft([[x, z - 0.37], [x + 0.87, z - 0.17], [x + 0.87, z + 0.18], [x, z - 0.02]],
-        [[0.035, 0], [0.122, 0.035]]), { tint: TINT.slate });
-    }
-    // Swept end plates protect the position lights.
-    foil.add(armor,loft([[0,1.96],[0.65,2.59],[0.65,3.16],[0,3.04]],
-      [[-0.065,0.03],[0,0],[0.065,0.03]]),{pos:[7.32,0,0],rot:[0,0,1.09],tint:TINT.dark});
-    foil.box(cyan,[0.11,0.062,0.52],{pos:[7.62,0.58,2.88]});
-
-    // Spoilers hinge up from the top skin, leaving their amber underside visible from chase.
-    const spoiler = new PartBatch();
-    spoiler.add(armor, loft([[0, 0], [2.7, 0], [2.6, 0.77], [0.22, 0.77]],
-      [[-0.035, 0], [0.035, 0], [0.062, 0.035]]), { tint: TINT.dark });
-    spoiler.box(armor, [2.34, 0.09, 0.14], { pos: [1.39, 0, 0.64], tint: TINT.orange });
-    spoiler.box(warm, [2.05, 0.022, 0.055], { pos: [1.39, -0.045, 0.64] });
-    for (const x of [0.32, 1.36, 2.43]) {
-      spoiler.box(metal, [0.08, 0.06, 0.54], { pos: [x, -0.05, 0.27], tint: TINT.steel });
-      spoiler.pipe(metal, v3(x - 0.12, 0, 0), v3(x + 0.12, 0, 0), 0.07, { tint: TINT.bronze });
-    }
-
-    const wing = new THREE.Group();
-    foil.build(wing);
-    const hinge = new THREE.Group();
-    hinge.position.set(1.94, 0.197, 0.54);
-    hinge.rotation.y = -Math.atan(0.2315);
-    wing.add(hinge);
-    const flap = new THREE.Group();
-    flap.name = 'Airbrake';
-    spoiler.build(flap);
-    hinge.add(flap);
-    for (const side of [1, -1]) {
-      const mount = new THREE.Group();
-      mount.position.set(root[0] * side, root[1], root[2]);
-      mount.scale.x = side;
-      this.hull.add(mount);
-      const pivot = wing.clone();
-      pivot.name = side > 0 ? 'StarboardWing' : 'PortWing';
-      mount.add(pivot);
-      const brake = pivot.getObjectByName('Airbrake') as THREE.Group;
-      this.wings.push({ pivot, brake });
-    }
-  }
-
-  /** Twin nose lamps, the belly floodlight, and their light shafts. */
   private buildSpotlights(): void {
     mountSpotLight(this.noseSpot, NOSE_SPOT, this.hull);
     mountSpotLight(this.bellySpot, BELLY_SPOT, this.hull);
@@ -1634,7 +1279,7 @@ export class ShipRenderer {
 
     // Dark inner body showing through the gaps between three armor shells
     parts.add(mech, shell([[0.24, -0.74], [0.35, -0.6], [0.355, 0.4], [0.27, 0.56], [0.2, 0.56]]), { tint: TINT.dark });
-    parts.add(armor, shell([[0.2, -0.86], [0.27, -0.86], [0.375, -0.62], [0.4, -0.3], [0.34, -0.29]]), { tint: TINT.white });
+    parts.add(armor, shell([[0.2, -0.86], [0.27, -0.86], [0.375, -0.62], [0.4, -0.3], [0.34, -0.29]]), { tint: 0xbb552a });
     parts.add(armor, shell([[0.34, -0.22], [0.41, -0.2], [0.41, 0.2], [0.34, 0.22]]), { tint: TINT.steel });
     parts.add(armor, shell([[0.34, 0.27], [0.4, 0.28], [0.37, 0.46], [0.29, 0.55], [0.25, 0.55]]), { tint: TINT.bone });
     parts.add(metal, shell([[0.34, -0.27], [0.385, -0.27], [0.385, -0.24], [0.34, -0.24]]), { tint: TINT.steel });
@@ -1661,6 +1306,16 @@ export class ShipRenderer {
       parts.add(cyan, new THREE.TorusGeometry(0.13, 0.012, 6, 24), { rot: [0, Math.PI / 2, 0], pos: [s * 0.403, 0, 0] });
     }
 
+    // Bolted axle ends turn with the nacelles. Their index marks make
+    // diagonal thrust settings visible in profile.
+    for (const side of [-1,1]) {
+      const pos: Triple = [side*0.417,0,0];
+      parts.add(armor,new THREE.TorusGeometry(0.193,0.033,6,18),{pos,rot:[0,Math.PI/2,0],tint:0xd89221});
+      for (let i=0;i<8;i++) {
+        const a=TAU*i/8;
+        parts.box(i ? metal : armor,[0.044,0.046,0.053],{pos:[side*0.44,0.192*Math.cos(a),0.192*Math.sin(a)],rot:[a,0,0],tint:i?TINT.steel:TINT.bone});
+      }
+    }
     // Sculpted bell with cooling hoops, armored petals and glowing inner coils
     const lip = SUB_ENGINE_REACH;
     parts.add(
@@ -1706,8 +1361,8 @@ export class ShipRenderer {
     for (const side of [1, -1]) {
       for (const end of [-1, 1]) {
         // Front legs fold aft and rear legs fold forward, so all four stow under the belly.
-        const hinge = v3(side * 1.6, hingeY, end < 0 ? -2.05 : SHIP_CONSTANTS.REAR_AXLE - 0.38);
-        const reach = v3(side * 0.68, reachY, end * 0.38);
+        const hinge = v3(side * 3.04, hingeY, end < 0 ? -4.19 : SHIP_CONSTANTS.REAR_AXLE - 0.38);
+        const reach = v3(side * 0.38, reachY, end * 0.38);
         const fold = end * (Math.PI / 2 + Math.atan2(0.38, -reachY) - 0.03);
 
         const leg = new THREE.Group();
@@ -1718,6 +1373,10 @@ export class ShipRenderer {
         upper.add(mech, new THREE.CylinderGeometry(0.17, 0.17, 0.12, 8), { pos: [0, -1.34, 0], tint: TINT.slate });
         upper.box(armor, [0.2, 0.8, 0.07], { pos: [0, -0.66, end * 0.15], tint: TINT.steel });
         for (const x of [-0.17, 0.17]) upper.pipe(metal, v3(x, -0.1, 0), v3(x, -1.3, 0), 0.03, { tint: TINT.bronze });
+        upper.box(armor,[0.38,0.21,0.38],{pos:[0,-0.95,0],tint:0xd69226});
+        for (const z of [-0.155,0.155]) {
+          upper.pipe(chrome,v3(0,-0.25,z),v3(0,-1.11,z),0.045);
+        }
         upper.build(leg);
 
         // Chrome shock strut: its lower end sits at the ankle whatever the extension.
@@ -1746,7 +1405,7 @@ export class ShipRenderer {
 
         // Bay recess and paired clamshell doors.
         const bayZ = hinge.z - end * 1.0;
-        const bayX = side * 1.86;
+        const bayX = side * 3.22;
         batch.box(dark, [1.36, 0.02, 2.5], { pos: [bayX, BELLY_Y - 0.004, bayZ] });
         for (const z of [-1.27, 1.27]) batch.box(mech, [1.46, 0.07, 0.07], { pos: [bayX, BELLY_Y - 0.01, bayZ + z], tint: TINT.steel });
         const doors: GearLeg['doors'] = [];
@@ -1785,14 +1444,13 @@ export class ShipRenderer {
     const cool = new THREE.Color(0.5, 0.7, 0.95);
     // Quads at bow and stern corners plus amidships roll jets: [position, exhaust directions].
     const blocks: ReadonlyArray<readonly [Triple, ReadonlyArray<Triple>]> = [
-      [[1.17, 0.52, -5.19], [[0, 1, 0]]],
-      [[1.0, -0.7, -5.32], [[0, -1, 0]]],
-      [[1.67, 0.02, -5.14], [[1, 0, 0]]],
-      [[2.75, 0.86, 3.35], [[0, 1, 0]]],
-      [[2.75, -0.8, 3.35], [[0, -1, 0]]],
-      [[3.32, 0.32, 3.55], [[1, 0, 0]]],
-      [[3.86, 0.62, -0.25], [[0, 1, 0]]],
-      [[3.86, -0.62, -0.25], [[0, -1, 0]]],
+      [[3.22, 1.09, -7.62], [[0, 1, 0]]],
+      [[3.22, -1.2, -7.62], [[0, -1, 0]]],
+      [[4.17, 0.14, -7.7], [[1, 0, 0]]],
+      [[2.58, 1.19, 5.22], [[0, 1, 0]]],
+      [[3.22, -1.2, 5.22], [[0, -1, 0]]],
+      [[4.17, 0.12, 5.12], [[1, 0, 0]]],
+      [[4.15, -1.02, -0.25], [[0, -1, 0]]],
     ];
     let seed = 50;
     for (const [pos, dirs] of blocks) {
@@ -1800,15 +1458,14 @@ export class ShipRenderer {
       for (const d of dirs) {
         for (const side of [1, -1]) {
           const exhaust = v3(d[0] * side, d[1], d[2]);
-          const nozzle = v3(pos[0] * side, pos[1], pos[2]).addScaledVector(exhaust, 0.12);
+          const mouth = v3(pos[0] * side, pos[1], pos[2]).addScaledVector(exhaust, 0.12);
           const quat = new THREE.Quaternion().setFromUnitVectors(v3(0, 1, 0), exhaust);
-          const mouth = nozzle.clone().addScaledVector(exhaust, 0.03);
-          batch.add(dark, new THREE.CylinderGeometry(0.09, 0.055, 0.12, 12), { quat, pos: [mouth.x, mouth.y, mouth.z] });
+          batch.add(dark, new THREE.CylinderGeometry(0.09, 0.055, 0.16, 12), { quat, pos: [mouth.x, mouth.y, mouth.z] });
           const plume = this.plume({ hot, cool, tip: 3.4, soft: 1.5, fall: 2.2 }, seed++);
           plume.mesh.position.copy(mouth);
           plume.setDirection(exhaust);
           // Reaction force opposes the exhaust, so torque = r x (-exhaust).
-          this.rcsJets.push({ plume, torque: nozzle.clone().cross(exhaust.clone().negate()).normalize() });
+          this.rcsJets.push({ plume, torque: mouth.clone().cross(exhaust.clone().negate()).normalize() });
         }
       }
     }
@@ -1823,12 +1480,12 @@ export class ShipRenderer {
     };
     // Port red, starboard green, white astern.
     for (const [hex, color, x] of [[0xff2020, new THREE.Color(3, 0.12, 0.1), -4.08], [0x20ff50, new THREE.Color(0.12, 2.6, 0.4), 4.08]] as const) {
-      const pos: Triple = [x, 0.33, -1.0];
-      batch.box(mech, [0.16, 0.14, 0.3], { pos: [x * 0.99, 0.31, -1.0], tint: TINT.dark });
-      bulb(color, [x + Math.sign(x) * 0.09, 0.33, -1.0]);
+      const pos: Triple = [x, 0.83, -7.67];
+      batch.box(mech, [0.16, 0.14, 0.3], { pos: [x, 0.83, -7.67], tint: TINT.dark });
+      bulb(color, [x + Math.sign(x) * 0.13, 0.83, -7.67]);
       this.navGlows.push(this.glow(hex, 0.95, [pos[0] + Math.sign(x) * 0.12, pos[1], pos[2]]));
     }
-    for (const pos of [[3.27, 3.86, 4.65], [-3.27, 3.86, 4.65], [0, -1.36, 2.9]] as const) {
+    for (const pos of [[2.65, 3.82, 5.23], [-2.65, 3.82, 5.23], [0, -1.46, 1.64]] as const) {
       bulb(new THREE.Color(1.1, 1.15, 1.25), pos, 0.045);
       this.strobes.push(this.glow(0xf2f6ff, 1.7, pos));
     }
@@ -1887,8 +1544,9 @@ export class ShipRenderer {
     };
     const up = v3(0, 1, 0);
     for (const side of [1,-1]) {
-      place('registry', 1.92, 0.47, [0.99*side, 1.516, 2.43], up, v3(-side, 0, 0));
-      place('roundel', 0.53, 0.53, [1.04*side, 1.516, 3.83], up, v3(0, 0, -1));
+      place('hazard',1.14,0.14,[3.22*side,1.17,-5.64],up,v3(0,0,-1));
+      place('registry',1.44,0.32,[3.22*side,1.17,-6.28],up,v3(0,0,-1));
+      place('roundel',0.69,0.69,[4.21*side,0.01,-6.87],v3(side,0,0),up);
     }
   }
 
@@ -1905,8 +1563,8 @@ export class ShipRenderer {
       mat.side = THREE.FrontSide;
       this.shockGroup.add(new THREE.Mesh(g, mat));
     };
-    shell([6.5, 2.9, 8.5], 0);
-    shell([7.3, 3.7, 9.6], 1);
+    shell([8.5, 3.15, 10.4], 0);
+    shell([9.5, 4.25, 11.3], 1);
     this.shockGroup.visible = false;
     this.hull.add(this.shockGroup);
   }
@@ -1932,10 +1590,31 @@ export class ShipRenderer {
     batch.beam(armor, foot, elbow, 0.075, 0.13, { ...m, tint: TINT.slate });
     batch.beam(armor, elbow, shoulder, 0.075, 0.13, { ...m, tint: TINT.slate });
     batch.beam(mech, v3(1.02, -0.6, -1.13), v3(1.09, 0.1, -1.15), 0.02, 0.1, { ...m, tint: TINT.steel });
-    batch.beam(armor, elbow, v3(1.5, 0.16, -0.3), 0.05, 0.07, { ...m, tint: TINT.slate });
-    batch.beam(armor, shoulder, v3(0.95, 0.72, 0.1), 0.09, 0.08, { ...m, tint: TINT.slate });
+    const latch = v3(1.5, 0.16, -0.3);
+    const roof = v3(0.95, 0.72, 0.1);
+    const sill = v3(1.35, -0.5, -0.1);
+    batch.beam(armor, elbow, latch, 0.05, 0.07, { ...m, tint: TINT.slate });
+    batch.beam(armor, shoulder, roof, 0.09, 0.08, { ...m, tint: TINT.slate });
+    for (const [a,b] of [[roof,latch],[latch,sill],[sill,foot],[sill,v3(1.2,-0.5,1.25)]]) {
+      batch.beam(armor, a, b, 0.12, 0.15, { ...m, tint: TINT.slate });
+    }
+    batch.box(armor,[0.15,0.17,0.18],{...m,pos:[1.49,0.16,-0.3],tint:TINT.orange});
+    batch.add(metal,new THREE.CylinderGeometry(0.053,0.053,0.18,6),
+      {...m,pos:[1.49,0.16,-0.3],rot:[0,0,Math.PI/2]});
     const header = [v3(0.86, 0.66, -1.08), v3(0.45, 0.7, -1.16), v3(0, 0.715, -1.19), v3(-0.45, 0.7, -1.16), v3(-0.86, 0.66, -1.08)];
     for (let i = 0; i < 4; i++) batch.beam(armor, header[i], header[i + 1], 0.1, 0.1, { tint: TINT.slate });
+
+    // Reinforced corner gussets and captive bolts frame the side consoles.
+    for (const [a,b] of [[foot,elbow],[elbow,shoulder]]) {
+      batch.beam(armor, a.clone().lerp(b,0.12), a.clone().lerp(b,0.36), 0.092,0.15,{...m,tint:0xe39a32});
+      for (const t of [0.09,0.42,0.83]) {
+        const p = a.clone().lerp(b,t);
+        batch.add(metal,new THREE.CylinderGeometry(0.025,0.025,0.042,6),
+          {...m,pos:[p.x,p.y,p.z+0.067],rot:[Math.PI/2,0,0]});
+      }
+    }
+    batch.pipe(metal,v3(0.96,-0.35,-1.01),v3(1.0,0.04,-1.05),0.027,m);
+    batch.pipe(armor,v3(0.96,-0.35,-1.01),v3(0.98,-0.15,-1.03),0.038,{...m,tint:0xe39629});
 
     // Overhead status rail.
     batch.box(mech, [0.8, 0.05, 0.12], { pos: [0, 0.625, -1.1], rot: [0.5, 0, 0], tint: TINT.dark });

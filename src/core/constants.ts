@@ -4,6 +4,8 @@ export const SHIP_CONSTANTS = {
   WHEEL_RADIUS: 0.42,
   /** Rear axle distance aft of the centre of mass (m). */
   REAR_AXLE: 3.33,
+  /** Starboard gimbal centre, shared with the contrail emitter (m). */
+  REAR_NACELLE: [6.68, -0.38, 3.45] as const,
   /** Height from ship center of mass to hull belly when gear retracted (m) */
   HULL_RADIUS: 2.2,
   /** Main forward fusion drive max acceleration (m/s^2) — ~8.7g for fun 40-60s ascents to 2.2 km/s orbit */

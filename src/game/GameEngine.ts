@@ -17,7 +17,7 @@ import type {
 import { GALAXY_WORLDS, getPlanetById, getSystemForPlanet } from '../data/galaxy.ts';
 import { FlightController } from '../physics/flightController.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
-import { ShipRenderer } from '../render/ShipRenderer.ts';
+import { COCKPIT_EYE, ShipRenderer } from '../render/ShipRenderer.ts';
 import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
 import { StationAndNpcRenderer } from '../render/StationAndNpcRenderer.ts';
 import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
@@ -67,10 +67,10 @@ export class GameEngine {
   private rafId = 0;
   private disposed = false;
 
-  // Camera orbit parameters (framed cleanly around the 14m corvette starship)
+  // Chase framing accommodates the full 24 m deployed wingspan.
   private chaseYaw = 0.34;
   private chasePitch = 0.24;
-  private chaseDistance = 28;
+  private chaseDistance = 32;
   private cockpitYaw = 0;
   private cockpitPitch = 0;
   private cockpitTargetYaw = 0;
@@ -482,7 +482,7 @@ export class GameEngine {
     this.titleScreenOpen = false;
     this.chaseYaw = 0.34;
     this.chasePitch = 0.24;
-    this.chaseDistance = 28;
+    this.chaseDistance = 32;
     this.touchControls.setVisible(this.touchControlsEnabled && !this.galaxyMapOpen);
     this.showStatus(
       this.touchControlsEnabled
@@ -714,9 +714,9 @@ export class GameEngine {
 
     if (this.titleScreenOpen) {
       // Gentle cinematic hero orbit around AX-2001 on Launchpad Alpha
-      this.chaseYaw = 0.55 + this.elapsedTime * 0.14;
-      this.chasePitch = 0.19 + Math.sin(this.elapsedTime * 0.32) * 0.06;
-      this.chaseDistance = 24;
+      this.chaseYaw = 2.48 - this.elapsedTime * 0.14;
+      this.chasePitch = 0.29 + Math.sin(this.elapsedTime * 0.32) * 0.06;
+      this.chaseDistance = 29;
     } else if (!this.galaxyMapOpen) {
       if (this.cameraMode === 'CHASE') {
         this.chaseYaw -= orbitDelta.dx * 0.0055;
@@ -789,11 +789,11 @@ export class GameEngine {
       this.cockpitYaw += (this.cockpitTargetYaw - this.cockpitYaw) * lookBlend;
       this.cockpitPitch += (this.cockpitTargetPitch - this.cockpitPitch) * lookBlend;
       this.cameraWorldPos.x =
-        ship.position.x + this.tmpForward.x * 1.9 + this.tmpUp.x * 1.15;
+        ship.position.x + this.tmpForward.x * -COCKPIT_EYE.z + this.tmpUp.x * COCKPIT_EYE.y;
       this.cameraWorldPos.y =
-        ship.position.y + this.tmpForward.y * 1.9 + this.tmpUp.y * 1.15;
+        ship.position.y + this.tmpForward.y * -COCKPIT_EYE.z + this.tmpUp.y * COCKPIT_EYE.y;
       this.cameraWorldPos.z =
-        ship.position.z + this.tmpForward.z * 1.9 + this.tmpUp.z * 1.15;
+        ship.position.z + this.tmpForward.z * -COCKPIT_EYE.z + this.tmpUp.z * COCKPIT_EYE.y;
       this.cockpitMount.position.set(0, 0, 0);
       this.cockpitMount.quaternion.copy(this.tmpQuat);
       this.tmpCockpitEuler.set(this.cockpitPitch, this.cockpitYaw, 0, 'YXZ');
@@ -897,8 +897,6 @@ export class GameEngine {
       this.cameraWorldPos.x = ship.position.x + this.smoothedChaseOffset.x;
       this.cameraWorldPos.y = ship.position.y + this.smoothedChaseOffset.y;
       this.cameraWorldPos.z = ship.position.z + this.smoothedChaseOffset.z;
-      this.cameraInitialized = true;
-
       const compact = THREE.MathUtils.clamp((630 - window.innerHeight) / 240, 0, 1);
       const deckOffset = this.titleScreenOpen ? 0 : Math.max(compact * 0.25, portrait * 0.44);
       const lookDrop = this.landingCamBlend * 3.8 + deckOffset * dist;
@@ -914,8 +912,9 @@ export class GameEngine {
       this.tmpCamQuat.setFromRotationMatrix(this.tmpLookMat);
       this.camera.quaternion.slerp(
         this.tmpCamQuat,
-        Math.min(1, 1 - Math.exp(-18 * dt))
+        this.cameraInitialized ? 1 - Math.exp(-18 * dt) : 1
       );
+      this.cameraInitialized = true;
     }
 
     // Pronounced camera shake for takeoff ground-blast, landing wash/touchdown, reentry & 3s warp charge
