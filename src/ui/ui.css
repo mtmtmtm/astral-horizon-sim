@@ -3469,6 +3469,29 @@
   color: var(--ice);
   font-weight: 700;
 }
+.ah-hangar-manifest {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(130, 185, 220, 0.07);
+  border: 1px solid rgba(140, 195, 230, 0.16);
+}
+.ah-hangar-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ah-hangar-warn-item {
+  font-size: 10px;
+  color: var(--amber);
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(255, 186, 73, 0.12);
+  border: 1px solid rgba(255, 186, 73, 0.35);
+}
 .ah-hangar-spec-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

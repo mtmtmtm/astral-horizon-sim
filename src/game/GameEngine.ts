@@ -4,15 +4,19 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { SoundEngine } from '../audio/SoundEngine.ts';
+import {
+  BLOCK_GRID,
+  cellKey,
+  cloneBlueprint,
+  isWithinBuildBounds,
+  loadSavedBlueprint,
+  placeBlockOnBlueprint,
+  removeBlockFromBlueprint,
+  saveBlueprint,
+  type BlockShipBlueprint,
+} from '../core/blockShip.ts';
 import { GALAXY_CONSTANTS } from '../core/constants.ts';
 import { getQualityProfile, type QualityProfile } from '../core/device.ts';
-import {
-  loadSavedShipConfig,
-  saveShipConfig,
-  SLOT_META,
-  type MechanicalSlotId,
-  type ShipConfig,
-} from '../core/shipConfig.ts';
 import type {
   CameraMode,
   FlightInput,
@@ -25,15 +29,17 @@ import type {
 } from '../core/types.ts';
 import { GALAXY_WORLDS, getPlanetById, getSystemForPlanet } from '../data/galaxy.ts';
 import { FlightController } from '../physics/flightController.ts';
-import { HangarBayRenderer } from '../render/HangarBayRenderer.ts';
+import { HangarBayRenderer, type HangarGhostState } from '../render/HangarBayRenderer.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
-import { COCKPIT_EYE, ShipRenderer } from '../render/ShipRenderer.ts';
+import { ShipRenderer } from '../render/ShipRenderer.ts';
 import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
 import { StationAndNpcRenderer } from '../render/StationAndNpcRenderer.ts';
 import { GalaxyMapUI } from '../ui/GalaxyMapUI.ts';
 import {
+  defaultBuildToolState,
   defaultTestbenchState,
   HangarUI,
+  type HangarBuildToolState,
   type HangarCameraPreset,
   type HangarTestbenchState,
 } from '../ui/HangarUI.ts';
@@ -75,7 +81,21 @@ export class GameEngine {
   private readonly galaxyMap: GalaxyMapUI;
   private readonly hangarUI: HangarUI;
 
-  private activeShipConfig: ShipConfig;
+  private activeBlueprint: BlockShipBlueprint;
+  private draftBlueprint: BlockShipBlueprint;
+  private readonly hangarUndoStack: BlockShipBlueprint[] = [];
+  private hangarTool: HangarBuildToolState = defaultBuildToolState();
+  private hangarPointerNdc: { x: number; y: number } | null = null;
+  private hangarPointerDown: { x: number; y: number; button: number } | null = null;
+  private hangarHoveredHit: {
+    gx: number;
+    gy: number;
+    gz: number;
+    nx: number;
+    ny: number;
+    nz: number;
+    isCommand: boolean;
+  } | null = null;
   private cameraMode: CameraMode = 'CHASE';
   private galaxyMapOpen = false;
   private hangarOpen = false;
@@ -255,15 +275,17 @@ export class GameEngine {
 
     // 4. Simulation & Render Subsystems (PlanetRenderer owns dynamic sun/sky lighting)
     const homeworld = getPlanetById(GALAXY_CONSTANTS.HOMEWORLD_ID);
-    this.activeShipConfig = loadSavedShipConfig();
-    this.flight = new FlightController(homeworld, this.activeShipConfig);
+    this.activeBlueprint = loadSavedBlueprint();
+    this.draftBlueprint = cloneBlueprint(this.activeBlueprint);
+    this.flight = new FlightController(homeworld);
+    this.flight.setBlockBlueprint(this.activeBlueprint);
     this.missionManager = new MissionManager(homeworld);
     this.orbitalDistance = homeworld.radius * 2.35;
 
     this.planetRenderer = new PlanetRenderer(homeworld);
     this.scene.add(this.planetRenderer.group);
 
-    this.shipRenderer = new ShipRenderer(this.activeShipConfig);
+    this.shipRenderer = new ShipRenderer(this.activeBlueprint);
     this.scene.add(this.shipRenderer.group);
     // Mount cockpit in scene space oriented to ship attitude so cockpit freelook turns the pilot's head
     this.cockpitMount.add(this.shipRenderer.cockpitGroup);
@@ -431,16 +453,20 @@ export class GameEngine {
     });
 
     this.hangarUI = new HangarUI(galaxyMapRoot, {
-      onConfigPreview: (config) => {
+      onBlueprintPreview: (blueprint) => {
         this.sound.playUiClick();
-        this.shipRenderer.rebuild(config);
+        this.pushHangarUndo();
+        this.draftBlueprint = cloneBlueprint(blueprint);
+        this.shipRenderer.rebuildFromBlueprint(this.draftBlueprint);
+        this.hangarUI.syncBlueprint(this.draftBlueprint, this.hangarUndoStack.length > 0);
       },
-      onApplyAndClose: (config) => {
+      onApplyAndClose: (blueprint) => {
         this.sound.playUiClick();
-        this.activeShipConfig = { ...config };
-        saveShipConfig(this.activeShipConfig);
-        this.flight.setShipConfig(this.activeShipConfig);
-        this.shipRenderer.rebuild(this.activeShipConfig);
+        this.activeBlueprint = cloneBlueprint(blueprint);
+        this.draftBlueprint = cloneBlueprint(blueprint);
+        saveBlueprint(this.activeBlueprint);
+        this.flight.setBlockBlueprint(this.activeBlueprint);
+        this.shipRenderer.rebuildFromBlueprint(this.activeBlueprint);
         this.closeHangar(true);
       },
       onCancel: () => {
@@ -451,12 +477,14 @@ export class GameEngine {
         this.sound.playUiClick();
         this.applyHangarCameraPreset(preset);
       },
-      onFocusSlot: (slot) => {
-        this.sound.playUiClick();
-        this.focusHangarSlot(slot);
+      onToolStateChange: (state) => {
+        this.hangarTool = state;
       },
       onTestbenchChange: (state) => {
         this.hangarTestbench = state;
+      },
+      onUndo: () => {
+        this.undoHangarEdit();
       },
       onDropTest: () => {
         this.sound.playTouchdown(7.5, 'SOFT TOUCHDOWN');
@@ -466,6 +494,10 @@ export class GameEngine {
 
     window.addEventListener('resize', this.onResize);
     window.addEventListener('orientationchange', this.onResize);
+    window.addEventListener('keydown', this.onHangarKeyDown);
+    canvas.addEventListener('pointermove', this.onHangarPointerMove);
+    canvas.addEventListener('pointerdown', this.onHangarPointerDown);
+    canvas.addEventListener('pointerup', this.onHangarPointerUp);
     canvas.addEventListener('contextmenu', this.onCanvasContextMenu);
     canvas.addEventListener('dblclick', this.onCanvasDoubleClick);
     canvas.addEventListener('webglcontextlost', this.onContextLost, false);
@@ -488,6 +520,10 @@ export class GameEngine {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('orientationchange', this.onResize);
+    window.removeEventListener('keydown', this.onHangarKeyDown);
+    this.canvas.removeEventListener('pointermove', this.onHangarPointerMove);
+    this.canvas.removeEventListener('pointerdown', this.onHangarPointerDown);
+    this.canvas.removeEventListener('pointerup', this.onHangarPointerUp);
     this.canvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
     this.canvas.removeEventListener('dblclick', this.onCanvasDoubleClick);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
@@ -719,6 +755,9 @@ export class GameEngine {
     this.setGalaxyMapOpen(false);
     this.hangarOpen = true;
     this.hangarCycleTime = 0;
+    this.hangarUndoStack.length = 0;
+    this.draftBlueprint = cloneBlueprint(this.activeBlueprint);
+    this.hangarHoveredHit = null;
     this.hangarTestbench = defaultTestbenchState();
     this.applyHangarCameraPreset('overview');
     this.hangarYaw = this.hangarTargetYaw;
@@ -733,15 +772,18 @@ export class GameEngine {
     this.hangarBay.setVisible(true);
     this.scene.background = this.hangarBgColor;
     this.touchControls.setVisible(false);
-    this.hangarUI.setOpen(true, this.activeShipConfig);
+    this.hangarUI.setOpen(true, this.draftBlueprint);
   }
 
   private closeHangar(applied: boolean): void {
     if (!this.hangarOpen) return;
     this.hangarOpen = false;
+    this.hangarHoveredHit = null;
+    this.hangarBay.updateBuildGhost(null);
     this.hangarUI.setOpen(false);
     if (!applied) {
-      this.shipRenderer.rebuild(this.activeShipConfig);
+      this.draftBlueprint = cloneBlueprint(this.activeBlueprint);
+      this.shipRenderer.rebuildFromBlueprint(this.activeBlueprint);
     }
     this.hangarBay.setVisible(false);
     this.planetRenderer.group.visible = true;
@@ -751,22 +793,186 @@ export class GameEngine {
     this.cameraInitialized = false;
     this.touchControls.setVisible(this.touchControlsEnabled && !this.galaxyMapOpen && !this.titleScreenOpen);
     if (applied && !this.titleScreenOpen) {
-      this.showStatus('Shipworks build applied · Bounded specs updated', 3.4);
+      this.showStatus(`Custom ship applied (${this.activeBlueprint.blocks.length} boxes) · Bounded specs updated`, 3.6);
     }
+  }
+
+  private pushHangarUndo(): void {
+    this.hangarUndoStack.push(cloneBlueprint(this.draftBlueprint));
+    if (this.hangarUndoStack.length > 40) this.hangarUndoStack.shift();
+  }
+
+  private undoHangarEdit(): void {
+    const prev = this.hangarUndoStack.pop();
+    if (!prev) return;
+    this.sound.playUiClick();
+    this.draftBlueprint = prev;
+    this.shipRenderer.rebuildFromBlueprint(this.draftBlueprint);
+    this.hangarUI.syncBlueprint(this.draftBlueprint, this.hangarUndoStack.length > 0);
+  }
+
+  private onHangarKeyDown = (e: KeyboardEvent): void => {
+    if (!this.hangarOpen) return;
+    if (e.code === 'KeyR') {
+      e.preventDefault();
+      this.sound.playUiClick();
+      this.hangarUI.rotateSelectedBlock();
+    } else if (e.code === 'KeyX') {
+      e.preventDefault();
+      this.sound.playUiClick();
+      this.hangarUI.toggleMirrorX();
+    } else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
+      e.preventDefault();
+      this.undoHangarEdit();
+    }
+  };
+
+  private onHangarPointerMove = (e: PointerEvent): void => {
+    if (!this.hangarOpen) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this.hangarPointerNdc = {
+      x: ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      y: -((e.clientY - rect.top) / rect.height) * 2 + 1,
+    };
+  };
+
+  private onHangarPointerDown = (e: PointerEvent): void => {
+    if (!this.hangarOpen) return;
+    this.hangarPointerDown = { x: e.clientX, y: e.clientY, button: e.button };
+  };
+
+  private onHangarPointerUp = (e: PointerEvent): void => {
+    if (!this.hangarOpen || !this.hangarPointerDown) return;
+    const down = this.hangarPointerDown;
+    this.hangarPointerDown = null;
+    if (this.hangarCamPreset === 'cockpit') return;
+    // Only treat crisp clicks (< 6px drag) as block snap/remove; longer drags orbit the camera.
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 6) return;
+
+    this.onHangarPointerMove(e);
+    this.updateHangarRaycast();
+    const hit = this.hangarHoveredHit;
+    if (!hit) return;
+
+    const removeAction = down.button === 2 || this.hangarTool.tool === 'delete';
+    if (removeAction) {
+      const next = removeBlockFromBlueprint(this.draftBlueprint, hit.gx, hit.gy, hit.gz, this.hangarTool.mirrorX);
+      if (next) {
+        this.pushHangarUndo();
+        this.draftBlueprint = next;
+        this.shipRenderer.rebuildFromBlueprint(this.draftBlueprint);
+        this.hangarUI.syncBlueprint(this.draftBlueprint, this.hangarUndoStack.length > 0);
+        this.sound.playGearToggle(false);
+      }
+      return;
+    }
+
+    if (down.button === 0) {
+      const tx = hit.gx + hit.nx;
+      const ty = hit.gy + hit.ny;
+      const tz = hit.gz + hit.nz;
+      const next = placeBlockOnBlueprint(
+        this.draftBlueprint,
+        this.hangarTool.selectedBlock,
+        tx,
+        ty,
+        tz,
+        this.hangarTool.rotY,
+        this.hangarTool.mirrorX
+      );
+      if (next) {
+        this.pushHangarUndo();
+        this.draftBlueprint = next;
+        this.shipRenderer.rebuildFromBlueprint(this.draftBlueprint);
+        this.hangarUI.syncBlueprint(this.draftBlueprint, this.hangarUndoStack.length > 0);
+        this.sound.playGearToggle(true);
+      }
+    }
+  };
+
+  private updateHangarRaycast(): void {
+    if (!this.hangarOpen || this.hangarCamPreset === 'cockpit' || !this.hangarPointerNdc) {
+      this.hangarHoveredHit = null;
+      this.hangarBay.updateBuildGhost(null);
+      return;
+    }
+    this.pickNdc.set(this.hangarPointerNdc.x, this.hangarPointerNdc.y);
+    this.raycaster.setFromCamera(this.pickNdc, this.camera);
+    const colliders = this.shipRenderer.getBlockColliders();
+    const hits = this.raycaster.intersectObjects(colliders, false);
+    if (hits.length === 0 || !hits[0].face) {
+      this.hangarHoveredHit = null;
+      this.hangarBay.updateBuildGhost(null);
+      return;
+    }
+
+    const first = hits[0];
+    const face = first.face;
+    if (!face) {
+      this.hangarHoveredHit = null;
+      this.hangarBay.updateBuildGhost(null);
+      return;
+    }
+    const ud = first.object.userData as { gx: number; gy: number; gz: number; isCommand: boolean };
+    const n = face.normal;
+    const nx = Math.round(n.x);
+    const ny = Math.round(n.y);
+    const nz = Math.round(n.z);
+    this.hangarHoveredHit = { gx: ud.gx, gy: ud.gy, gz: ud.gz, nx, ny, nz, isCommand: ud.isCommand };
+
+    const yOff = this.shipRenderer.getVerticalOffset();
+    const toWorld = (gx: number, gy: number, gz: number) =>
+      new THREE.Vector3(gx * BLOCK_GRID, gy * BLOCK_GRID + yOff, gz * BLOCK_GRID);
+
+    if (this.hangarTool.tool === 'delete') {
+      const ghost: HangarGhostState = {
+        mode: 'delete',
+        valid: !ud.isCommand,
+        primaryPos: toWorld(ud.gx, ud.gy, ud.gz),
+        mirrorPos: this.hangarTool.mirrorX && ud.gx !== 0 ? toWorld(-ud.gx, ud.gy, ud.gz) : null,
+        rotYRad: 0,
+      };
+      this.hangarBay.updateBuildGhost(ghost);
+      return;
+    }
+
+    const tx = ud.gx + nx;
+    const ty = ud.gy + ny;
+    const tz = ud.gz + nz;
+    const occupied = new Set(this.draftBlueprint.blocks.map((b) => cellKey(b.x, b.y, b.z)));
+    const valid = isWithinBuildBounds(tx, ty, tz) && !occupied.has(cellKey(tx, ty, tz));
+    const faceCenter = toWorld(ud.gx, ud.gy, ud.gz).add(
+      new THREE.Vector3(nx * BLOCK_GRID * 0.5, ny * BLOCK_GRID * 0.5, nz * BLOCK_GRID * 0.5)
+    );
+    const ghost: HangarGhostState = {
+      mode: 'place',
+      valid,
+      primaryPos: toWorld(tx, ty, tz),
+      mirrorPos:
+        valid && this.hangarTool.mirrorX && tx !== 0 && isWithinBuildBounds(-tx, ty, tz) && !occupied.has(cellKey(-tx, ty, tz))
+          ? toWorld(-tx, ty, tz)
+          : null,
+      rotYRad: (this.hangarTool.rotY * Math.PI) / 2,
+      faceCenter,
+      faceNormal: new THREE.Vector3(nx, ny, nz),
+    };
+    this.hangarBay.updateBuildGhost(ghost);
   }
 
   private applyHangarCameraPreset(preset: HangarCameraPreset): void {
     this.hangarCamPreset = preset;
     const presets: Record<Exclude<HangarCameraPreset, 'cockpit'>, { yaw: number; pitch: number; dist: number; target: [number, number, number] }> = {
-      overview: { yaw: 2.42, pitch: 0.28, dist: 26, target: [0, 0.2, -0.5] },
-      bow: { yaw: 2.65, pitch: 0.2, dist: 20, target: [0, 0.4, -3.2] },
-      chase: { yaw: 0.46, pitch: 0.26, dist: 25, target: [0, 0.5, 1.2] },
-      profile: { yaw: Math.PI * 0.5, pitch: 0.08, dist: 26, target: [0, 0.0, -0.6] },
-      belly: { yaw: 2.2, pitch: -0.55, dist: 23, target: [0, -1.6, -0.4] },
+      overview: { yaw: 2.42, pitch: 0.28, dist: 23, target: [0, 0.2, 0] },
+      bow: { yaw: 2.65, pitch: 0.2, dist: 19, target: [0, 0.3, -2.0] },
+      chase: { yaw: 0.46, pitch: 0.26, dist: 22, target: [0, 0.4, 1.2] },
+      profile: { yaw: Math.PI * 0.5, pitch: 0.08, dist: 23, target: [0, 0.0, 0] },
+      belly: { yaw: 2.2, pitch: -0.55, dist: 20, target: [0, -1.4, 0] },
     };
     if (preset === 'cockpit') {
       this.cockpitYaw = this.cockpitTargetYaw = 0;
       this.cockpitPitch = this.cockpitTargetPitch = 0;
+      this.hangarBay.updateBuildGhost(null);
       return;
     }
     const p = presets[preset];
@@ -774,16 +980,6 @@ export class GameEngine {
     this.hangarTargetPitch = p.pitch;
     this.hangarTargetDistance = p.dist;
     this.hangarTargetFocus.set(...p.target);
-  }
-
-  private focusHangarSlot(slot: MechanicalSlotId): void {
-    this.hangarCamPreset = 'overview';
-    const meta = SLOT_META.find((s) => s.id === slot);
-    if (!meta) return;
-    this.hangarTargetYaw = meta.cameraFocus.yaw;
-    this.hangarTargetPitch = meta.cameraFocus.pitch;
-    this.hangarTargetDistance = meta.cameraFocus.distance;
-    this.hangarTargetFocus.set(...meta.cameraFocus.target);
   }
 
   private handleJumpRequest(planetId: string, autoOrbitFirst: boolean): void {
@@ -955,15 +1151,16 @@ export class GameEngine {
     );
 
     if (this.cameraMode === 'COCKPIT') {
+      const eye = this.shipRenderer.getCockpitEye();
       const lookBlend = 1 - Math.exp(-18 * dt);
       this.cockpitYaw += (this.cockpitTargetYaw - this.cockpitYaw) * lookBlend;
       this.cockpitPitch += (this.cockpitTargetPitch - this.cockpitPitch) * lookBlend;
       this.cameraWorldPos.x =
-        ship.position.x + this.tmpForward.x * -COCKPIT_EYE.z + this.tmpUp.x * COCKPIT_EYE.y;
+        ship.position.x + this.tmpRight.x * eye.x + this.tmpForward.x * -eye.z + this.tmpUp.x * eye.y;
       this.cameraWorldPos.y =
-        ship.position.y + this.tmpForward.y * -COCKPIT_EYE.z + this.tmpUp.y * COCKPIT_EYE.y;
+        ship.position.y + this.tmpRight.y * eye.x + this.tmpForward.y * -eye.z + this.tmpUp.y * eye.y;
       this.cameraWorldPos.z =
-        ship.position.z + this.tmpForward.z * -COCKPIT_EYE.z + this.tmpUp.z * COCKPIT_EYE.y;
+        ship.position.z + this.tmpRight.z * eye.x + this.tmpForward.z * -eye.z + this.tmpUp.z * eye.y;
       this.cockpitMount.position.set(0, 0, 0);
       this.cockpitMount.quaternion.copy(this.tmpQuat);
       this.tmpCockpitEuler.set(this.cockpitPitch, this.cockpitYaw, 0, 'YXZ');
@@ -1334,15 +1531,16 @@ export class GameEngine {
     const isCockpit = this.hangarCamPreset === 'cockpit';
 
     if (isCockpit) {
+      const eye = this.shipRenderer.getCockpitEye();
       this.cockpitTargetYaw = THREE.MathUtils.clamp(this.cockpitTargetYaw - orbitDelta.dx * 0.0055, -2.55, 2.55);
       this.cockpitTargetPitch = THREE.MathUtils.clamp(this.cockpitTargetPitch - orbitDelta.dy * 0.0045, -1.3, 1.42);
       const blend = 1 - Math.exp(-16 * dt);
       this.cockpitYaw += (this.cockpitTargetYaw - this.cockpitYaw) * blend;
       this.cockpitPitch += (this.cockpitTargetPitch - this.cockpitPitch) * blend;
 
-      this.cameraWorldPos.x = COCKPIT_EYE.x;
-      this.cameraWorldPos.y = COCKPIT_EYE.y;
-      this.cameraWorldPos.z = COCKPIT_EYE.z;
+      this.cameraWorldPos.x = eye.x;
+      this.cameraWorldPos.y = eye.y;
+      this.cameraWorldPos.z = eye.z;
       this.cockpitMount.position.set(0, 0, 0);
       this.cockpitMount.quaternion.identity();
       this.tmpCockpitEuler.set(this.cockpitPitch, this.cockpitYaw, 0, 'YXZ');
@@ -1449,6 +1647,9 @@ export class GameEngine {
       this.elapsedTime,
       syntheticJump
     );
+    this.shipRenderer.group.updateMatrixWorld(true);
+    this.camera.updateMatrixWorld(true);
+    this.updateHangarRaycast();
 
     if (this.composer) {
       this.composer.render();

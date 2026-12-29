@@ -1,34 +1,39 @@
 import * as THREE from 'three';
 import {
+  createDefaultBlueprint,
+  sanitizeBlueprint,
+  type BlockShipBlueprint,
+} from '../core/blockShip.ts';
+import { SHIP_CONSTANTS } from '../core/constants.ts';
+import type { CameraMode, JumpState, ShipState, Vec3 } from '../core/types.ts';
+import { assembleBlockShip, type AssembledBlockShip } from './blocks/BlockShipAssembler.ts';
+import { SHIP_SOCKETS } from './modular/sockets.ts';
+import {
   PartBatch,
   v3,
   type HullMaterials,
   type PartOptions,
   type Triple,
 } from './shipParts.ts';
-import { SHIP_CONSTANTS } from '../core/constants.ts';
-import { DEFAULT_SHIP_CONFIG, sanitizeShipConfig, type ShipConfig } from '../core/shipConfig.ts';
-import type { CameraMode, JumpState, ShipState, Vec3 } from '../core/types.ts';
 import {
   BridgeDisplay,
   createCanopyGlareTexture,
   createContactShadowTexture,
-  createDecalTexture,
   createGlowTexture,
   createReflectionEnvironment,
   createSurfaceMaps,
-  DECAL_REGIONS,
   type BridgeDisplayKind,
-  type DecalRegion,
   type SurfaceMaps,
 } from './shipTextures.ts';
-import { assembleModularShip, type AssembledShipRig } from './modular/ShipAssembler.ts';
-import { SHIP_SOCKETS } from './modular/sockets.ts';
 
 const { clamp, lerp, smoothstep } = THREE.MathUtils;
 const TAU = Math.PI * 2;
 
-function disposeTree(root: THREE.Object3D, keepMaterials?: ReadonlySet<THREE.Material>, keepGeometries?: ReadonlySet<THREE.BufferGeometry>): void {
+function disposeTree(
+  root: THREE.Object3D,
+  keepMaterials?: ReadonlySet<THREE.Material>,
+  keepGeometries?: ReadonlySet<THREE.BufferGeometry>
+): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
@@ -357,41 +362,25 @@ const MEMBRANE_FRAGMENT = /* glsl */ `
   }
 `;
 
-// ---------------------------------------------------------------------------
-// Ship layout constants
-// ---------------------------------------------------------------------------
-
-const AFT_Y = SHIP_SOCKETS.AFT_Y;
-const ENGINE_EXIT_Z = SHIP_SOCKETS.ENGINE_EXIT_Z;
-const RING_Z = SHIP_SOCKETS.JUMP_RING_Z;
-const RING_RADIUS = SHIP_SOCKETS.JUMP_RING_RADIUS;
-const SUB_ENGINE_REACH = SHIP_SOCKETS.SUB_ENGINE_REACH;
-const SUB_ENGINE_SCALE = SHIP_SOCKETS.SUB_ENGINE_SCALE;
+const RING_RADIUS = 2.25;
 const SUB_ENGINE_TRIM = 0.14;
 const BELLY_Y = SHIP_SOCKETS.BELLY_Y;
-const HEADLAMP: Triple = SHIP_SOCKETS.HEADLAMP;
 
 const SPOT_COLOR = 0xffe4bd;
 const SPOT_RANGE = 420;
 const SPOT_DECAY = 1.35;
 const SPOT_PENUMBRA = 0.55;
-const NOSE_SPOT = { pos: v3(0, -0.12, -8.4), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 1.65 };
+const NOSE_SPOT = { pos: v3(0, -0.12, -6.5), dir: v3(0, -0.469, -0.883), angle: 0.72, surfacePower: 1.65 };
 const BELLY_SPOT = { pos: v3(0, BELLY_Y - 0.3, -1), dir: v3(0, -0.993, -0.12), angle: 0.95, surfacePower: 0.95 };
 
 export const COCKPIT_EYE = SHIP_SOCKETS.COCKPIT_EYE;
 
 const TINT = {
-  white: 0xffffff,
   steel: 0x9aa6b2,
   slate: 0x66727e,
   dark: 0x3b434c,
   orange: 0xe2672a,
 } as const;
-
-interface RcsJet {
-  plume: Plume;
-  torque: THREE.Vector3;
-}
 
 interface SubEngine {
   pivot: THREE.Group;
@@ -422,15 +411,22 @@ export class ShipRenderer {
   readonly cockpitGroup: THREE.Group;
 
   private readonly hull = new THREE.Group();
-  private readonly modularRoot = new THREE.Group();
+  private readonly blockRoot = new THREE.Group();
   private readonly canopy = new THREE.Group();
+  private readonly colliderRoot = new THREE.Group();
+  private readonly dynamicVfxRoot = new THREE.Group();
+
   private readonly time: THREE.IUniform<number> = { value: 0 };
   private readonly spin: THREE.IUniform<number> = { value: 0 };
   private readonly jumpLevel: THREE.IUniform<number> = { value: 0 };
+  private readonly charge: THREE.IUniform<number> = { value: 0 };
   private readonly mats: HullMaterials;
   private readonly sharedMaterials: Set<THREE.Material>;
   private readonly sharedGeometries: Set<THREE.BufferGeometry>;
   private readonly plumeGeometry: THREE.BufferGeometry;
+  private readonly conductorMat: THREE.ShaderMaterial;
+  private readonly membraneMat: THREE.ShaderMaterial;
+
   private readonly contactShadow = new THREE.Mesh(
     new THREE.PlaneGeometry(22, 22).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({
@@ -441,7 +437,6 @@ export class ShipRenderer {
     })
   );
   private readonly glowTexture = createGlowTexture();
-  private readonly decalTexture = createDecalTexture();
 
   private readonly enginePlumes: Array<{ outer: Plume; mid: Plume; core: Plume; halo: THREE.Sprite }> = [];
   private readonly throatMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
@@ -463,26 +458,18 @@ export class ShipRenderer {
   private subTrim = 0;
   private subRetro = 0;
 
-  private readonly rcsJets: RcsJet[] = [];
-  private readonly ringRotor = new THREE.Group();
-  private readonly ringMembrane: THREE.Mesh;
-  private readonly ringHalo: THREE.Sprite;
+  private readonly jumpFields: Array<{ group: THREE.Group; membrane: THREE.Mesh; halo: THREE.Sprite; rotor: THREE.Group }> = [];
   private readonly coreMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
-  private readonly charge: THREE.IUniform<number> = { value: 0 };
   private readonly ringCoilMat: THREE.MeshStandardMaterial;
   private readonly driveCyan = new THREE.Color(0x5fd8ff);
   private readonly driveViolet = new THREE.Color(0x7a3cff);
 
-  private rig!: AssembledShipRig;
-  private currentConfig: ShipConfig;
-  /** Live oleo suspension spring-damper compression (0..1) */
+  private rig!: AssembledBlockShip;
+  private currentBlueprint: BlockShipBlueprint;
   private gearCompression = 0;
   private gearCompressionVel = 0;
 
-  private readonly driveField = new THREE.Group();
-  private readonly navGlows: THREE.Sprite[] = [];
   private readonly strobes: THREE.Sprite[] = [];
-
   private readonly noseSpot = createSpotLight(NOSE_SPOT.angle);
   private readonly bellySpot = createSpotLight(BELLY_SPOT.angle);
   private readonly spotLensMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
@@ -507,21 +494,32 @@ export class ShipRenderer {
   private readonly tmpQ = new THREE.Quaternion();
   private readonly up = v3(0, 1, 0);
 
-  constructor(initialConfig?: Partial<ShipConfig>) {
-    this.currentConfig = sanitizeShipConfig(initialConfig ?? DEFAULT_SHIP_CONFIG);
+  constructor(initialBlueprint?: Partial<BlockShipBlueprint>) {
+    this.currentBlueprint = sanitizeBlueprint(initialBlueprint ?? createDefaultBlueprint());
     this.group = new THREE.Group();
     this.group.name = 'ShipExterior';
     this.cockpitGroup = new THREE.Group();
     this.cockpitGroup.name = 'ShipCockpit';
     this.cockpitGroup.visible = false;
     this.group.add(this.hull, this.contactShadow);
-    this.hull.add(this.modularRoot, this.canopy);
+    this.hull.add(this.blockRoot, this.canopy, this.colliderRoot, this.dynamicVfxRoot);
 
     this.mats = this.createMaterials();
     this.coilMat = this.mats.cyan.clone();
     this.subCoilMat = this.mats.cyan.clone();
     this.gimbalMat = this.mats.cyan.clone();
     this.ringCoilMat = this.mats.cyan.clone();
+
+    this.conductorMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin, uCharge: this.charge },
+      vertexShader: SURFACE_VERTEX,
+      fragmentShader: RING_FRAGMENT,
+    });
+    this.membraneMat = additiveShader(
+      { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin },
+      SURFACE_VERTEX,
+      MEMBRANE_FRAGMENT
+    );
 
     this.sharedMaterials = new Set<THREE.Material>([
       this.mats.armor,
@@ -541,77 +539,72 @@ export class ShipRenderer {
       this.subThroatMat,
       this.coreMat,
       this.spotLensMat,
+      this.conductorMat,
+      this.membraneMat,
     ]);
 
-    this.plumeGeometry = new THREE.CylinderGeometry(1, 1, 1, 28, 28, true);
+    this.plumeGeometry = new THREE.CylinderGeometry(1, 1, 1, 24, 24, true);
     this.plumeGeometry.translate(0, 0.5, 0);
     this.sharedGeometries = new Set<THREE.BufferGeometry>([this.plumeGeometry]);
 
-    // Persistent VFX, lights, drive field, spotlights & cockpit
-    const membraneMat = additiveShader(
-      { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin },
-      SURFACE_VERTEX,
-      MEMBRANE_FRAGMENT
-    );
-    this.ringMembrane = new THREE.Mesh(new THREE.RingGeometry(0.3, RING_RADIUS, 64, 6), membraneMat);
-    this.driveField.position.set(0, AFT_Y, RING_Z);
-    const conductorMat = new THREE.ShaderMaterial({
-      uniforms: { uTime: this.time, uJump: this.jumpLevel, uSpin: this.spin, uCharge: this.charge },
-      vertexShader: SURFACE_VERTEX,
-      fragmentShader: RING_FRAGMENT,
-    });
-    const conductor = new THREE.Mesh(new THREE.TorusGeometry(RING_RADIUS, 0.055, 10, 96), conductorMat);
-    this.driveField.add(conductor, this.ringRotor, this.ringMembrane);
-    this.hull.add(this.driveField);
-    this.ringHalo = this.glow(0x5fd8ff, 8.6, [0, AFT_Y, RING_Z + 0.2]);
-
-    this.buildPersistentDrivePlumes();
-    this.engineLight.position.set(0, AFT_Y, ENGINE_EXIT_Z + 1.5);
     this.hull.add(this.engineLight, this.subLight);
-    this.buildSpotlights();
+    mountSpotLight(this.noseSpot, NOSE_SPOT, this.hull);
+    mountSpotLight(this.bellySpot, BELLY_SPOT, this.hull);
     this.buildShockwave();
     this.buildCockpit();
 
-    // Assemble the modular 7-part heavy-mecha airframe
-    this.rebuild(this.currentConfig);
+    this.rebuildFromBlueprint(this.currentBlueprint);
   }
 
-  getConfig(): ShipConfig {
-    return { ...this.currentConfig };
+  getBlueprint(): BlockShipBlueprint {
+    return this.currentBlueprint;
   }
 
-  /** Triggers a visible oleo suspension compression jolt on planetary touchdown. */
+  getCockpitEye(): THREE.Vector3 {
+    return this.rig ? this.rig.cockpitEye : COCKPIT_EYE;
+  }
+
+  getVerticalOffset(): number {
+    return this.rig ? this.rig.verticalOffset : 0;
+  }
+
+  /** Returns the invisible 1.6m snap collider boxes for Hangar 3D face-picking. */
+  getBlockColliders(): THREE.Mesh[] {
+    return this.rig ? this.rig.colliders : [];
+  }
+
   triggerTouchdownCompression(impactSpeed: number): void {
     const impulse = clamp(0.28 + impactSpeed / 12, 0.28, 1.0);
     this.gearCompressionVel = Math.max(this.gearCompressionVel, impulse * 6.5);
   }
 
   /**
-   * Hot-swaps the modular ship geometry in-place without recreating lights,
-   * spotlight uniforms, plumes, or cockpit MFDs.
+   * Rebuilds the entire 3D spacecraft from any player-constructed BlockShipBlueprint
+   * in a single frame with zero memory leaks.
    */
-  rebuild(rawConfig: Partial<ShipConfig>): void {
-    this.currentConfig = sanitizeShipConfig(rawConfig);
+  rebuildFromBlueprint(rawBlueprint: Partial<BlockShipBlueprint>): void {
+    this.currentBlueprint = sanitizeBlueprint(rawBlueprint);
 
-    // Clear previous modular geometry cleanly
-    disposeTree(this.modularRoot, this.sharedMaterials, this.sharedGeometries);
+    disposeTree(this.blockRoot, this.sharedMaterials, this.sharedGeometries);
     disposeTree(this.canopy, this.sharedMaterials, this.sharedGeometries);
-    disposeTree(this.ringRotor, this.sharedMaterials, this.sharedGeometries);
-    this.modularRoot.clear();
+    disposeTree(this.dynamicVfxRoot, this.sharedMaterials, this.sharedGeometries);
+    this.blockRoot.clear();
     this.canopy.clear();
-    this.ringRotor.clear();
-    this.subEngines.length = 0;
-    this.rcsJets.length = 0;
-    this.navGlows.length = 0;
-    this.strobes.length = 0;
+    this.colliderRoot.clear();
+    this.dynamicVfxRoot.clear();
 
-    const batch = new PartBatch();
-    this.rig = assembleModularShip(
-      this.currentConfig,
-      this.modularRoot,
+    this.enginePlumes.length = 0;
+    this.subEngines.length = 0;
+    this.jumpFields.length = 0;
+    this.strobes.length = 0;
+    this.spotBeams.length = 0;
+    this.spotHalos.length = 0;
+
+    this.rig = assembleBlockShip(
+      this.currentBlueprint,
+      this.blockRoot,
       this.canopy,
-      this.ringRotor,
-      batch,
+      this.colliderRoot,
       this.mats,
       {
         coilMat: this.coilMat,
@@ -619,28 +612,79 @@ export class ShipRenderer {
         gimbalMat: this.gimbalMat,
         subCoilMat: this.subCoilMat,
         subThroatMat: this.subThroatMat,
+        throatMat: this.throatMat,
+        coreMat: this.coreMat,
+        spotLensMat: this.spotLensMat,
       }
     );
 
-    // Attach sub-engine plumes to the assembled modular pivots
-    let seed = 31;
+    // 1. Attach main fusion drive plumes to every placed Furnace Main Drive block
+    let seed = 0;
+    const nozzles =
+      this.rig.mainNozzles.length > 0
+        ? this.rig.mainNozzles
+        : [{ pos: v3(0, 0, 4.2), dir: v3(0, 0, 1) }];
+
+    for (const n of nozzles) {
+      const outer = this.plume(
+        { hot: new THREE.Color(0.5, 1.5, 2.3), cool: new THREE.Color(0.08, 0.32, 1.3), tip: 0.3, bulge: 0.28, soft: 1.7, fall: 1.5 },
+        seed++,
+        this.dynamicVfxRoot
+      );
+      const mid = this.plume(
+        { hot: new THREE.Color(1.1, 2.1, 2.6), cool: new THREE.Color(0.18, 0.75, 1.9), tip: 0.12, soft: 1.3, fall: 1.4 },
+        seed++,
+        this.dynamicVfxRoot
+      );
+      const core = this.plume(
+        { hot: new THREE.Color(2.5, 2.8, 3), cool: new THREE.Color(0.9, 1.7, 2.5), tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 },
+        seed++,
+        this.dynamicVfxRoot
+      );
+      for (const p of [outer, mid, core]) {
+        p.mesh.position.copy(n.pos);
+        p.setDirection(n.dir);
+      }
+      const halo = this.glow(0x6fdcff, 2.4, [n.pos.x, n.pos.y, n.pos.z + 0.15], this.dynamicVfxRoot);
+      this.enginePlumes.push({ outer, mid, core, halo });
+    }
+    const avgNozzle = nozzles[0].pos;
+    this.engineLight.position.set(avgNozzle.x, avgNozzle.y, avgNozzle.z + 1.5);
+
+    // 2. Attach 360-degree vectoring plumes to every placed Vector Pod block
+    let subSeed = 31;
     const c = this.subColors;
     for (const { pivot, front } of this.rig.subEnginePivots) {
-      const outer = this.plume({ hot: c.outerHot, cool: c.outerCool, tip: 0.35, bulge: 0.2, soft: 1.7, fall: 1.5 }, seed++, pivot);
-      const mid = this.plume({ hot: c.midHot, cool: c.midCool, tip: 0.15, soft: 1.3, fall: 1.4 }, seed++, pivot);
-      const core = this.plume({ hot: new THREE.Color(2.5, 2.8, 3), cool: c.coreCool, tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 }, seed++, pivot);
+      const outer = this.plume({ hot: c.outerHot, cool: c.outerCool, tip: 0.35, bulge: 0.2, soft: 1.7, fall: 1.5 }, subSeed++, pivot);
+      const mid = this.plume({ hot: c.midHot, cool: c.midCool, tip: 0.15, soft: 1.3, fall: 1.4 }, subSeed++, pivot);
+      const core = this.plume({ hot: new THREE.Color(2.5, 2.8, 3), cool: c.coreCool, tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 }, subSeed++, pivot);
       for (const p of [outer, mid, core]) {
-        p.mesh.position.z = p === outer ? SUB_ENGINE_REACH - 0.06 : 0.66;
+        p.mesh.position.z = p === outer ? 1.12 : 0.72;
         p.setDirection(v3(0, 0, 1));
       }
-      const halo = this.glow(0x9fe4ff, 1, [0, 0, SUB_ENGINE_REACH + 0.06], pivot);
+      const halo = this.glow(0x9fe4ff, 1.0, [0, 0, 1.2], pivot);
       this.subEngines.push({ pivot, front, outer, mid, core, halo });
     }
 
-    this.buildRcs(batch);
-    this.buildLamps(batch);
-    batch.build(this.modularRoot);
-    this.buildDecals();
+    // 3. Attach Jump-Drive conductor ring & warp lensing membrane to every Jump Ring block
+    for (const jr of this.rig.jumpRings) {
+      const field = new THREE.Group();
+      field.position.copy(jr.center);
+      const conductor = new THREE.Mesh(new THREE.TorusGeometry(RING_RADIUS, 0.055, 10, 72), this.conductorMat);
+      const membrane = new THREE.Mesh(new THREE.RingGeometry(0.3, RING_RADIUS, 48, 4), this.membraneMat);
+      field.add(conductor, membrane);
+      this.dynamicVfxRoot.add(field);
+      const halo = this.glow(0x5fd8ff, 7.6, [jr.center.x, jr.center.y, jr.center.z + 0.18], this.dynamicVfxRoot);
+      this.jumpFields.push({ group: field, membrane, halo, rotor: jr.rotor });
+    }
+
+    // 4. Attach strobes to placed tail fins
+    for (const pos of this.rig.strobes) {
+      this.strobes.push(this.glow(0xf2f6ff, 1.6, pos, this.dynamicVfxRoot));
+    }
+
+    // 5. Attach volumetric spotlight beams to placed cockpit headlamps
+    this.buildDynamicSpotlightBeams();
   }
 
   update(ship: ShipState, cameraWorldPos: Vec3, cameraMode: CameraMode, elapsedTime: number, jump?: JumpState): void {
@@ -663,7 +707,8 @@ export class ShipRenderer {
     const jumpLevel = this.computeJumpLevel(jump);
     this.time.value = elapsedTime % 1000;
     this.jumpLevel.value = jumpLevel;
-    this.charge.value = !jump || jump.phase === 'IDLE' ? 0 : jump.phase === 'CHARGING' ? clamp(jump.phaseProgress, 0, 1) : jumpLevel;
+    this.charge.value =
+      !jump || jump.phase === 'IDLE' ? 0 : jump.phase === 'CHARGING' ? clamp(jump.phaseProgress, 0, 1) : jumpLevel;
     this.spin.value = (this.spin.value + dt * (0.45 + jumpLevel * 24)) % (TAU * 100);
 
     const throttle = clamp(ship.throttle, 0, 1);
@@ -676,22 +721,16 @@ export class ShipRenderer {
 
     this.updateEngines(throttle, jumpLevel, elapsedTime);
     this.updateSubEngines(ship, sub, elapsedTime, dt);
-    this.updateRcs(ship.rcsThrust, elapsedTime);
 
-    // Spring-damper live touchdown oleo compression!
+    // Live spring-damper touchdown oleo compression
     const restCompression = ship.landed ? 0.18 : 0;
-    const springK = 48;
-    const damperC = 9.5;
-    const accel = (restCompression - this.gearCompression) * springK - this.gearCompressionVel * damperC;
+    const accel = (restCompression - this.gearCompression) * 48 - this.gearCompressionVel * 9.5;
     this.gearCompressionVel += accel * dt;
     this.gearCompression = clamp(this.gearCompression + this.gearCompressionVel * dt, 0, 1);
 
-    this.rig.poseGear({
-      progress: ship.gearProgress,
-      mode: ship.gearMode,
-      wheelAngle: ship.wheelAngle,
-      compression: this.gearCompression,
-    });
+    this.rig.poseGear(ship.gearProgress, ship.gearMode, ship.wheelAngle, this.gearCompression);
+    this.rig.poseWings(ship.wingProgress);
+    this.rig.poseAirbrakes(ship.airbrakeProgress);
 
     this.contactShadow.visible = ship.altitudeAGL < 8 && ship.gearDeployed;
     if (this.contactShadow.visible) {
@@ -707,9 +746,8 @@ export class ShipRenderer {
       shadow.position.copy(normal).multiplyScalar(0.085 - clearance - ship.altitudeAGL);
       shadow.material.opacity = 0.88 * (1 - smoothstep(ship.altitudeAGL, 0, 8));
     }
+
     this.updateShockwave(ship);
-    this.rig.poseWings(ship.wingProgress);
-    this.rig.poseAirbrakes(ship.airbrakeProgress);
     this.updateAmbientSystems(jumpLevel, elapsedTime);
   }
 
@@ -719,13 +757,12 @@ export class ShipRenderer {
     disposeTree(this.cockpitGroup);
     for (const d of this.displays) d.dispose();
     this.glowTexture.dispose();
-    this.decalTexture.dispose();
     this.group.clear();
     this.cockpitGroup.clear();
   }
 
   // -------------------------------------------------------------------------
-  // Per-frame animation
+  // Per-frame updates
   // -------------------------------------------------------------------------
 
   private computeJumpLevel(jump: JumpState | undefined): number {
@@ -740,12 +777,12 @@ export class ShipRenderer {
     this.enginePlumes.forEach((e, i) => {
       const flicker = 0.93 + 0.05 * Math.sin(t * 43 + i * 1.9) + 0.03 * Math.sin(t * 91 + i * 4.1);
       const on = smoothstep(drive, 0.005, 0.12);
-      const len = (1.8 + drive * 8.4) * flicker;
-      e.outer.set(on * (0.1 + drive * 0.2), len, 1.03 + drive * 0.18);
-      e.mid.set(on * (0.14 + drive * 0.26), len * 0.73, 0.75);
-      e.core.set(on * (0.3 + drive * 0.55) * flicker, len * 0.64, 0.43);
+      const len = (1.6 + drive * 7.6) * flicker;
+      e.outer.set(on * (0.1 + drive * 0.2), len, 0.72 + drive * 0.14);
+      e.mid.set(on * (0.14 + drive * 0.26), len * 0.73, 0.52);
+      e.core.set(on * (0.3 + drive * 0.55) * flicker, len * 0.64, 0.3);
       e.halo.material.opacity = 0.05 + drive * 0.16 * flicker;
-      e.halo.scale.setScalar(2.6 + drive * 2.4);
+      e.halo.scale.setScalar(2.1 + drive * 2.0);
     });
     const throat = 0.35 + drive * 1.7;
     this.throatMat.color.setRGB(0.28 * throat, 0.85 * throat, 1.1 * throat);
@@ -773,13 +810,10 @@ export class ShipRenderer {
       const a = angle + (e.front ? this.subTrim : -this.subTrim);
       e.pivot.rotation.x = a;
       const flicker = 0.93 + 0.05 * Math.sin(t * 51 + i * 2.3) + 0.03 * Math.sin(t * 97 + i * 4.7);
-      let length = (0.8 + power * 3.4) * flicker;
-      const aftStop = e.front ? 2.93 : Infinity;
-      const aft = Math.cos(a);
-      if (aft > 0.05) length = Math.min(length, (aftStop - e.pivot.position.z) / (aft * SUB_ENGINE_SCALE) - SUB_ENGINE_REACH);
-      e.outer.set(on * (0.14 + power * 0.26), length, 0.3 + power * 0.05);
-      e.mid.set(on * (0.16 + power * 0.28), length * 0.7, 0.22);
-      e.core.set(on * (0.3 + power * 0.6) * flicker, length * 0.72, 0.13);
+      const length = (0.75 + power * 3.2) * flicker;
+      e.outer.set(on * (0.14 + power * 0.26), length, 0.34 + power * 0.06);
+      e.mid.set(on * (0.16 + power * 0.28), length * 0.7, 0.24);
+      e.core.set(on * (0.3 + power * 0.6) * flicker, length * 0.72, 0.14);
       e.halo.material.opacity = on * (0.05 + power * 0.2) * flicker;
       e.halo.material.color.setRGB(lerp(0.4, 1, retro), lerp(0.85, 0.68, retro), lerp(1, 0.32, retro));
       e.halo.scale.setScalar(1 + power * 1.1);
@@ -787,22 +821,17 @@ export class ShipRenderer {
 
     const lit = smoothstep(power, 0.02, 0.12);
     const throat = 0.1 + lit * (0.55 + power * 1.4);
-    this.subThroatMat.color.setRGB(lerp(0.55, 1.6, retro) * throat, lerp(0.9, 0.85, retro) * throat, lerp(1.15, 0.45, retro) * throat);
+    this.subThroatMat.color.setRGB(
+      lerp(0.55, 1.6, retro) * throat,
+      lerp(0.9, 0.85, retro) * throat,
+      lerp(1.15, 0.45, retro) * throat
+    );
     this.subCoilMat.emissive.setRGB(lerp(0.22, 1, retro), lerp(0.86, 0.56, retro), lerp(1, 0.16, retro));
     this.subCoilMat.emissiveIntensity = 0.25 + lit * (0.65 + power * 0.9);
     this.gimbalMat.emissiveIntensity = 0.86 + 0.18 * Math.sin(t * 2.1) + power * 0.62;
     this.subLight.intensity = power * 11;
     this.subLight.color.setRGB(lerp(0.35, 1, retro), lerp(0.72, 0.55, retro), lerp(1, 0.22, retro));
-    this.subLight.position.set(0, -Math.sin(angle) * 2.6, 0.2 + Math.cos(angle) * 7.4);
-  }
-
-  private updateRcs(command: Vec3, t: number): void {
-    this.rcsJets.forEach((jet, i) => {
-      const drive = jet.torque.x * command.x + jet.torque.y * command.y + jet.torque.z * command.z;
-      const a = smoothstep(drive, 0.1, 0.6);
-      const pulse = 0.78 + 0.22 * Math.sin(t * 74 + i * 2.7);
-      jet.plume.set(a * 0.75 * pulse, 0.7 + a * 1.15 * pulse, 0.075);
-    });
+    this.subLight.position.set(0, -Math.sin(angle) * 2.6, 0.2 + Math.cos(angle) * 6.5);
   }
 
   private updateShockwave(ship: ShipState): void {
@@ -843,31 +872,32 @@ export class ShipRenderer {
     }
     for (const halo of this.spotHalos) {
       halo.visible = on;
-      halo.material.opacity = 0.26 * level;
+      halo.material.opacity = 0.24 * level;
     }
   }
 
   private updateAmbientSystems(jump: number, t: number): void {
-    this.ringRotor.rotation.z = this.spin.value;
-    this.ringMembrane.visible = jump > 0.01;
     const breathe = 0.5 + 0.5 * Math.sin(t * 1.7);
     const surge = jump * (0.9 + 0.1 * Math.sin(t * (14 + jump * 30)));
-    this.ringHalo.material.opacity = 0.03 + breathe * 0.025 + surge * 0.19;
-    this.ringHalo.material.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.9);
-    this.ringHalo.scale.setScalar(6.8 + jump * 8.5);
     this.ringCoilMat.emissive.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.6);
     this.ringCoilMat.emissiveIntensity = 0.52 + surge * 2.4;
     const core = 0.9 + breathe * 0.7 + jump * 1.6;
     this.coreMat.color.setRGB(0.3 * core + jump * 0.6, 0.95 * core, 1.2 * core);
     this.mats.vent.emissiveIntensity = 0.8 + breathe * 0.34 + jump * 0.85;
 
-    this.driveField.visible = this.charge.value > 0.001;
-    this.driveField.scale.setScalar(0.82 + 0.18 * smoothstep(this.charge.value, 0, 0.4));
+    for (const jf of this.jumpFields) {
+      jf.rotor.rotation.z = this.spin.value;
+      jf.membrane.visible = jump > 0.01;
+      jf.group.visible = this.charge.value > 0.001 || jump > 0.005;
+      jf.group.scale.setScalar(0.84 + 0.16 * smoothstep(this.charge.value, 0, 0.4));
+      jf.halo.material.opacity = 0.03 + breathe * 0.025 + surge * 0.19;
+      jf.halo.material.color.copy(this.driveCyan).lerp(this.driveViolet, jump * 0.9);
+      jf.halo.scale.setScalar(6.5 + jump * 8.2);
+    }
 
     const cycle = t % 1.5;
     const strobe = cycle < 0.06 || (cycle > 0.16 && cycle < 0.22) ? 1 : 0;
     for (const s of this.strobes) s.material.opacity = 0.03 + strobe * 0.97;
-    for (const n of this.navGlows) n.material.opacity = 0.62 + 0.18 * Math.sin(t * 2.2);
   }
 
   private updateCockpit(ship: ShipState, throttle: number, vtol: number, jump: number, t: number): void {
@@ -919,7 +949,7 @@ export class ShipRenderer {
   }
 
   // -------------------------------------------------------------------------
-  // Materials & persistent systems
+  // Materials & helper builders
   // -------------------------------------------------------------------------
 
   private createMaterials(): HullMaterials {
@@ -961,13 +991,13 @@ export class ShipRenderer {
     };
   }
 
-  private plume(style: PlumeStyle, seed: number, parent: THREE.Object3D = this.hull): Plume {
+  private plume(style: PlumeStyle, seed: number, parent: THREE.Object3D): Plume {
     const p = new Plume(this.plumeGeometry, style, this.time, seed);
     parent.add(p.mesh);
     return p;
   }
 
-  private glow(color: number, size: number, pos: Triple, parent: THREE.Object3D = this.hull): THREE.Sprite {
+  private glow(color: number, size: number, pos: Triple, parent: THREE.Object3D): THREE.Sprite {
     const s = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.glowTexture,
@@ -983,28 +1013,7 @@ export class ShipRenderer {
     return s;
   }
 
-  private buildPersistentDrivePlumes(): void {
-    const throat = new THREE.Mesh(new THREE.CircleGeometry(0.755, 40), this.throatMat);
-    throat.position.set(0, AFT_Y, 5.96);
-    this.hull.add(throat);
-    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.22, 20, 12), this.coreMat);
-    lens.position.set(0, AFT_Y, 6.04);
-    this.hull.add(lens);
-
-    const outer = this.plume({ hot: new THREE.Color(0.5, 1.5, 2.3), cool: new THREE.Color(0.08, 0.32, 1.3), tip: 0.3, bulge: 0.28, soft: 1.7, fall: 1.5 }, 0);
-    const mid = this.plume({ hot: new THREE.Color(1.1, 2.1, 2.6), cool: new THREE.Color(0.18, 0.75, 1.9), tip: 0.12, soft: 1.3, fall: 1.4 }, 11);
-    const core = this.plume({ hot: new THREE.Color(2.5, 2.8, 3), cool: new THREE.Color(0.9, 1.7, 2.5), tip: 0.25, soft: 0.8, fall: 1.1, diamonds: 6 }, 23);
-    for (const p of [outer, mid, core]) {
-      p.mesh.position.set(0, AFT_Y, p === outer ? ENGINE_EXIT_Z - 0.06 : 6.17);
-      p.setDirection(v3(0, 0, 1));
-    }
-    this.enginePlumes.push({ outer, mid, core, halo: this.glow(0x6fdcff, 2.8, [0, AFT_Y, RING_Z]) });
-  }
-
-  private buildSpotlights(): void {
-    mountSpotLight(this.noseSpot, NOSE_SPOT, this.hull);
-    mountSpotLight(this.bellySpot, BELLY_SPOT, this.hull);
-
+  private buildDynamicSpotlightBeams(): void {
     const beam = (pos: THREE.Vector3, dir: THREE.Vector3, length: number, radius: number, spread: number, strength: number): void => {
       const power = { value: 0 };
       const material = additiveShader(
@@ -1024,129 +1033,17 @@ export class ShipRenderer {
       mesh.frustumCulled = false;
       mesh.position.copy(pos);
       mesh.quaternion.setFromUnitVectors(this.up, dir);
-      this.hull.add(mesh);
+      this.dynamicVfxRoot.add(mesh);
       this.spotBeams.push({ mesh, power, strength });
     };
-    for (const side of [1, -1]) {
-      const dir = v3(side * 0.05, NOSE_SPOT.dir.y, NOSE_SPOT.dir.z).normalize();
-      const lens = v3(HEADLAMP[0] * side, HEADLAMP[1], HEADLAMP[2]).addScaledVector(dir, 0.2);
-      beam(lens, dir, 42, 0.13, 9, 0.095);
-      this.spotHalos.push(this.glow(0xfff0d0, 1.5, [lens.x, lens.y, lens.z]));
-    }
-    beam(v3(0, BELLY_Y - 0.28, -1), BELLY_SPOT.dir, 22, 0.24, 9, 0.055);
-    this.spotHalos.push(this.glow(0xfff0d0, 1.3, [0, BELLY_Y - 0.34, -1]));
-  }
 
-  private buildRcs(batch: PartBatch): void {
-    const { mech, void: dark } = this.mats;
-    const hot = new THREE.Color(1.5, 1.8, 2.1);
-    const cool = new THREE.Color(0.5, 0.7, 0.95);
-    const blocks: ReadonlyArray<readonly [Triple, ReadonlyArray<Triple>]> = [
-      [[3.22, 1.09, -7.62], [[0, 1, 0]]],
-      [[3.22, -1.2, -7.62], [[0, -1, 0]]],
-      [[4.17, 0.14, -7.7], [[1, 0, 0]]],
-      [[2.58, 1.19, 5.22], [[0, 1, 0]]],
-      [[3.22, -1.2, 5.22], [[0, -1, 0]]],
-      [[4.17, 0.12, 5.12], [[1, 0, 0]]],
-      [[4.15, -1.02, -0.25], [[0, -1, 0]]],
-    ];
-    let seed = 50;
-    for (const [pos, dirs] of blocks) {
-      batch.box(mech, [0.22, 0.14, 0.26], { pos, tint: TINT.white, mirror: true });
-      for (const d of dirs) {
-        for (const side of [1, -1]) {
-          const exhaust = v3(d[0] * side, d[1], d[2]);
-          const mouth = v3(pos[0] * side, pos[1], pos[2]).addScaledVector(exhaust, 0.12);
-          const quat = new THREE.Quaternion().setFromUnitVectors(v3(0, 1, 0), exhaust);
-          batch.add(dark, new THREE.CylinderGeometry(0.09, 0.055, 0.16, 12), { quat, pos: [mouth.x, mouth.y, mouth.z] });
-          const plume = this.plume({ hot, cool, tip: 3.4, soft: 1.5, fall: 2.2 }, seed++, this.modularRoot);
-          plume.mesh.position.copy(mouth);
-          plume.setDirection(exhaust);
-          this.rcsJets.push({ plume, torque: mouth.clone().cross(exhaust.clone().negate()).normalize() });
-        }
-      }
-    }
-  }
-
-  private buildLamps(batch: PartBatch): void {
-    const { mech, metal } = this.mats;
-    const bulb = (color: THREE.Color, pos: Triple, r = 0.055): void => {
-      const m = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), new THREE.MeshBasicMaterial({ color }));
-      m.position.set(...pos);
-      this.modularRoot.add(m);
-    };
-    for (const [hex, color, x] of [
-      [0xff2020, new THREE.Color(3, 0.12, 0.1), -4.08],
-      [0x20ff50, new THREE.Color(0.12, 2.6, 0.4), 4.08],
-    ] as const) {
-      const pos: Triple = [x, 0.83, -7.67];
-      batch.box(mech, [0.16, 0.14, 0.3], { pos: [x, 0.83, -7.67], tint: TINT.dark });
-      bulb(color, [x + Math.sign(x) * 0.13, 0.83, -7.67]);
-      this.navGlows.push(this.glow(hex, 0.95, [pos[0] + Math.sign(x) * 0.12, pos[1], pos[2]], this.modularRoot));
-    }
-    for (const pos of [
-      [2.65, 3.82, 5.23],
-      [-2.65, 3.82, 5.23],
-      [0, -1.46, 1.64],
-    ] as const) {
-      bulb(new THREE.Color(1.1, 1.15, 1.25), pos, 0.045);
-      this.strobes.push(this.glow(0xf2f6ff, 1.7, pos, this.modularRoot));
-    }
-
-    const tilt = Math.atan2(-NOSE_SPOT.dir.y, -NOSE_SPOT.dir.z);
-    for (const side of [1, -1]) {
-      const pod = new THREE.Group();
-      pod.position.set(HEADLAMP[0] * side, HEADLAMP[1], HEADLAMP[2]);
-      pod.rotation.x = -tilt;
-      const parts = new PartBatch(2);
-      const forward: PartOptions = { rot: [-Math.PI / 2, 0, 0] };
-      parts.add(this.mats.armor, new THREE.CylinderGeometry(0.22, 0.16, 0.36, 12), { ...forward, tint: TINT.steel });
-      parts.add(metal, new THREE.TorusGeometry(0.19, 0.03, 8, 24), { pos: [0, 0, -0.18], smooth: true, tint: TINT.white });
-      for (const x of [-0.21, 0.21]) parts.box(mech, [0.055, 0.14, 0.24], { pos: [x, 0, 0], tint: TINT.slate });
-      parts.build(pod);
-      const lens = new THREE.Mesh(new THREE.SphereGeometry(0.16, 20, 8, 0, TAU, 0, Math.PI / 2), this.spotLensMat);
-      lens.scale.y = 0.4;
-      lens.rotation.x = -Math.PI / 2;
-      lens.position.z = -0.18;
-      pod.add(lens);
-      this.modularRoot.add(pod);
-    }
-
-    batch.box(metal, [0.76, 0.12, 0.36], { pos: [0, BELLY_Y - 0.22, -1.0], tint: TINT.slate });
-    for (const x of [-0.22, 0.22]) {
-      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.11, 18), this.spotLensMat);
-      lens.rotation.x = Math.PI / 2;
-      lens.position.set(x, BELLY_Y - 0.285, -1.0);
-      this.modularRoot.add(lens);
-    }
-  }
-
-  private buildDecals(): void {
-    const mat = new THREE.MeshStandardMaterial({
-      map: this.decalTexture,
-      transparent: true,
-      roughness: 0.62,
-      metalness: 0.1,
-      depthWrite: false,
-    });
-    const place = (region: DecalRegion, w: number, h: number, pos: Triple, normal: THREE.Vector3, textUp: THREE.Vector3): void => {
-      const [rx, ry, rw, rh] = DECAL_REGIONS[region];
-      const g = new THREE.PlaneGeometry(w, h);
-      const uv = g.getAttribute('uv') as THREE.BufferAttribute;
-      for (let i = 0; i < uv.count; i++) {
-        uv.setXY(i, (rx + uv.getX(i) * rw) / 1024, 1 - (ry + (1 - uv.getY(i)) * rh) / 512);
-      }
-      const mesh = new THREE.Mesh(g, mat);
-      const right = textUp.clone().cross(normal).normalize();
-      mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, normal.clone().cross(right), normal));
-      mesh.position.set(...pos);
-      this.modularRoot.add(mesh);
-    };
-    const up = v3(0, 1, 0);
-    for (const side of [1, -1]) {
-      place('hazard', 1.14, 0.14, [3.22 * side, 1.19, -5.64], up, v3(0, 0, -1));
-      place('registry', 1.44, 0.32, [3.22 * side, 1.19, -6.28], up, v3(0, 0, -1));
-      place('roundel', 0.69, 0.69, [4.21 * side, 0.01, -6.87], v3(side, 0, 0), up);
+    const lamps = this.rig.headlamps.length > 0 ? this.rig.headlamps : [[-0.54, 0, -5], [0.54, 0, -5]] as Triple[];
+    for (const lp of lamps) {
+      const side = lp[0] >= 0 ? 1 : -1;
+      const dir = v3(side * 0.04, NOSE_SPOT.dir.y, NOSE_SPOT.dir.z).normalize();
+      const lens = v3(lp[0], lp[1], lp[2]).addScaledVector(dir, 0.16);
+      beam(lens, dir, 38, 0.11, 8, 0.085);
+      this.spotHalos.push(this.glow(0xfff0d0, 1.3, [lens.x, lens.y, lens.z], this.dynamicVfxRoot));
     }
   }
 
@@ -1198,11 +1095,6 @@ export class ShipRenderer {
       batch.beam(armor, a, b, 0.125, 0.155, { ...m, tint: TINT.slate });
     }
     batch.box(armor, [0.15, 0.17, 0.18], { ...m, pos: [1.49, 0.16, -0.3], tint: TINT.orange });
-    batch.add(metal, new THREE.CylinderGeometry(0.053, 0.053, 0.18, 6), {
-      ...m,
-      pos: [1.49, 0.16, -0.3],
-      rot: [0, 0, Math.PI / 2],
-    });
     const header = [
       v3(0.86, 0.66, -1.08),
       v3(0.45, 0.7, -1.16),
@@ -1211,23 +1103,6 @@ export class ShipRenderer {
       v3(-0.86, 0.66, -1.08),
     ];
     for (let i = 0; i < 4; i++) batch.beam(armor, header[i], header[i + 1], 0.105, 0.105, { tint: TINT.slate });
-
-    for (const [a, b] of [
-      [foot, elbow],
-      [elbow, shoulder],
-    ]) {
-      batch.beam(armor, a.clone().lerp(b, 0.12), a.clone().lerp(b, 0.36), 0.095, 0.155, { ...m, tint: 0xe39a32 });
-      for (const t of [0.09, 0.42, 0.83]) {
-        const p = a.clone().lerp(b, t);
-        batch.add(metal, new THREE.CylinderGeometry(0.026, 0.026, 0.044, 6), {
-          ...m,
-          pos: [p.x, p.y, p.z + 0.067],
-          rot: [Math.PI / 2, 0, 0],
-        });
-      }
-    }
-    batch.pipe(metal, v3(0.96, -0.35, -1.01), v3(1.0, 0.04, -1.05), 0.027, m);
-    batch.pipe(armor, v3(0.96, -0.35, -1.01), v3(0.98, -0.15, -1.03), 0.038, { ...m, tint: 0xe39629 });
 
     batch.box(mech, [0.8, 0.05, 0.12], { pos: [0, 0.625, -1.1], rot: [0.5, 0, 0], tint: TINT.dark });
     for (let i = 0; i < 14; i++) {
@@ -1240,9 +1115,6 @@ export class ShipRenderer {
 
     batch.box(armor, [1.14, 0.22, 0.46], { pos: [0, -0.7, -1.02], tint: TINT.dark });
     batch.box(cyan, [0.84, 0.006, 0.008], { pos: [0, -0.582, -1.19] });
-    for (let i = 0; i < 9; i++) {
-      batch.box(i % 4 === 1 ? warm : metal, [0.035, 0.014, 0.03], { pos: [(i - 4) * 0.07, -0.58, -1.06], tint: TINT.steel });
-    }
 
     const consoles: ReadonlyArray<readonly [side: number, kind: BridgeDisplayKind]> = [
       [-1, 'radar'],
@@ -1257,9 +1129,6 @@ export class ShipRenderer {
       p.box(mech, [0.56, 0.03, 0.09], { pos: [0, 0.185, -0.02], tint: TINT.slate });
       p.box(mech, [0.56, 0.03, 0.09], { pos: [0, -0.185, -0.02], tint: TINT.slate });
       p.box(cyan, [0.44, 0.005, 0.005], { pos: [0, 0.166, 0.012] });
-      for (let i = 0; i < 7; i++) {
-        p.box(i % 3 === 0 ? warm : metal, [0.034, 0.014, 0.014], { pos: [-0.18 + i * 0.06, -0.158, 0.004], tint: TINT.steel });
-      }
       p.build(panel);
       this.addDisplay(panel, kind, 0.4, 0.267, [0, 0.008, 0.004]);
       this.cockpitGroup.add(panel);
@@ -1270,11 +1139,9 @@ export class ShipRenderer {
     repeater.rotation.set(-0.08, -0.55, 0, 'YXZ');
     const housing = new PartBatch(1.1);
     housing.box(mech, [0.235, 0.165, 0.025], { pos: [0, 0, -0.016], tint: TINT.dark });
-    housing.box(cyan, [0.16, 0.003, 0.004], { pos: [0, 0.077, -0.002] });
     housing.build(repeater);
     this.addDisplay(repeater, 'hull', 0.21, 0.14, [0, 0, 0.002]);
     this.cockpitGroup.add(repeater);
-    batch.beam(metal, v3(0.98, -0.14, -1.09), v3(1.1, -0.2, -1.17), 0.03, 0.03, { tint: TINT.steel });
 
     batch.beam(armor, v3(1.05, -0.62, -1.1), v3(1.35, -0.5, -0.1), 0.24, 0.2, { ...m, tint: TINT.dark });
     batch.build(this.cockpitGroup);

@@ -1,13 +1,43 @@
 import * as THREE from 'three';
+import { BLOCK_GRID } from '../core/blockShip.ts';
 import { SHIP_CONSTANTS } from '../core/constants.ts';
 
+export interface HangarGhostState {
+  mode: 'place' | 'delete';
+  valid: boolean;
+  /** World-space position of the primary snapped/hovered box center (in ship space). */
+  primaryPos: THREE.Vector3;
+  /** Optional world-space position of the X-mirrored twin box center. */
+  mirrorPos: THREE.Vector3 | null;
+  /** Y rotation in radians (shows forward arrow direction when placing). */
+  rotYRad: number;
+  /** Optional hovered face center & outward normal (in ship space) for glowing face pad. */
+  faceCenter?: THREE.Vector3;
+  faceNormal?: THREE.Vector3;
+}
+
 /**
- * Dedicated 3D industrial Shipworks Maintenance Bay shown while Hangar mode is active.
- * Positioned in ship-local space so the floor deck sits cleanly at Y = -GEAR_HEIGHT (-3.4 m).
+ * Dedicated 3D industrial Shipworks Maintenance Bay shown while Hangar mode is active,
+ * including live 3D snap-ghost wireframes & face highlight for freeform box construction.
  */
 export class HangarBayRenderer {
   readonly group = new THREE.Group();
   private readonly floorTexture: THREE.CanvasTexture;
+
+  // Live 3D construction ghosts
+  private readonly ghostRoot = new THREE.Group();
+  private readonly primaryFill: THREE.Mesh;
+  private readonly primaryWire: THREE.LineSegments;
+  private readonly primaryArrow: THREE.Mesh;
+  private readonly mirrorWire: THREE.LineSegments;
+  private readonly mirrorFill: THREE.Mesh;
+  private readonly facePad: THREE.Mesh;
+  private readonly primaryFillMat: THREE.MeshBasicMaterial;
+  private readonly primaryWireMat: THREE.LineBasicMaterial;
+  private readonly mirrorFillMat: THREE.MeshBasicMaterial;
+  private readonly mirrorWireMat: THREE.LineBasicMaterial;
+  private readonly facePadMat: THREE.MeshBasicMaterial;
+  private readonly zAxis = new THREE.Vector3(0, 0, 1);
 
   constructor() {
     this.group.name = 'ShipworksHangarBay';
@@ -28,7 +58,7 @@ export class HangarBayRenderer {
     deck.position.y = floorY;
     this.group.add(deck);
 
-    // 2. Dark steel hangar pillars & overhead gantry crane beams (frames the 80t craft)
+    // 2. Dark steel hangar pillars & overhead gantry crane beams
     const darkSteel = new THREE.MeshStandardMaterial({ color: 0x202730, roughness: 0.72, metalness: 0.65 });
     const craneYellow = new THREE.MeshStandardMaterial({ color: 0xd99622, roughness: 0.52, metalness: 0.35 });
     const lightBarMat = new THREE.MeshBasicMaterial({ color: 0xfff0d4 });
@@ -44,23 +74,19 @@ export class HangarBayRenderer {
         pillar.position.set(side * 18.5, floorY + 8, z);
         this.group.add(pillar);
 
-        // Amber safety base collar on each pillar
         const collar = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.4, 1.12), craneYellow);
         collar.position.set(side * 18.5, floorY + 0.7, z);
         this.group.add(collar);
       }
-      // Overhead cross-gantry steel girder
       const beam = new THREE.Mesh(beamGeo, darkSteel);
       beam.position.set(0, floorY + 15.2, z);
       this.group.add(beam);
 
-      // Overhead inspection light strips
       const strip = new THREE.Mesh(new THREE.BoxGeometry(16, 0.14, 0.35), lightBarMat);
       strip.position.set(0, floorY + 14.7, z);
       this.group.add(strip);
     }
 
-    // Longitudinal overhead crane rails + yellow movable gantry bridge crane
     for (const side of [-1, 1]) {
       const rail = new THREE.Mesh(railGeo, darkSteel);
       rail.position.set(side * 17.6, floorY + 13.6, 0);
@@ -73,7 +99,7 @@ export class HangarBayRenderer {
     trolley.position.set(3.4, floorY + 12.6, -2.4);
     this.group.add(trolley);
 
-    // 3. Rear bulkhead industrial bay wall with glowing amber status strip
+    // 3. Rear bulkhead industrial bay wall
     const backWall = new THREE.Mesh(new THREE.BoxGeometry(44, 18, 0.8), darkSteel);
     backWall.position.set(0, floorY + 9, -22);
     this.group.add(backWall);
@@ -81,7 +107,7 @@ export class HangarBayRenderer {
     wallStripe.position.set(0, floorY + 2.6, -21.5);
     this.group.add(wallStripe);
 
-    // 4. Human-scale 1.82m technician silhouette + mobile work cart for dramatic 80t scale!
+    // 4. Human-scale 1.82m technician silhouette + work cart
     const human = new THREE.Group();
     const suitMat = new THREE.MeshStandardMaterial({ color: 0xe69c24, roughness: 0.6, metalness: 0.1 });
     const visorMat = new THREE.MeshStandardMaterial({ color: 0x1a2634, roughness: 0.2, metalness: 0.8 });
@@ -99,7 +125,7 @@ export class HangarBayRenderer {
     cart.position.set(7.4, floorY + 0.48, -7.5);
     this.group.add(cart);
 
-    // 5. Crisp 3-point industrial studio lighting (only active while Hangar is visible)
+    // 5. Crisp 3-point industrial studio lighting
     const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.5);
     keyLight.position.set(16, 18, -14);
     const rimLight = new THREE.DirectionalLight(0x8ec8ff, 2.1);
@@ -108,13 +134,97 @@ export class HangarBayRenderer {
     underFill.position.set(2, -10, 6);
     const hemi = new THREE.HemisphereLight(0xdce8f8, 0x303844, 0.72);
     this.group.add(keyLight, rimLight, underFill, hemi);
+
+    // 6. Live 3D block-snap ghost preview boxes & glowing face highlight
+    const boxGeo = new THREE.BoxGeometry(BLOCK_GRID * 1.02, BLOCK_GRID * 1.02, BLOCK_GRID * 1.02);
+    const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+
+    this.primaryFillMat = new THREE.MeshBasicMaterial({
+      color: 0x4de2ff,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+    });
+    this.primaryWireMat = new THREE.LineBasicMaterial({ color: 0x6ef0ff });
+    this.primaryFill = new THREE.Mesh(boxGeo, this.primaryFillMat);
+    this.primaryWire = new THREE.LineSegments(edgesGeo, this.primaryWireMat);
+
+    // Orientation arrow pointing along local -Z inside the primary ghost box
+    const arrowGeo = new THREE.ConeGeometry(0.24, 0.56, 4);
+    arrowGeo.rotateX(-Math.PI / 2);
+    this.primaryArrow = new THREE.Mesh(
+      arrowGeo,
+      new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.85, depthWrite: false })
+    );
+    this.primaryFill.add(this.primaryArrow);
+
+    this.mirrorFillMat = new THREE.MeshBasicMaterial({
+      color: 0xffba49,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    });
+    this.mirrorWireMat = new THREE.LineBasicMaterial({ color: 0xffba49 });
+    this.mirrorFill = new THREE.Mesh(boxGeo, this.mirrorFillMat);
+    this.mirrorWire = new THREE.LineSegments(edgesGeo, this.mirrorWireMat);
+
+    this.facePadMat = new THREE.MeshBasicMaterial({
+      color: 0x4de2ff,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.facePad = new THREE.Mesh(new THREE.PlaneGeometry(BLOCK_GRID * 0.92, BLOCK_GRID * 0.92), this.facePadMat);
+
+    this.ghostRoot.add(this.primaryFill, this.primaryWire, this.mirrorFill, this.mirrorWire, this.facePad);
+    this.ghostRoot.visible = false;
+    this.group.add(this.ghostRoot);
   }
 
   setVisible(visible: boolean): void {
     this.group.visible = visible;
+    if (!visible) this.ghostRoot.visible = false;
   }
 
-  /** Keep the bay aligned to floating-origin camera offset. */
+  updateBuildGhost(ghost: HangarGhostState | null): void {
+    if (!ghost) {
+      this.ghostRoot.visible = false;
+      return;
+    }
+    this.ghostRoot.visible = true;
+    const isDelete = ghost.mode === 'delete';
+    const primaryColor = isDelete ? 0xff4d6d : ghost.valid ? 0x4de2ff : 0xff5a6e;
+    const mirrorColor = isDelete ? 0xff4d6d : 0xffba49;
+
+    this.primaryFillMat.color.setHex(primaryColor);
+    this.primaryWireMat.color.setHex(primaryColor);
+    this.primaryFill.position.copy(ghost.primaryPos);
+    this.primaryFill.rotation.y = ghost.rotYRad;
+    this.primaryWire.position.copy(ghost.primaryPos);
+    this.primaryWire.rotation.y = ghost.rotYRad;
+    this.primaryArrow.visible = !isDelete && ghost.valid;
+
+    const showMirror = Boolean(ghost.mirrorPos);
+    this.mirrorFill.visible = showMirror;
+    this.mirrorWire.visible = showMirror;
+    if (ghost.mirrorPos) {
+      this.mirrorFillMat.color.setHex(mirrorColor);
+      this.mirrorWireMat.color.setHex(mirrorColor);
+      this.mirrorFill.position.copy(ghost.mirrorPos);
+      this.mirrorWire.position.copy(ghost.mirrorPos);
+    }
+
+    if (ghost.faceCenter && ghost.faceNormal && !isDelete) {
+      this.facePad.visible = true;
+      this.facePadMat.color.setHex(ghost.valid ? 0x4de2ff : 0xff5a6e);
+      this.facePad.position.copy(ghost.faceCenter).addScaledVector(ghost.faceNormal, 0.025);
+      this.facePad.quaternion.setFromUnitVectors(this.zAxis, ghost.faceNormal);
+    } else {
+      this.facePad.visible = false;
+    }
+  }
+
   syncCamera(cameraWorldPos: THREE.Vector3): void {
     this.group.position.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
   }
@@ -141,11 +251,9 @@ function createHangarFloorTexture(): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
-  // Dark concrete & brushed steel deck base
   ctx.fillStyle = '#151a22';
   ctx.fillRect(0, 0, size, size);
 
-  // Grating grid
   ctx.strokeStyle = 'rgba(130, 155, 180, 0.14)';
   ctx.lineWidth = 2;
   const step = 32;
@@ -156,11 +264,9 @@ function createHangarFloorTexture(): THREE.CanvasTexture {
     ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(0, i);
-    ctx.lineTo(size, i);
     ctx.stroke();
   }
 
-  // Painted circular turntable & safety ring around the spacecraft
   const cx = size * 0.5;
   const cy = size * 0.5;
   ctx.strokeStyle = 'rgba(227, 155, 36, 0.72)';
@@ -177,7 +283,6 @@ function createHangarFloorTexture(): THREE.CanvasTexture {
   ctx.arc(cx, cy, size * 0.18, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Centerline & bow-aft alignment ticks
   ctx.strokeStyle = 'rgba(227, 155, 36, 0.48)';
   ctx.lineWidth = 5;
   ctx.beginPath();
@@ -187,7 +292,6 @@ function createHangarFloorTexture(): THREE.CanvasTexture {
   ctx.lineTo(size * 0.82, cy);
   ctx.stroke();
 
-  // Outer bay hazard border
   ctx.strokeStyle = 'rgba(227, 155, 36, 0.55)';
   ctx.lineWidth = 12;
   ctx.strokeRect(48, 48, size - 96, size - 96);

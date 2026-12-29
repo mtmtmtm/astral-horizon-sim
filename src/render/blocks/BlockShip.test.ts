@@ -1,0 +1,146 @@
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import {
+  BLOCK_CATALOG,
+  BLOCK_SHIP_PRESETS,
+  computeBlockShipSpec,
+  createDefaultBlueprint,
+  decodeBlueprintCode,
+  encodeBlueprintCode,
+  placeBlockOnBlueprint,
+  removeBlockFromBlueprint,
+} from '../../core/blockShip.ts';
+import { SHIP_CONSTANTS } from '../../core/constants.ts';
+import { BOUNDED_STAT_LIMITS } from '../../core/shipConfig.ts';
+import { getPlanetById } from '../../data/galaxy.ts';
+import { FlightController } from '../../physics/flightController.ts';
+import { type HullMaterials } from '../shipParts.ts';
+import { assembleBlockShip } from './BlockShipAssembler.ts';
+
+function dummyMaterials(): HullMaterials {
+  const m = new THREE.MeshStandardMaterial();
+  return {
+    armor: m,
+    mech: m,
+    thermal: m,
+    metal: m,
+    chrome: m,
+    void: m,
+    cyan: m,
+    vent: m,
+    warm: m,
+  };
+}
+
+function assembleForTest(bp = createDefaultBlueprint()) {
+  const hull = new THREE.Group();
+  const canopy = new THREE.Group();
+  const colliders = new THREE.Group();
+  const mats = dummyMaterials();
+  const rig = assembleBlockShip(bp, hull, canopy, colliders, mats, {
+    coilMat: mats.cyan,
+    ringCoilMat: mats.cyan,
+    gimbalMat: mats.cyan,
+    subCoilMat: mats.cyan,
+    subThroatMat: new THREE.MeshBasicMaterial(),
+    throatMat: new THREE.MeshBasicMaterial(),
+    coreMat: new THREE.MeshBasicMaterial(),
+    spotLensMat: new THREE.MeshBasicMaterial(),
+  });
+  return { hull, canopy, colliders, rig };
+}
+
+describe('Freeform Block-Grid Spaceship Constructor', () => {
+  it('assembles all 4 starter presets and grounds every gear-equipped preset to -GEAR_HEIGHT', () => {
+    for (const preset of BLOCK_SHIP_PRESETS) {
+      const bp = preset.create();
+      const { hull, rig } = assembleForTest(bp);
+      expect(rig.colliders.length).toBe(bp.blocks.length);
+
+      rig.poseGear(1, 'PADS', 0, 0);
+      rig.poseWings(1);
+      rig.poseAirbrakes(0);
+      hull.updateMatrixWorld(true);
+
+      const box = new THREE.Box3().setFromObject(hull, true);
+      expect(box.min.y).toBeCloseTo(-SHIP_CONSTANTS.GEAR_HEIGHT, 1);
+
+      const spec = computeBlockShipSpec(bp);
+      expect(spec.certified).toBe(true);
+      expect(spec.constants.MAIN_ENGINE_ACCEL).toBeGreaterThanOrEqual(BOUNDED_STAT_LIMITS.MAIN_ENGINE_ACCEL[0]);
+      expect(spec.constants.VTOL_ACCEL).toBeGreaterThanOrEqual(BOUNDED_STAT_LIMITS.VTOL_ACCEL[0]);
+    }
+  });
+
+  it('builds every single block type in BLOCK_CATALOG cleanly', () => {
+    const bp = {
+      version: 2 as const,
+      name: 'Catalog Showcase',
+      finish: 'yard-steel' as const,
+      wear: 0.3,
+      blocks: BLOCK_CATALOG.map((def, i) => ({
+        id: `t-${i}`,
+        type: def.id,
+        x: (i % 5) - 2,
+        y: Math.floor(i / 5),
+        z: 0,
+        rotY: (i % 4) as 0 | 1 | 2 | 3,
+      })),
+    };
+    const { rig } = assembleForTest(bp);
+    expect(rig.colliders.length).toBe(BLOCK_CATALOG.length);
+  });
+
+  it('snaps blocks onto open cells with X-mirror symmetry and updates bounded stats live', () => {
+    const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();
+    const baseSpec = computeBlockShipSpec(core);
+
+    // Snap a mirrored pair of Furnace Main Drives at (±1, 0, 2)
+    const withDrives = placeBlockOnBlueprint(core, 'engine-main', 1, 0, 2, 0, true);
+    expect(withDrives).not.toBeNull();
+    expect(withDrives!.blocks.length).toBe(core.blocks.length + 2);
+    expect(withDrives!.blocks.some((b) => b.x === 1 && b.y === 0 && b.z === 2 && b.type === 'engine-main')).toBe(true);
+    expect(withDrives!.blocks.some((b) => b.x === -1 && b.y === 0 && b.z === 2 && b.type === 'engine-main')).toBe(true);
+
+    // Cannot place onto an already occupied cell
+    expect(placeBlockOnBlueprint(withDrives!, 'hull-cube', 1, 0, 2, 0, false)).toBeNull();
+
+    // Snap mirrored Folding Wings + Airbrake
+    const withWings = placeBlockOnBlueprint(withDrives!, 'wing-sweep', 2, 0, 0, 0, true)!;
+    const withBrake = placeBlockOnBlueprint(withWings, 'airbrake-jaw', 0, 1, 0, 0, true)!;
+    const upgradedSpec = computeBlockShipSpec(withBrake);
+
+    expect(upgradedSpec.constants.MAIN_ENGINE_ACCEL).toBeGreaterThan(baseSpec.constants.MAIN_ENGINE_ACCEL);
+    expect(upgradedSpec.constants.GLIDE_LIFT_MUL).toBeGreaterThan(baseSpec.constants.GLIDE_LIFT_MUL);
+    expect(upgradedSpec.constants.AIRBRAKE_DRAG_MUL).toBeGreaterThan(baseSpec.constants.AIRBRAKE_DRAG_MUL);
+
+    // Verify FlightController consumes the live bounded constants
+    const fc = new FlightController(getPlanetById('aurelia-prime'));
+    fc.setBlockBlueprint(withBrake);
+    expect(fc.getShipState().twr).toBeCloseTo(
+      upgradedSpec.constants.MAIN_ENGINE_ACCEL / getPlanetById('aurelia-prime').surfaceGravity,
+      1
+    );
+  });
+
+  it('removes blocks with mirror symmetry while protecting the sole Command Bridge', () => {
+    const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();
+    // Refuses to delete sole cockpit at (0, 1, -1)
+    expect(removeBlockFromBlueprint(core, 0, 1, -1, true)).toBeNull();
+
+    // Deletes mirrored vector pods at (±1, 0, 0) in one action
+    const afterRemove = removeBlockFromBlueprint(core, 1, 0, 0, true);
+    expect(afterRemove).not.toBeNull();
+    expect(afterRemove!.blocks.length).toBe(core.blocks.length - 2);
+  });
+
+  it('round-trips AH2 block blueprint share codes accurately', () => {
+    const bp = BLOCK_SHIP_PRESETS[1].create();
+    const code = encodeBlueprintCode(bp);
+    expect(code.startsWith('AH2-')).toBe(true);
+    const decoded = decodeBlueprintCode(code);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.finish).toBe(bp.finish);
+    expect(decoded!.blocks.length).toBe(bp.blocks.length);
+  });
+});

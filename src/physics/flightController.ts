@@ -7,6 +7,11 @@ import {
   type ShipConfig,
   type ShipSpec,
 } from '../core/shipConfig.ts';
+import {
+  computeBlockShipSpec,
+  type BlockShipBlueprint,
+  type BlockShipSpec,
+} from '../core/blockShip.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type {
   FlightInput, JumpState, LandingStage, LandingTargetState, ManeuverNodeState, NpcShipState, OrbitElements, OrbitPathSample, OrbitStage,
@@ -813,6 +818,19 @@ export class FlightController {
     this.shipSpec = computeShipSpec(config);
     this.refreshTelemetry();
     return this.shipSpec;
+  }
+
+  setBlockBlueprint(blueprint: Partial<BlockShipBlueprint>): BlockShipSpec {
+    const blockSpec = computeBlockShipSpec(blueprint);
+    this.shipSpec = {
+      ...this.shipSpec,
+      constants: blockSpec.constants,
+      dryMassTons: blockSpec.dryMassTons,
+      ratios: blockSpec.ratios,
+      certified: blockSpec.certified,
+    };
+    this.refreshTelemetry();
+    return blockSpec;
   }
 
   getPlanet(): PlanetDef { return this.planet; }

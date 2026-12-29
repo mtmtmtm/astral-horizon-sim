@@ -1,18 +1,28 @@
 import {
-  computeShipSpec,
-  DEFAULT_SHIP_CONFIG,
-  encodeShipCode,
-  FINISH_CATALOG,
-  PART_CATALOG,
-  SLOT_META,
-  type FinishId,
-  type MechanicalSlotId,
-  type PartDefinition,
-  type ShipConfig,
-} from '../core/shipConfig.ts';
+  BLOCK_CATALOG,
+  BLOCK_CATEGORIES,
+  BLOCK_SHIP_PRESETS,
+  BUILD_BOUNDS,
+  cloneBlueprint,
+  computeBlockShipSpec,
+  createDefaultBlueprint,
+  encodeBlueprintCode,
+  type BlockCategory,
+  type BlockShipBlueprint,
+  type BlockTypeId,
+} from '../core/blockShip.ts';
+import { FINISH_CATALOG, type FinishId } from '../core/shipConfig.ts';
 import { button, el, setData, setPressed, setText } from './dom.ts';
 
 export type HangarCameraPreset = 'overview' | 'bow' | 'chase' | 'profile' | 'belly' | 'cockpit';
+export type HangarToolMode = 'place' | 'delete';
+
+export interface HangarBuildToolState {
+  tool: HangarToolMode;
+  selectedBlock: BlockTypeId;
+  rotY: 0 | 1 | 2 | 3;
+  mirrorX: boolean;
+}
 
 export interface HangarTestbenchState {
   wings: number;
@@ -28,21 +38,22 @@ export interface HangarTestbenchState {
 }
 
 export interface HangarCallbacks {
-  onConfigPreview: (config: ShipConfig) => void;
-  onApplyAndClose: (config: ShipConfig) => void;
+  onBlueprintPreview: (blueprint: BlockShipBlueprint) => void;
+  onApplyAndClose: (blueprint: BlockShipBlueprint) => void;
   onCancel: () => void;
   onSelectCameraPreset: (preset: HangarCameraPreset) => void;
-  onFocusSlot: (slot: MechanicalSlotId) => void;
+  onToolStateChange: (state: HangarBuildToolState) => void;
   onTestbenchChange: (state: HangarTestbenchState) => void;
+  onUndo: () => void;
   onDropTest: () => void;
 }
 
-type ActiveTab = MechanicalSlotId | 'finish';
+type ActivePaletteTab = BlockCategory | 'presets' | 'finish';
 
 export function defaultTestbenchState(): HangarTestbenchState {
   return {
     wings: 1,
-    airbrakes: 0.35,
+    airbrakes: 0.25,
     gear: 1,
     gearMode: 'PADS',
     gimbalDeg: 90,
@@ -54,38 +65,54 @@ export function defaultTestbenchState(): HangarTestbenchState {
   };
 }
 
+export function defaultBuildToolState(): HangarBuildToolState {
+  return {
+    tool: 'place',
+    selectedBlock: 'hull-cube',
+    rotY: 0,
+    mirrorX: true,
+  };
+}
+
 /**
- * In-game 3D Shipworks Hangar UI.
- * Transparent center viewport allows free 3D orbiting & zooming; docked panels
- * provide modular slot selection, 4 live industrial finishes + wear, bounded flight
- * spec telemetry, share codes, and an interactive articulation testbench.
+ * Freeform 3D Box-Snapping Shipworks Hangar UI.
+ * Left panel: block catalog + curated presets + 4 industrial finishes & wear.
+ * Top bar: Place / Delete tools, Rotate 90°, X-Mirror toggle, Undo, camera presets, Apply & Fly.
+ * Right panel: live Bounded Flight Specs, block counts, warnings, and share code.
+ * Bottom bar: live articulation testbench driving the real ShipRenderer.
  */
 export class HangarUI {
   readonly root: HTMLElement;
   private readonly callbacks: HangarCallbacks;
 
   private open = false;
-  private activeTab: ActiveTab = 'spine';
-  private draftConfig: ShipConfig = { ...DEFAULT_SHIP_CONFIG };
+  private activeTab: ActivePaletteTab = 'hull';
+  private draftBlueprint: BlockShipBlueprint = createDefaultBlueprint();
+  private toolState: HangarBuildToolState = defaultBuildToolState();
   private testbench: HangarTestbenchState = defaultTestbenchState();
 
-  private readonly tabButtons = new Map<ActiveTab, HTMLButtonElement>();
+  private readonly tabButtons = new Map<ActivePaletteTab, HTMLButtonElement>();
   private readonly cameraButtons = new Map<HangarCameraPreset, HTMLButtonElement>();
+  private placeBtn!: HTMLButtonElement;
+  private deleteBtn!: HTMLButtonElement;
+  private rotateBtn!: HTMLButtonElement;
+  private mirrorBtn!: HTMLButtonElement;
+  private undoBtn!: HTMLButtonElement;
+
   private cardsTitle!: HTMLElement;
   private cardsSubtitle!: HTMLElement;
   private cardsGrid!: HTMLElement;
 
-  // Spec bars
+  // Right spec telemetry
   private specCertified!: HTMLElement;
+  private specBlocks!: HTMLElement;
   private specMass!: HTMLElement;
-  private specCode!: HTMLElement;
+  private specManifest!: HTMLElement;
+  private specWarnings!: HTMLElement;
   private copyBtn!: HTMLButtonElement;
-  private readonly specBars: Record<
-    string,
-    { fill: HTMLElement; value: HTMLElement }
-  > = {};
+  private readonly specBars: Record<string, { fill: HTMLElement; value: HTMLElement }> = {};
 
-  // Testbench inputs (synced when Cycle All runs)
+  // Bottom testbench controls
   private wingSlider!: HTMLInputElement;
   private brakeSlider!: HTMLInputElement;
   private gearSlider!: HTMLInputElement;
@@ -109,6 +136,7 @@ export class HangarUI {
     this.buildLeftPanel();
     this.buildRightPanel();
     this.buildBottomTestbench();
+    this.syncToolButtons();
     this.renderCards();
     this.renderSpecs();
   }
@@ -117,24 +145,48 @@ export class HangarUI {
     return this.open;
   }
 
-  setOpen(open: boolean, config?: ShipConfig): void {
+  setOpen(open: boolean, blueprint?: BlockShipBlueprint): void {
     this.open = open;
     this.root.hidden = !open;
-    if (open && config) {
-      this.draftConfig = { ...config };
+    if (open && blueprint) {
+      this.draftBlueprint = cloneBlueprint(blueprint);
       this.testbench = defaultTestbenchState();
+      this.toolState = { ...this.toolState, tool: 'place' };
+      this.syncToolButtons();
       this.syncTestbenchDom();
       this.renderCards();
       this.renderSpecs();
+      this.callbacks.onToolStateChange({ ...this.toolState });
       this.callbacks.onTestbenchChange({ ...this.testbench });
     }
   }
 
-  getTestbenchState(): HangarTestbenchState {
-    return { ...this.testbench };
+  /** Called by GameEngine after a 3D click-to-snap placement, deletion, or undo. */
+  syncBlueprint(blueprint: BlockShipBlueprint, canUndo: boolean): void {
+    this.draftBlueprint = cloneBlueprint(blueprint);
+    this.undoBtn.disabled = !canUndo;
+    this.renderSpecs();
+    if (this.activeTab === 'finish' || this.activeTab === 'presets') {
+      this.renderCards();
+    }
   }
 
-  /** Syncs slider readouts while Cycle All animation is running. */
+  getToolState(): HangarBuildToolState {
+    return { ...this.toolState };
+  }
+
+  rotateSelectedBlock(): void {
+    this.toolState.rotY = (((this.toolState.rotY + 1) % 4) as 0 | 1 | 2 | 3);
+    this.syncToolButtons();
+    this.callbacks.onToolStateChange({ ...this.toolState });
+  }
+
+  toggleMirrorX(): void {
+    this.toolState.mirrorX = !this.toolState.mirrorX;
+    this.syncToolButtons();
+    this.callbacks.onToolStateChange({ ...this.toolState });
+  }
+
   syncAnimatedTestbench(wings: number, airbrakes: number, gear: number, gimbalDeg: number): void {
     if (!this.open || !this.testbench.cycleAll) return;
     this.wingSlider.value = String(Math.round(wings * 100));
@@ -158,15 +210,38 @@ export class HangarUI {
   private buildTopBar(): void {
     const bar = el('header', 'ah-hangar-top ah-hangar-panel ah-panel', this.root);
     const brand = el('div', 'ah-hangar-brand', bar);
-    el('span', 'ah-hangar-kicker', brand, 'MODULAR ASSEMBLY BAY · SLICE 1');
+    el('span', 'ah-hangar-kicker', brand, 'FREEFORM BOX CONSTRUCTOR · CLICK ANY FACE TO SNAP');
     el('strong', 'ah-hangar-title', brand, 'ASTRAL SHIPWORKS');
+
+    // Freeform build tools right in the top bar
+    const tools = el('div', 'ah-hangar-cams', bar);
+    this.placeBtn = button('ah-btn ah-btn--sm', tools, 'SNAP BOX', 'Left-click any face to connect a block', () => {
+      this.toolState.tool = 'place';
+      this.syncToolButtons();
+      this.callbacks.onToolStateChange({ ...this.toolState });
+    });
+    this.deleteBtn = button('ah-btn ah-btn--sm', tools, 'DELETE', 'Click a block to remove it (or right-click anytime)', () => {
+      this.toolState.tool = 'delete';
+      this.syncToolButtons();
+      this.callbacks.onToolStateChange({ ...this.toolState });
+    });
+    this.rotateBtn = button('ah-btn ah-btn--sm', tools, 'ROT 0° [R]', 'Rotate block 90 degrees [R]', () => {
+      this.rotateSelectedBlock();
+    });
+    this.mirrorBtn = button('ah-btn ah-btn--sm', tools, 'MIRROR X [X]', 'Mirror left/right symmetry [X]', () => {
+      this.toggleMirrorX();
+    });
+    this.undoBtn = button('ah-btn ah-btn--sm', tools, 'UNDO', 'Undo last placement or removal [Ctrl+Z]', () => {
+      this.callbacks.onUndo();
+    });
+    this.undoBtn.disabled = true;
 
     const camGroup = el('div', 'ah-hangar-cams', bar);
     const cams: ReadonlyArray<[HangarCameraPreset, string]> = [
       ['overview', 'OVERVIEW'],
       ['bow', 'BOW'],
       ['chase', 'CHASE'],
-      ['profile', 'PROFILE'],
+      ['profile', 'SIDE'],
       ['belly', 'BELLY'],
       ['cockpit', 'COCKPIT'],
     ];
@@ -180,19 +255,24 @@ export class HangarUI {
     }
 
     const actions = el('div', 'ah-hangar-actions', bar);
-    button('ah-btn ah-btn--sm', actions, 'CANCEL', 'Discard changes and return', () => this.callbacks.onCancel());
-    button('ah-btn ah-btn--primary ah-btn--sm', actions, 'APPLY & RETURN', 'Apply build and return to pad', () =>
-      this.callbacks.onApplyAndClose({ ...this.draftConfig })
+    button('ah-btn ah-btn--sm', actions, 'CANCEL', 'Discard edits and return', () => this.callbacks.onCancel());
+    button('ah-btn ah-btn--primary ah-btn--sm', actions, 'APPLY & FLY', 'Save custom block ship and fly it now', () =>
+      this.callbacks.onApplyAndClose(cloneBlueprint(this.draftBlueprint))
     );
   }
 
   private buildLeftPanel(): void {
     const panel = el('aside', 'ah-hangar-left ah-hangar-panel ah-panel', this.root);
     const tabs = el('div', 'ah-hangar-tabs', panel);
-    for (const slot of SLOT_META) {
-      const b = button('ah-hangar-tab', tabs, slot.shortLabel, slot.label, () => this.selectTab(slot.id));
-      this.tabButtons.set(slot.id, b);
+    for (const cat of BLOCK_CATEGORIES) {
+      const b = button('ah-hangar-tab', tabs, cat.label, `${cat.label} blocks`, () => this.selectTab(cat.id));
+      this.tabButtons.set(cat.id, b);
     }
+    const presetBtn = button('ah-hangar-tab ah-hangar-tab--accent', tabs, 'PRESETS', 'Starter block ships', () =>
+      this.selectTab('presets')
+    );
+    this.tabButtons.set('presets', presetBtn);
+
     const finishBtn = button('ah-hangar-tab ah-hangar-tab--accent', tabs, 'FINISH', 'Armor finish & weathering', () =>
       this.selectTab('finish')
     );
@@ -210,7 +290,7 @@ export class HangarUI {
     const panel = el('aside', 'ah-hangar-right ah-hangar-panel ah-panel', this.root);
     const head = el('div', 'ah-hangar-spec-head', panel);
     el('span', 'ah-label', head, 'BOUNDED FLIGHT SPECS');
-    this.specCertified = el('span', 'ah-badge', head, 'AUTOPILOT CERTIFIED');
+    this.specCertified = el('span', 'ah-badge', head, 'CERTIFIED');
     setData(this.specCertified, 'tone', 'ready');
 
     const rows: ReadonlyArray<[string, string]> = [
@@ -234,33 +314,36 @@ export class HangarUI {
     }
 
     const meta = el('div', 'ah-hangar-meta', panel);
+    const blkRow = el('div', 'ah-row', meta);
+    el('span', 'ah-label', blkRow, 'BLOCKS');
+    this.specBlocks = el('span', 'ah-value', blkRow, '—');
+
     const massRow = el('div', 'ah-row', meta);
     el('span', 'ah-label', massRow, 'DRY MASS');
     this.specMass = el('span', 'ah-value', massRow, '—');
 
-    const codeRow = el('div', 'ah-row', meta);
-    el('span', 'ah-label', codeRow, 'BUILD CODE');
-    this.specCode = el('span', 'ah-value ah-hangar-code', codeRow, 'AH1-0000-5');
+    this.specManifest = el('div', 'ah-hangar-manifest', panel);
+    this.specWarnings = el('div', 'ah-hangar-warnings', panel);
 
     const footer = el('div', 'ah-hangar-spec-actions', panel);
-    this.copyBtn = button('ah-btn ah-btn--sm', footer, 'COPY CODE', 'Copy build share code', () => {
-      const code = encodeShipCode(this.draftConfig);
+    this.copyBtn = button('ah-btn ah-btn--sm', footer, 'COPY CODE', 'Copy blueprint share code', () => {
+      const code = encodeBlueprintCode(this.draftBlueprint);
       navigator.clipboard?.writeText(code).catch(() => {});
       setText(this.copyBtn, 'COPIED');
       window.setTimeout(() => setText(this.copyBtn, 'COPY CODE'), 1400);
     });
-    button('ah-btn ah-btn--sm', footer, 'RESET BUILD', 'Restore default factory build', () => {
-      this.draftConfig = { ...DEFAULT_SHIP_CONFIG };
-      this.renderCards();
+    button('ah-btn ah-btn--sm', footer, 'SCRATCH CORE', 'Clear to minimal core frame to build from zero', () => {
+      const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();
+      this.draftBlueprint = core;
       this.renderSpecs();
-      this.callbacks.onConfigPreview({ ...this.draftConfig });
+      this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));
     });
 
     el(
       'p',
       'ah-hangar-note',
       panel,
-      'Stats apply live to both manual flight and all autopilot modes within safe certified envelopes. Drag center viewport to inspect.'
+      'Left-click any face to snap a box · Right-click any block to remove · Drag viewport to orbit · R rotate · X mirror.'
     );
   }
 
@@ -300,7 +383,7 @@ export class HangarUI {
     this.wingSlider = w.input;
     this.wingVal = w.readout;
 
-    const b = makeSlider('BRAKES [I]', 0, 100, 35, (n) => {
+    const b = makeSlider('BRAKES [I]', 0, 100, 25, (n) => {
       this.testbench.airbrakes = n / 100;
       setText(this.brakeVal, `${n}%`);
     });
@@ -327,7 +410,7 @@ export class HangarUI {
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
-    this.burnBtn = button('ah-btn ah-btn--sm', toggles, 'BURN TEST', 'Fire main fusion drive & sub-engines', () => {
+    this.burnBtn = button('ah-btn ah-btn--sm', toggles, 'BURN', 'Fire all placed Furnace Main Drives & Vector Pods', () => {
       this.testbench.burnPreview = !this.testbench.burnPreview;
       if (this.testbench.burnPreview) this.testbench.retroPreview = false;
       this.syncTestbenchDom();
@@ -342,22 +425,22 @@ export class HangarUI {
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
-    this.jumpBtn = button('ah-btn ah-btn--sm', toggles, 'JUMP RING', 'Charge concentric jump drive ring', () => {
+    this.jumpBtn = button('ah-btn ah-btn--sm', toggles, 'JUMP', 'Charge placed Jump Stator Rings', () => {
       this.testbench.jumpPreview = !this.testbench.jumpPreview;
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
-    this.lightBtn = button('ah-btn ah-btn--sm', toggles, 'LIGHTS', 'Toggle twin hull spotlights', () => {
+    this.lightBtn = button('ah-btn ah-btn--sm', toggles, 'LIGHTS', 'Toggle bridge spotlights', () => {
       this.testbench.spotlightOn = !this.testbench.spotlightOn;
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
-    this.cycleBtn = button('ah-btn ah-btn--sm', toggles, 'CYCLE ALL', 'Animate all hydraulic mechanisms', () => {
+    this.cycleBtn = button('ah-btn ah-btn--sm', toggles, 'CYCLE', 'Animate all moving parts', () => {
       this.testbench.cycleAll = !this.testbench.cycleAll;
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
-    button('ah-btn ah-btn--sm', toggles, 'DROP TEST', 'Test live oleo suspension compression', () => {
+    button('ah-btn ah-btn--sm', toggles, 'DROP', 'Test live oleo suspension compression', () => {
       this.testbench.gear = 1;
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
@@ -371,20 +454,24 @@ export class HangarUI {
   // State & rendering
   // -------------------------------------------------------------------------
 
-  private selectTab(tab: ActiveTab): void {
+  private selectTab(tab: ActivePaletteTab): void {
     this.activeTab = tab;
     this.updateTabActiveState();
     this.renderCards();
-    if (tab !== 'finish') {
-      for (const btn of this.cameraButtons.values()) setPressed(btn, false);
-      this.callbacks.onFocusSlot(tab);
-    }
   }
 
   private updateTabActiveState(): void {
     for (const [id, btn] of this.tabButtons) {
       setPressed(btn, id === this.activeTab);
     }
+  }
+
+  private syncToolButtons(): void {
+    setPressed(this.placeBtn, this.toolState.tool === 'place');
+    setPressed(this.deleteBtn, this.toolState.tool === 'delete');
+    setText(this.rotateBtn, `ROT ${this.toolState.rotY * 90}° [R]`);
+    setPressed(this.mirrorBtn, this.toolState.mirrorX);
+    setText(this.mirrorBtn, this.toolState.mirrorX ? 'MIRROR: ON [X]' : 'MIRROR: OFF [X]');
   }
 
   private syncTestbenchDom(): void {
@@ -408,17 +495,40 @@ export class HangarUI {
 
   private renderCards(): void {
     this.cardsGrid.replaceChildren();
-    if (this.activeTab === 'finish') {
-      setText(this.cardsTitle, 'Industrial Armor Finish & Weathering');
-      setText(this.cardsSubtitle, '4 live PBR palettes + grime/soot wear slider');
-      for (const fin of FINISH_CATALOG) {
-        const selected = this.draftConfig.finish === fin.id;
+
+    if (this.activeTab === 'presets') {
+      setText(this.cardsTitle, 'Curated Block Blueprints');
+      setText(this.cardsSubtitle, 'Load any starter craft and freely modify or expand it');
+      for (const preset of BLOCK_SHIP_PRESETS) {
         const card = document.createElement('button');
         card.type = 'button';
         card.className = 'ah-hangar-card';
-        card.dataset.selected = String(selected);
-        card.addEventListener('click', () => this.selectFinish(fin.id));
+        card.dataset.selected = String(this.draftBlueprint.name === preset.name);
+        card.addEventListener('click', () => {
+          this.draftBlueprint = preset.create();
+          this.renderCards();
+          this.renderSpecs();
+          this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));
+        });
+        const top = el('div', 'ah-hangar-card-top', card);
+        el('span', 'ah-hangar-card-code', top, 'BLUEPRINT');
+        el('span', 'ah-hangar-card-pill', top, `${preset.create().blocks.length} BOXES`);
+        el('strong', 'ah-hangar-card-name', card, preset.name);
+        el('span', 'ah-hangar-card-tag', card, preset.tagline);
+        this.cardsGrid.append(card);
+      }
+      return;
+    }
 
+    if (this.activeTab === 'finish') {
+      setText(this.cardsTitle, 'Industrial Armor Finish');
+      setText(this.cardsSubtitle, 'Applies live across every placed block');
+      for (const fin of FINISH_CATALOG) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'ah-hangar-card';
+        card.dataset.selected = String(this.draftBlueprint.finish === fin.id);
+        card.addEventListener('click', () => this.selectFinish(fin.id));
         const top = el('div', 'ah-hangar-card-top', card);
         el('span', 'ah-hangar-card-code', top, fin.code);
         const sw = el('span', 'ah-hangar-swatches', top);
@@ -431,85 +541,69 @@ export class HangarUI {
         this.cardsGrid.append(card);
       }
 
-      // Live weathering / grime slider
       const wearWrap = el('div', 'ah-hangar-wear', this.cardsGrid);
       const wearTop = el('div', 'ah-hangar-slider-top', wearWrap);
       el('span', 'ah-label', wearTop, 'WEATHERING & SOOT WEAR');
-      const wearOut = el('span', 'ah-value', wearTop, `${Math.round(this.draftConfig.wear * 100)}%`);
+      const wearOut = el('span', 'ah-value', wearTop, `${Math.round(this.draftBlueprint.wear * 100)}%`);
       const wearInput = document.createElement('input');
       wearInput.type = 'range';
       wearInput.min = '0';
       wearInput.max = '100';
-      wearInput.value = String(Math.round(this.draftConfig.wear * 100));
+      wearInput.value = String(Math.round(this.draftBlueprint.wear * 100));
       wearInput.addEventListener('input', () => {
         const n = Number(wearInput.value);
-        this.draftConfig.wear = n / 100;
+        this.draftBlueprint.wear = n / 100;
         setText(wearOut, `${n}%`);
-        this.renderSpecs();
-        this.callbacks.onConfigPreview({ ...this.draftConfig });
+        this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));
       });
       wearWrap.append(wearInput);
       return;
     }
 
-    const slot = this.activeTab;
-    const meta = SLOT_META.find((s) => s.id === slot)!;
-    setText(this.cardsTitle, meta.label);
-    setText(this.cardsSubtitle, 'Slot A Gold Standard live · Slots B–D unlock in Phase 2');
+    const cat = this.activeTab;
+    const catMeta = BLOCK_CATEGORIES.find((c) => c.id === cat)!;
+    setText(this.cardsTitle, `${catMeta.label} Modules`);
+    setText(this.cardsSubtitle, 'Select a block, then click any face on your ship to connect');
 
-    const parts = PART_CATALOG[slot];
-    const currentId = this.draftConfig[slot];
-    for (const part of parts) {
-      const selected = part.available && currentId === part.id;
+    const blocks = BLOCK_CATALOG.filter((b) => b.category === cat);
+    for (const def of blocks) {
+      const selected = this.toolState.tool === 'place' && this.toolState.selectedBlock === def.id;
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'ah-hangar-card';
       card.dataset.selected = String(selected);
-      card.dataset.locked = String(!part.available);
-      card.disabled = !part.available;
-      if (part.available) {
-        card.addEventListener('click', () => this.selectPart(slot, part));
-      }
+      card.addEventListener('click', () => {
+        this.toolState.tool = 'place';
+        this.toolState.selectedBlock = def.id;
+        this.syncToolButtons();
+        this.renderCards();
+        this.callbacks.onToolStateChange({ ...this.toolState });
+      });
 
       const top = el('div', 'ah-hangar-card-top', card);
-      el('span', 'ah-hangar-card-code', top, part.code);
-      const badge = el(
-        'span',
-        'ah-hangar-card-pill',
-        top,
-        selected ? 'INSTALLED' : part.available ? 'READY' : 'PHASE 2'
-      );
-      badge.dataset.state = selected ? 'installed' : part.available ? 'ready' : 'locked';
-
-      el('strong', 'ah-hangar-card-name', card, part.name);
-      el('span', 'ah-hangar-card-tag', card, part.tagline);
-      el('span', 'ah-hangar-card-stats', card, formatPartStatSummary(part));
+      el('span', 'ah-hangar-card-code', top, def.code);
+      const chip = el('span', 'ah-hangar-swatch', top);
+      chip.style.background = def.swatch;
+      el('strong', 'ah-hangar-card-name', card, def.name);
+      el('span', 'ah-hangar-card-tag', card, def.tagline);
+      el('span', 'ah-hangar-card-stats', card, `${def.massTons.toFixed(1)} t`);
       this.cardsGrid.append(card);
     }
   }
 
-  private selectPart(slot: MechanicalSlotId, part: PartDefinition): void {
-    this.draftConfig = { ...this.draftConfig, [slot]: part.id };
-    this.renderCards();
-    this.renderSpecs();
-    this.callbacks.onConfigPreview({ ...this.draftConfig });
-  }
-
   private selectFinish(finish: FinishId): void {
-    this.draftConfig = { ...this.draftConfig, finish };
+    this.draftBlueprint.finish = finish;
     this.renderCards();
-    this.renderSpecs();
-    this.callbacks.onConfigPreview({ ...this.draftConfig });
+    this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));
   }
 
   private renderSpecs(): void {
-    const spec = computeShipSpec(this.draftConfig);
+    const spec = computeBlockShipSpec(this.draftBlueprint);
     const c = spec.constants;
 
     const setBar = (key: string, ratio: number, text: string): void => {
       const entry = this.specBars[key];
       if (!entry) return;
-      // Map ratio [0.7..1.35] smoothly into 20%..100% bar fill
       const pct = Math.max(12, Math.min(100, ((ratio - 0.65) / 0.7) * 100));
       entry.fill.style.width = `${pct.toFixed(1)}%`;
       setText(entry.value, text);
@@ -520,7 +614,7 @@ export class HangarUI {
     setBar('glideLift', spec.ratios.glideLift, `${Math.round(c.GLIDE_LIFT_MUL * 100)}%`);
     setBar('airbrakeDrag', spec.ratios.airbrakeDrag, `${Math.round(c.AIRBRAKE_DRAG_MUL * 100)}%`);
     setBar('agility', spec.ratios.agility, `${c.RCS_ANGULAR_ACCEL.toFixed(2)} rad/s²`);
-    const dvKmS = (1 / c.FUEL_BURN_RATE) * c.MAIN_ENGINE_ACCEL / 1000;
+    const dvKmS = ((1 / c.FUEL_BURN_RATE) * c.MAIN_ENGINE_ACCEL) / 1000;
     setBar('fuelEfficiency', spec.ratios.fuelEfficiency, `${dvKmS.toFixed(1)} km/s ΔV`);
     setBar(
       'gearTolerance',
@@ -528,28 +622,19 @@ export class HangarUI {
       `${c.SAFE_LANDING_SPEED.toFixed(1)} m/s · ${c.SAFE_LANDING_SLOPE_DEG.toFixed(0)}°`
     );
 
+    setText(this.specBlocks, `${spec.blockCount} / ${BUILD_BOUNDS.maxBlocks}`);
     setText(this.specMass, `${spec.dryMassTons.toFixed(1)} t`);
-    setText(this.specCode, encodeShipCode(this.draftConfig));
-    setText(this.specCertified, spec.certified ? 'AUTOPILOT CERTIFIED' : 'CUSTOM ENVELOPE');
+    setText(this.specCertified, spec.certified ? 'CERTIFIED' : 'ADVISORY');
     setData(this.specCertified, 'tone', spec.certified ? 'ready' : 'warn');
-  }
-}
 
-function formatPartStatSummary(part: PartDefinition): string {
-  const s = part.stats;
-  const tags: string[] = [`${s.massTons.toFixed(1)}t`];
-  const pct = (v: number | undefined, name: string): void => {
-    if (!v) return;
-    const sign = v > 0 ? '+' : '';
-    tags.push(`${sign}${Math.round(v * 100)}% ${name}`);
-  };
-  pct(s.mainAccelDelta, 'Main');
-  pct(s.vtolAccelDelta, 'VTOL');
-  pct(s.glideLiftDelta, 'Lift');
-  pct(s.airbrakeDragDelta, 'Brake');
-  pct(s.rcsAccelDelta, 'RCS');
-  pct(s.fuelBurnDelta, 'Burn');
-  if (s.safeLandingSpeedBonus) tags.push(`+${s.safeLandingSpeedBonus.toFixed(1)}m/s Gear`);
-  if (s.safeLandingSlopeBonus) tags.push(`+${s.safeLandingSlopeBonus.toFixed(0)}° Slope`);
-  return tags.join(' · ');
+    setText(
+      this.specManifest,
+      `Drives ${spec.counts.mainEngines} · Pods ${spec.counts.vtolPods} · Wings ${spec.counts.wings} · Brakes ${spec.counts.airbrakes} · Gear ${spec.counts.gearPods}`
+    );
+
+    this.specWarnings.replaceChildren();
+    for (const w of spec.warnings) {
+      el('div', 'ah-hangar-warn-item', this.specWarnings, `▲ ${w}`);
+    }
+  }
 }
