@@ -10,10 +10,10 @@ export type MechanicalSlotId =
   | 'gear';
 
 export type FinishId =
+  | 'argama-pearl'
   | 'yard-steel'
   | 'hazard-ochre'
-  | 'burnt-gunmetal'
-  | 'expedition-ceramic';
+  | 'burnt-gunmetal';
 
 export interface PartStatModifiers {
   /** Additive multiplier delta around 1.0 (e.g. +0.06 = +6%) */
@@ -494,6 +494,20 @@ export const PART_CATALOG: Readonly<Record<MechanicalSlotId, readonly PartDefini
 
 export const FINISH_CATALOG: readonly FinishDefinition[] = [
   {
+    id: 'argama-pearl',
+    code: 'FN-00',
+    name: 'Argama Pearl',
+    tagline: 'Aerospace pearl white · naval slate decks · mecha crimson & gold',
+    primary: 0xf2f6fc,
+    secondary: 0x526176,
+    frame: 0x252e3c,
+    accent: 0xd6342a,
+    steel: 0xc2cedd,
+    copper: 0xe88b26,
+    thermal: 0x364152,
+    swatches: ['#f2f6fc', '#d6342a', '#526176'],
+  },
+  {
     id: 'yard-steel',
     code: 'FN-01',
     name: 'Yard Titanium',
@@ -534,20 +548,6 @@ export const FINISH_CATALOG: readonly FinishDefinition[] = [
     copper: 0xc8743c,
     thermal: 0x2f343a,
     swatches: ['#56606b', '#c95a24', '#1b2026'],
-  },
-  {
-    id: 'expedition-ceramic',
-    code: 'FN-04',
-    name: 'Expedition Ceramic',
-    tagline: 'Ceramic bone dorsal · scorched belly · rescue orange',
-    primary: 0xdcd7cb,
-    secondary: 0x7c858f,
-    frame: 0x2c333c,
-    accent: 0xe26224,
-    steel: 0xa2adb8,
-    copper: 0xb67240,
-    thermal: 0x3d4149,
-    swatches: ['#dcd7cb', '#e26224', '#2c333c'],
   },
 ];
 

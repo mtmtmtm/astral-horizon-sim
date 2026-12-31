@@ -979,12 +979,12 @@ export class ShipRenderer {
     thermal.emissiveMap = thermal.map;
     thermal.emissiveIntensity = 0;
     return {
-      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.9, 1.15),
-      mech: surface(createSurfaceMaps('mech', 512, 23), 1.05, 1.0, 0xd4dae2),
+      armor: surface(createSurfaceMaps('armor', 1024, 11), 0.82, 0.55, 0xf8fbff),
+      mech: surface(createSurfaceMaps('mech', 512, 23), 0.96, 0.92, 0xd8e0ea),
       thermal,
-      metal: solid(0xaeb5bf, 0.86, 0.36, 1.08),
-      chrome: solid(0xdde4ec, 0.94, 0.24, 0.96),
-      void: solid(0x0a0c0f, 0.3, 0.85, 0.15),
+      metal: solid(0xb6c0cc, 0.82, 0.34, 1.05),
+      chrome: solid(0xe4ebf4, 0.92, 0.22, 0.98),
+      void: solid(0x0b0f16, 0.25, 0.85, 0.15),
       cyan: lamp(0x38dcff, 1.25),
       vent: lamp(0x22cfff, 1.5),
       warm: lamp(0xffb765, 1.22),

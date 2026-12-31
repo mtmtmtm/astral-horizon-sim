@@ -6,7 +6,6 @@ import {
   chamferBox,
   clevisYoke,
   ensureWhiteVertexColors,
-  gussetPlate,
   HydraulicRam,
   iBeam,
   louverBank,
@@ -29,6 +28,7 @@ const G = BLOCK_GRID; // 1.6 m
 const HALF = G * 0.5; // 0.8 m
 const UP = v3(0, 1, 0);
 const Z_AXIS = v3(0, 0, 1);
+const UV_SCALE = 0.52;
 
 export interface BlockBuildContext {
   mats: HullMaterials;
@@ -66,7 +66,7 @@ export interface BuiltBlockResult {
   headlampLocalPositions?: Triple[];
 }
 
-/** Builds a single heavy-mecha modular block centered at local (0,0,0). */
+/** Builds a single sculpted aerospace mecha modular block centered at local (0,0,0). */
 export function buildBlockInstance(
   type: BlockTypeId,
   ctx: BlockBuildContext,
@@ -81,6 +81,10 @@ export function buildBlockInstance(
       return buildHullCubeBlock(ctx);
     case 'hull-wedge':
       return buildHullWedgeBlock(ctx);
+    case 'hull-lance':
+      return buildHullLanceBlock(ctx, mirrorX);
+    case 'hull-collar':
+      return buildHullCollarBlock(ctx, mirrorX);
     case 'hull-truss':
       return buildHullTrussBlock(ctx);
     case 'fuel-tank':
@@ -104,41 +108,152 @@ export function buildBlockInstance(
   }
 }
 
+/** Extrudes a 2D YZ side profile into a solid prism along X. */
+function prismAlongX(profileYZ: ReadonlyArray<readonly [number, number]>, halfWidth: number): THREE.BufferGeometry {
+  const L = profileYZ.map(([y, z]) => v3(-halfWidth, y, z));
+  const R = profileYZ.map(([y, z]) => v3(halfWidth, y, z));
+  const tris: THREE.Vector3[] = [];
+  for (let i = 1; i < L.length - 1; i++) {
+    tris.push(L[0], L[i + 1], L[i]);
+    tris.push(R[0], R[i], R[i + 1]);
+  }
+  for (let i = 0; i < L.length; i++) {
+    const j = (i + 1) % L.length;
+    tris.push(L[i], L[j], R[j], L[i], R[j], R[i]);
+  }
+  return geometryFromTriangles(tris);
+}
+
+/**
+ * Lofts an array of sculpted 8-point octagonal/chined cross-sections along Z
+ * (sections ordered from +Z aft to -Z forward). Produces crisp angled aerospace
+ * fuselages and tapered nacelles with ZERO boxy 90-degree rectangular walls.
+ */
+function loftSectionsZ(
+  sections: ReadonlyArray<{
+    z: number;
+    xIn: number;
+    xOut: number;
+    yBot: number;
+    yTop: number;
+    bevelX?: number;
+    bevelY?: number;
+  }>
+): THREE.BufferGeometry {
+  const ringVerts = (s: (typeof sections)[number]): THREE.Vector3[] => {
+    const w = s.xOut - s.xIn;
+    const h = s.yTop - s.yBot;
+    const bx = s.bevelX ?? Math.min(0.24, w * 0.24);
+    const by = s.bevelY ?? Math.min(0.24, h * 0.28);
+    const { z, xIn, xOut, yBot, yTop } = s;
+    return [
+      v3(xIn + bx, yBot, z),
+      v3(xOut - bx, yBot, z),
+      v3(xOut, yBot + by, z),
+      v3(xOut, yTop - by, z),
+      v3(xOut - bx, yTop, z),
+      v3(xIn + bx, yTop, z),
+      v3(xIn, yTop - by, z),
+      v3(xIn, yBot + by, z),
+    ];
+  };
+  const rings = sections.map(ringVerts);
+  const tris: THREE.Vector3[] = [];
+  const n = 8;
+  for (let r = 0; r < rings.length - 1; r++) {
+    const a = rings[r];
+    const b = rings[r + 1];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      tris.push(a[i], a[j], b[j], a[i], b[j], b[i]);
+    }
+  }
+  const first = rings[0];
+  const last = rings[rings.length - 1];
+  for (let i = 1; i < n - 1; i++) {
+    tris.push(first[0], first[i], first[i + 1]);
+    tris.push(last[0], last[i + 1], last[i]);
+  }
+  return geometryFromTriangles(tris);
+}
+
+/** Lofts a smooth rounded-oval / sculpted aerodynamic pod along Z using 16-segment rings. */
+function loftOvalZ(
+  sections: ReadonlyArray<{ z: number; rx: number; ry: number; cy?: number; cx?: number }>,
+  segs = 16
+): THREE.BufferGeometry {
+  const rings: THREE.Vector3[][] = sections.map((s) => {
+    const pts: THREE.Vector3[] = [];
+    const cx = s.cx ?? 0;
+    const cy = s.cy ?? 0;
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * TAU;
+      pts.push(v3(cx + Math.cos(a) * s.rx, cy + Math.sin(a) * s.ry, s.z));
+    }
+    return pts;
+  });
+  const tris: THREE.Vector3[] = [];
+  for (let r = 0; r < rings.length - 1; r++) {
+    const a = rings[r];
+    const b = rings[r + 1];
+    for (let i = 0; i < segs; i++) {
+      const j = (i + 1) % segs;
+      tris.push(a[i], a[j], b[j], a[i], b[j], b[i]);
+    }
+  }
+  const first = rings[0];
+  const last = rings[rings.length - 1];
+  const cFirst = v3(sections[0].cx ?? 0, sections[0].cy ?? 0, sections[0].z);
+  const cLast = v3(sections[sections.length - 1].cx ?? 0, sections[sections.length - 1].cy ?? 0, sections[sections.length - 1].z);
+  for (let i = 0; i < segs; i++) {
+    const j = (i + 1) % segs;
+    tris.push(cFirst, first[i], first[j]);
+    tris.push(cLast, last[j], last[i]);
+  }
+  return geometryFromTriangles(tris);
+}
+
 // ---------------------------------------------------------------------------
-// 1. STRUCTURAL HULL & CORE BLOCKS
+// 1. STRUCTURAL HULL & CORE BLOCKS (CHISELED OCTAGONAL / CURVED AEROSPACE)
 // ---------------------------------------------------------------------------
 
 function buildHullCubeBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
-  const { armor, mech, metal, chrome } = mats;
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, mech, void: dark } = mats;
 
-  // Recessed dark cast-steel endoskeleton core (creates shadow gaps around outer plates)
-  chamferBox(batch, mech, [G - 0.1, G - 0.1, G - 0.1], 0.08, { tint: pal.frame });
+  // Sleek, low-profile chined aerospace fuselage section (slimmer height, deep 40-deg shoulders!)
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.05, xIn: -HALF - 0.04, xOut: HALF + 0.04, yBot: -0.68, yTop: 0.64, bevelX: 0.34, bevelY: 0.32 },
+      { z: -HALF - 0.05, xIn: -HALF - 0.04, xOut: HALF + 0.04, yBot: -0.68, yTop: 0.64, bevelX: 0.34, bevelY: 0.32 },
+    ]),
+    { tint: pal.primary }
+  );
 
-  // Heavy beveled floating armor slabs on all 6 faces
-  const facePlate = G - 0.24;
-  const thick = 0.11;
-  const offset = HALF - thick * 0.48;
-  chamferBox(batch, armor, [facePlate, thick, facePlate], 0.035, { pos: [0, offset, 0], tint: pal.primary });
-  chamferBox(batch, armor, [facePlate, thick, facePlate], 0.035, { pos: [0, -offset, 0], tint: pal.thermal });
-  chamferBox(batch, armor, [thick, facePlate, facePlate], 0.035, { pos: [offset, 0, 0], tint: pal.primary });
-  chamferBox(batch, armor, [thick, facePlate, facePlate], 0.035, { pos: [-offset, 0, 0], tint: pal.primary });
-  chamferBox(batch, armor, [facePlate, facePlate, thick], 0.035, { pos: [0, 0, offset], tint: pal.secondary });
-  chamferBox(batch, armor, [facePlate, facePlate, thick], 0.035, { pos: [0, 0, -offset], tint: pal.secondary });
+  // Flush naval-slate dorsal deck inlay & sleek thermal belly fairing
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF - 0.02, xIn: -0.5, xOut: 0.5, yBot: 0.56, yTop: 0.69, bevelX: 0.12, bevelY: 0.04 },
+      { z: -HALF + 0.02, xIn: -0.5, xOut: 0.5, yBot: 0.56, yTop: 0.69, bevelX: 0.12, bevelY: 0.04 },
+    ]),
+    { tint: pal.secondary }
+  );
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF - 0.02, xIn: -0.54, xOut: 0.54, yBot: -0.73, yTop: -0.6, bevelX: 0.14, bevelY: 0.04 },
+      { z: -HALF + 0.02, xIn: -0.54, xOut: 0.54, yBot: -0.73, yTop: -0.6, bevelX: 0.14, bevelY: 0.04 },
+    ]),
+    { tint: pal.thermal }
+  );
 
-  // Corner steel bumper ribs & bolt bosses
   for (const sx of [-1, 1]) {
-    for (const sz of [-1, 1]) {
-      batch.box(metal, [0.14, G - 0.04, 0.14], { pos: [sx * (HALF - 0.07), 0, sz * (HALF - 0.07)], tint: pal.steel });
-      batch.add(chrome, new THREE.CylinderGeometry(0.045, 0.045, 0.06, 6), {
-        pos: [sx * (HALF - 0.24), HALF + 0.015, sz * (HALF - 0.24)],
-        tint: pal.chrome,
-      });
-    }
+    batch.box(dark, [0.04, 0.1, 0.44], { pos: [sx * (HALF + 0.03), -0.02, 0] });
+    batch.box(mech, [0.05, 0.22, G - 0.22], { pos: [sx * (HALF - 0.02), -0.32, 0], rot: [0, 0, sx * 0.72], tint: pal.frame });
   }
-  // High-visibility accent maintenance band along upper edge
-  batch.box(armor, [facePlate * 0.65, 0.045, 0.14], { pos: [0, HALF + 0.01, -0.35], tint: pal.accent });
 
   batch.build(group);
   return { group };
@@ -146,44 +261,135 @@ function buildHullCubeBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
 
 function buildHullWedgeBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, void: dark } = mats;
+
+  // Long, razor-streamlined supersonic nose/shoulder fairing sloping smoothly forward (-2.95 m!)
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.06, xIn: -HALF - 0.04, xOut: HALF + 0.04, yBot: -0.68, yTop: 0.64, bevelX: 0.34, bevelY: 0.32 },
+      { z: -0.55, xIn: -0.72, xOut: 0.72, yBot: -0.58, yTop: 0.32, bevelX: 0.3, bevelY: 0.24 },
+      { z: -1.85, xIn: -0.46, xOut: 0.46, yBot: -0.38, yTop: -0.02, bevelX: 0.18, bevelY: 0.12 },
+      { z: -2.95, xIn: -0.16, xOut: 0.16, yBot: -0.22, yTop: -0.1, bevelX: 0.06, bevelY: 0.04 },
+    ]),
+    { tint: pal.primary }
+  );
+
+  // Flush sloped naval-slate upper spine strip following exact nose taper
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF, xIn: -0.46, xOut: 0.46, yBot: 0.56, yTop: 0.68, bevelX: 0.1, bevelY: 0.04 },
+      { z: -0.55, xIn: -0.4, xOut: 0.4, yBot: 0.26, yTop: 0.36, bevelX: 0.08, bevelY: 0.03 },
+      { z: -1.8, xIn: -0.22, xOut: 0.22, yBot: -0.04, yTop: 0.03, bevelX: 0.05, bevelY: 0.02 },
+    ]),
+    { tint: pal.secondary }
+  );
+  batch.box(dark, [0.26, 0.08, 0.12], { pos: [0, -0.16, -2.94] });
+
+  batch.build(group);
+  return { group };
+}
+
+function buildHullLanceBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): BuiltBlockResult {
+  const group = new THREE.Group();
+  const batch = new PartBatch(UV_SCALE);
   const { armor, mech, metal, void: dark } = mats;
+  const side = mirrorX ? -1 : 1;
 
-  // Heavy 45-degree prow wedge: full height at +Z, sloped cleanly down toward -Z nose
-  const sideProfile = (x: number): THREE.Vector3[] => [
-    v3(x, -HALF + 0.04, HALF),
-    v3(x, HALF - 0.04, HALF),
-    v3(x, HALF - 0.04, 0.28),
-    v3(x, -0.18, -HALF + 0.04),
-    v3(x, -HALF + 0.04, -HALF + 0.04),
-  ];
+  // Extra-long razor-streamlined Argama catapult bow lance (sweeps cleanly from z=+2.1 to z=-7.4 m!)
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 1.35, xIn: -HALF - 0.02, xOut: HALF + 0.02, yBot: -0.58, yTop: 0.4, bevelX: 0.3, bevelY: 0.26 },
+      { z: 0.1, xIn: -0.76, xOut: 0.76, yBot: -0.52, yTop: 0.38, bevelX: 0.28, bevelY: 0.24 },
+      { z: -2.8, xIn: -0.6, xOut: 0.6, yBot: -0.3, yTop: 0.3, bevelX: 0.22, bevelY: 0.16 },
+      { z: -5.4, xIn: -0.34, xOut: 0.34, yBot: -0.08, yTop: 0.2, bevelX: 0.12, bevelY: 0.08 },
+      { z: -7.45, xIn: -0.1, xOut: 0.1, yBot: 0.05, yTop: 0.13, bevelX: 0.035, bevelY: 0.025 },
+    ]),
+    { tint: pal.primary }
+  );
 
-  // Build thick solid prism from left/right polygons
-  const L = sideProfile(-HALF + 0.05);
-  const R = sideProfile(HALF - 0.05);
-  const tris: THREE.Vector3[] = [];
-  // Left & right caps (fan from index 0)
-  for (let i = 1; i < L.length - 1; i++) {
-    tris.push(L[0], L[i + 1], L[i]);
-    tris.push(R[0], R[i], R[i + 1]);
+  // Sleek dark naval-slate dorsal catapult runway blade sweeping all the way to the needle tip
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 1.15, xIn: -0.48, xOut: 0.48, yBot: 0.34, yTop: 0.45, bevelX: 0.08, bevelY: 0.025 },
+      { z: -2.8, xIn: -0.4, xOut: 0.4, yBot: 0.26, yTop: 0.35, bevelX: 0.06, bevelY: 0.02 },
+      { z: -5.4, xIn: -0.22, xOut: 0.22, yBot: 0.16, yTop: 0.24, bevelX: 0.04, bevelY: 0.018 },
+      { z: -7.25, xIn: -0.06, xOut: 0.06, yBot: 0.1, yTop: 0.155, bevelX: 0.018, bevelY: 0.012 },
+    ]),
+    { tint: pal.secondary }
+  );
+
+  batch.beam(dark, v3(0, 0.455, HALF + 0.9), v3(0, 0.16, -7.05), 0.095, 0.028);
+  for (let i = 0; i < 7; i++) {
+    const t = i / 6;
+    const z = 1.25 - t * 7.6;
+    const y = 0.44 - t * 0.27;
+    batch.box(metal, [0.22 * (1 - t * 0.55), 0.02, 0.06], { pos: [0, y, z], tint: pal.steel });
   }
-  // Perimeter quads
-  for (let i = 0; i < L.length; i++) {
-    const j = (i + 1) % L.length;
-    tris.push(L[i], L[j], R[j], L[i], R[j], R[i]);
-  }
-  batch.add(armor, geometryFromTriangles(tris), { tint: pal.primary });
 
-  // Heavy bolted aft backing flange & recessed dark intake grille on nose tip
-  chamferBox(batch, mech, [G - 0.06, G - 0.06, 0.22], 0.04, { pos: [0, 0, HALF - 0.11], tint: pal.frame });
-  chamferBox(batch, armor, [G - 0.04, 0.68, 0.26], 0.04, { pos: [0, -0.46, -HALF + 0.13], tint: pal.copper });
-  batch.box(dark, [G - 0.36, 0.44, 0.06], { pos: [0, -0.46, -HALF + 0.01] });
   for (let i = 0; i < 5; i++) {
-    batch.box(metal, [0.065, 0.38, 0.08], { pos: [-0.46 + i * 0.23, -0.46, -HALF - 0.01], tint: pal.steel });
+    const t = i / 4;
+    const z = 0.5 - t * 4.8;
+    const xOut = side * (0.72 - t * 0.3);
+    const yMid = 0.02 + t * 0.06;
+    batch.box(dark, [0.04, 0.075, 0.24], { pos: [xOut, yMid, z] });
   }
-  // Accent wear strips running down the sloped glacis
-  for (const sx of [-0.52, 0.52]) {
-    batch.beam(armor, v3(sx, HALF - 0.04, 0.32), v3(sx, -0.14, -HALF + 0.12), 0.12, 0.14, { tint: pal.accent });
+
+  // Sleek long tapered ventral chin keel & forward sensor needle
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: 0.85, xIn: -0.34, xOut: 0.34, yBot: -0.78, yTop: -0.3, bevelX: 0.14, bevelY: 0.1 },
+      { z: -2.2, xIn: -0.26, xOut: 0.26, yBot: -0.6, yTop: -0.22, bevelX: 0.1, bevelY: 0.08 },
+      { z: -4.4, xIn: -0.09, xOut: 0.09, yBot: -0.32, yTop: -0.14, bevelX: 0.035, bevelY: 0.035 },
+    ]),
+    { pos: [-side * 0.14, 0, 0], tint: pal.primary }
+  );
+  batch.pipe(mech, v3(-side * 0.16, -0.48, -1.8), v3(-side * 0.16, -0.28, -5.65), 0.038, { tint: pal.frame });
+
+  batch.build(group);
+  return { group };
+}
+
+function buildHullCollarBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): BuiltBlockResult {
+  const group = new THREE.Group();
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, void: dark } = mats;
+  const side = mirrorX ? -1 : 1;
+
+  // Longer, lower-rake crimson-red swept armor yoke wrapping sleekly forward (-2.25 m!)
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.55, xIn: -0.6, xOut: 0.6, yBot: -HALF + 0.04, yTop: HALF - 0.04, bevelX: 0.22, bevelY: 0.18 },
+      { z: 0.0, xIn: -0.64, xOut: 0.64, yBot: -HALF + 0.04, yTop: HALF - 0.04, bevelX: 0.24, bevelY: 0.18 },
+      { z: -1.1, xIn: -0.58, xOut: 0.58, yBot: -HALF + 0.04, yTop: 0.18, bevelX: 0.2, bevelY: 0.14 },
+      { z: -2.25, xIn: -0.46, xOut: 0.46, yBot: -HALF + 0.04, yTop: -0.42, bevelX: 0.16, bevelY: 0.09 },
+    ]),
+    { tint: pal.accent }
+  );
+
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.6, xIn: -0.64, xOut: 0.64, yBot: HALF - 0.2, yTop: HALF + 0.06, bevelX: 0.2, bevelY: 0.08 },
+      { z: -0.18, xIn: -0.62, xOut: 0.62, yBot: HALF - 0.2, yTop: HALF + 0.06, bevelX: 0.2, bevelY: 0.08 },
+    ]),
+    { tint: pal.primary }
+  );
+
+  for (let i = 0; i < 3; i++) {
+    const t = i / 2;
+    const vy = -0.24 + t * 0.48;
+    const vz = -1.25 + t * 0.78;
+    batch.box(dark, [0.04, 0.085, 0.24], {
+      pos: [side * 0.59, vy, vz],
+      rot: [0.5, 0, 0],
+    });
   }
 
   batch.build(group);
@@ -192,122 +398,126 @@ function buildHullWedgeBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult
 
 function buildHullTrussBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
-  const { armor, mech, metal, chrome } = mats;
-  const e = HALF - 0.1;
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal } = mats;
+  const e = HALF - 0.12;
 
-  // 12 outer structural flanged edge beams forming an open industrial box-truss
   for (const sy of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      iBeam(batch, mech, v3(-e, sy * e, sz * e), v3(e, sy * e, sz * e), 0.18, 0.2, { tint: pal.frame });
+      iBeam(batch, mech, v3(-e, sy * e, sz * e), v3(e, sy * e, sz * e), 0.13, 0.15, { tint: pal.frame });
     }
     for (const sx of [-1, 1]) {
-      iBeam(batch, mech, v3(sx * e, sy * e, -e), v3(sx * e, sy * e, e), 0.18, 0.2, { tint: pal.frame });
+      iBeam(batch, mech, v3(sx * e, sy * e, -e), v3(sx * e, sy * e, e), 0.13, 0.15, { tint: pal.frame });
     }
   }
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      batch.beam(metal, v3(sx * e, -e, sz * e), v3(sx * e, e, sz * e), 0.16, 0.16, { tint: pal.steel });
-      // Corner gusset clamp blocks
-      for (const sy of [-1, 1]) {
-        chamferBox(batch, armor, [0.24, 0.24, 0.24], 0.03, { pos: [sx * e, sy * e, sz * e], tint: pal.secondary });
-      }
+      iBeam(batch, metal, v3(sx * e, -e, sz * e), v3(sx * e, e, sz * e), 0.13, 0.15, { tint: pal.steel });
     }
+    batch.beam(armor, v3(sx * e, -e, -e), v3(sx * e, e, e), 0.07, 0.085, { tint: pal.primary });
+    batch.beam(armor, v3(sx * e, e, -e), v3(sx * e, -e, e), 0.07, 0.085, { tint: pal.secondary });
   }
-  // Internal Warren X cross-braces & heavy copper coolant pipe running fore-aft
-  batch.beam(metal, v3(-e, -e, 0), v3(e, e, 0), 0.1, 0.12, { tint: pal.steel });
-  batch.beam(metal, v3(-e, e, 0), v3(e, -e, 0), 0.1, 0.12, { tint: pal.steel });
-  batch.pipe(chrome, v3(-0.24, 0.18, -HALF), v3(-0.24, 0.18, HALF), 0.075, { tint: pal.copper });
-  batch.pipe(metal, v3(0.24, -0.18, -HALF), v3(0.24, -0.18, HALF), 0.06, { tint: pal.steel });
-  // Center accent tie-clamp
-  chamferBox(batch, armor, [0.76, 0.22, 0.22], 0.03, { pos: [0, 0, 0], tint: pal.accent });
-
   batch.build(group);
   return { group };
 }
 
 function buildFuelTankBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
-  const { armor, mech, metal, chrome } = mats;
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, metal, chrome } = mats;
 
-  // Open steel cradle rails top & bottom so tanks connect cleanly on all 6 faces
-  for (const sy of [-1, 1]) {
-    chamferBox(batch, mech, [G - 0.12, 0.16, G - 0.12], 0.03, { pos: [0, sy * (HALF - 0.08), 0], tint: pal.frame });
-  }
-  for (const sx of [-0.66, 0.66]) {
-    for (const sz of [-0.66, 0.66]) {
-      batch.box(metal, [0.14, G - 0.1, 0.14], { pos: [sx, 0, sz], tint: pal.steel });
+  // Sculpted aerodynamic twin-lobe rounded aerospace fuselage tank (ZERO flat cube sides!)
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.04, xIn: -HALF - 0.02, xOut: HALF + 0.02, yBot: -HALF + 0.08, yTop: HALF - 0.08, bevelX: 0.36, bevelY: 0.36 },
+      { z: -HALF - 0.04, xIn: -HALF - 0.02, xOut: HALF + 0.02, yBot: -HALF + 0.08, yTop: HALF - 0.08, bevelX: 0.36, bevelY: 0.36 },
+    ]),
+    { tint: pal.primary }
+  );
+  // Sculpted naval-slate upper dorsal spine ridge
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF, xIn: -0.44, xOut: 0.44, yBot: HALF - 0.14, yTop: HALF + 0.04, bevelX: 0.12, bevelY: 0.06 },
+      { z: -HALF, xIn: -0.44, xOut: 0.44, yBot: HALF - 0.14, yTop: HALF + 0.04, bevelX: 0.12, bevelY: 0.06 },
+    ]),
+    { tint: pal.secondary }
+  );
+  for (const sx of [-0.48, 0.48]) {
+    batch.add(armor, new THREE.CylinderGeometry(0.36, 0.36, G - 0.1, 18), {
+      pos: [sx, -0.02, 0],
+      rot: [Math.PI / 2, 0, 0],
+      smooth: true,
+      tint: pal.primary,
+    });
+    for (const dz of [-0.44, 0.44]) {
+      batch.add(metal, new THREE.TorusGeometry(0.38, 0.03, 6, 18), {
+        pos: [sx, -0.02, dz],
+        tint: pal.steel,
+      });
     }
   }
-  // Massive horizontal cylindrical propellant drum with domed endcaps
-  batch.add(armor, new THREE.CylinderGeometry(0.56, 0.56, G - 0.28, 18), {
-    rot: [Math.PI / 2, 0, 0],
-    smooth: true,
-    tint: pal.primary,
-  });
-  for (const sz of [-1, 1]) {
-    batch.add(metal, new THREE.SphereGeometry(0.56, 16, 10), {
-      pos: [0, 0, sz * (HALF - 0.18)],
-      scale: [1, 1, 0.3],
-      smooth: true,
-      tint: pal.steel,
-    });
-    // Heavy ochre retention rings clamping the drum
-    batch.add(armor, new THREE.TorusGeometry(0.585, 0.055, 8, 22), {
-      pos: [0, 0, sz * 0.38],
-      tint: pal.accent,
-    });
-  }
-  // External copper propellant manifold pipes along port & starboard flanks
-  for (const sx of [-0.64, 0.64]) {
-    batch.pipe(chrome, v3(sx, 0.26, -HALF), v3(sx, 0.26, HALF), 0.055, { tint: pal.copper });
-    batch.pipe(chrome, v3(sx, -0.26, -HALF), v3(sx, -0.26, HALF), 0.045, { tint: pal.copper });
-  }
+  batch.pipe(chrome, v3(0, 0.24, -HALF), v3(0, 0.24, HALF), 0.042, { tint: pal.chrome });
 
   batch.build(group);
   return { group };
 }
 
-function buildReactorCoreBlock({ mats, pal, coilMat }: BlockBuildContext): BuiltBlockResult {
+function buildReactorCoreBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
-  const { armor, mech, metal, chrome, vent } = mats;
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal, warm } = mats;
 
-  // Heavy ribbed octagonal steel cage around glowing fusion containment core
-  for (const sz of [-1, 1]) {
-    boltedFlange(batch, mats, pal, 0.76, 0.18, 8, { pos: [0, 0, sz * (HALF - 0.09)] });
-  }
-  for (let k = 0; k < 4; k++) {
-    const a = (k * TAU) / 4 + Math.PI / 4;
-    batch.beam(
-      armor,
-      v3(Math.cos(a) * 0.72, Math.sin(a) * 0.72, -HALF + 0.1),
-      v3(Math.cos(a) * 0.72, Math.sin(a) * 0.72, HALF - 0.1),
-      0.22,
-      0.22,
-      { tint: k % 2 === 0 ? pal.secondary : pal.accent }
-    );
-  }
-  // Glowing cyan containment core cylinder + machined copper coils
-  batch.add(vent, new THREE.CylinderGeometry(0.46, 0.46, G - 0.3, 18), {
-    rot: [Math.PI / 2, 0, 0],
+  // Sculpted curved pearl-white chin fairing cradle (zero square blocks!)
+  batch.add(
+    armor,
+    loftOvalZ([
+      { z: 1.35, rx: 0.52, ry: 0.32, cy: 0.42 },
+      { z: 0.4, rx: 0.96, ry: 0.46, cy: 0.38 },
+      { z: -0.4, rx: 0.96, ry: 0.46, cy: 0.38 },
+      { z: -1.45, rx: 0.44, ry: 0.26, cy: 0.44 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
+
+  // Signature Argama curved ventral ribbed amber-gold radiator/reactor pod!
+  const drumProfile: Array<readonly [number, number]> = [
+    [0.2, -1.36],
+    [0.62, -0.98],
+    [0.86, -0.44],
+    [0.9, 0.0],
+    [0.86, 0.48],
+    [0.62, 0.98],
+    [0.22, 1.36],
+  ];
+  batch.add(armor, latheZ(drumProfile, 26), {
+    pos: [0, -0.02, 0],
     smooth: true,
+    tint: pal.copper,
   });
-  for (const dz of [-0.42, 0, 0.42]) {
-    batch.add(mech, new THREE.TorusGeometry(0.56, 0.065, 8, 22), { pos: [0, 0, dz], tint: pal.frame });
-    batch.add(coilMat, new THREE.TorusGeometry(0.5, 0.025, 6, 22), { pos: [0, 0, dz + 0.18] });
+
+  // Crisp dark gunmetal curved radiator ribs wrapping the golden core
+  for (let i = -4; i <= 4; i++) {
+    const z = i * 0.24;
+    const r = 0.91 * Math.sqrt(Math.max(0.18, 1 - (z / 1.42) ** 2));
+    batch.add(mech, new THREE.TorusGeometry(r, 0.026, 6, 26), {
+      pos: [0, -0.02, z],
+      tint: pal.frame,
+    });
   }
-  batch.add(chrome, new THREE.TorusGeometry(0.62, 0.04, 6, 20), { pos: [0, 0, 0], tint: pal.copper });
-  // Dorsal heat louver cap
-  louverBank(batch, mats, pal, 0.92, 1.0, 5, vent, { pos: [0, HALF - 0.04, 0] });
+  batch.box(warm, [0.22, 0.05, 1.5], { pos: [0, -0.91, 0] });
+  batch.add(metal, new THREE.TorusGeometry(0.44, 0.04, 8, 18), {
+    pos: [0, -0.02, -1.14],
+    tint: pal.steel,
+  });
 
   batch.build(group);
   return { group };
 }
 
 // ---------------------------------------------------------------------------
-// 2. COMMAND BRIDGES
+// 2. COMMAND BRIDGE BLOCKS (ARGAMA DEPLOYABLE BRIDGE & VALKYRIE CANOPY)
 // ---------------------------------------------------------------------------
 
 function buildCockpitBastionBlock({ mats, pal, spotLensMat }: BlockBuildContext): BuiltBlockResult {
@@ -315,130 +525,207 @@ function buildCockpitBastionBlock({ mats, pal, spotLensMat }: BlockBuildContext)
   const canopy = new THREE.Group();
   group.add(canopy);
 
-  const hullBatch = new PartBatch(2);
-  const canBatch = new PartBatch(2);
-  const { armor, mech, metal, chrome, warm, void: dark } = mats;
+  const hullBatch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal, chrome, void: dark } = mats;
 
-  // Heavy lower mounting plinth + forward armored chin bumper (extends forward for sleek prow)
-  chamferBox(hullBatch, mech, [G - 0.06, 0.56, G + 0.55], 0.05, { pos: [0, -0.52, -0.22], tint: pal.frame });
-  chamferBox(hullBatch, armor, [G - 0.16, 0.24, 0.95], 0.04, { pos: [0, -0.24, -0.95], tint: pal.primary });
-  // Recessed forward sensor bar
-  hullBatch.box(dark, [0.95, 0.16, 0.08], { pos: [0, -0.52, -1.28] });
-  hullBatch.box(warm, [0.22, 0.1, 0.09], { pos: [0, -0.52, -1.3] });
+  // Swept faceted pearl-white armored bridge glacis & forward prow turret mount
+  hullBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.16, xIn: -0.92, xOut: 0.92, yBot: -HALF, yTop: -0.02, bevelX: 0.28, bevelY: 0.22 },
+      { z: -0.45, xIn: -0.82, xOut: 0.82, yBot: -HALF, yTop: -0.1, bevelX: 0.26, bevelY: 0.2 },
+      { z: -1.55, xIn: -0.48, xOut: 0.48, yBot: -HALF + 0.06, yTop: -0.28, bevelX: 0.16, bevelY: 0.12 },
+    ]),
+    { tint: pal.primary }
+  );
+  // Single iconic forward dark twin-barrel cannon turret nestled cleanly ahead of the bridge!
+  hullBatch.add(
+    mech,
+    loftOvalZ([
+      { z: -0.75, rx: 0.32, ry: 0.18, cy: -0.08 },
+      { z: -1.25, rx: 0.26, ry: 0.16, cy: -0.14 },
+      { z: -1.55, rx: 0.14, ry: 0.1, cy: -0.18 },
+    ]),
+    { smooth: true, tint: pal.frame }
+  );
+  for (const sx of [-0.1, 0.1]) {
+    hullBatch.pipe(mech, v3(sx, -0.14, -1.25), v3(sx, -0.16, -2.55), 0.036, { tint: pal.frame });
+  }
 
-  // Twin caged chin headlamps
+  // Sleek flush twin LED chin light strips
   const headlamps: Triple[] = [
-    [0.54, -0.52, -1.26],
-    [-0.54, -0.52, -1.26],
+    [0.34, -0.58, -1.48],
+    [-0.34, -0.58, -1.48],
   ];
   for (const hp of headlamps) {
-    hullBatch.add(metal, new THREE.CylinderGeometry(0.14, 0.11, 0.24, 12), {
-      pos: hp,
-      rot: [Math.PI / 2, 0, 0],
-      tint: pal.steel,
-    });
-    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.1, 14), spotLensMat);
-    lens.position.set(hp[0], hp[1], hp[2] - 0.125);
+    hullBatch.box(dark, [0.22, 0.08, 0.08], { pos: hp });
+    const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.05), spotLensMat);
+    lens.position.set(hp[0], hp[1], hp[2] - 0.045);
     lens.rotation.y = Math.PI;
     group.add(lens);
   }
+  hullBatch.build(group);
 
-  // Faceted armored canopy mullions + overhanging gunship brow (hidden in COCKPIT mode)
+  // Deployable Argama Command Bridge Tower (elevates & spreads cheek wings on deploy!)
+  const bridgeHead = new THREE.Group();
+  bridgeHead.position.set(0, 0.34, 0.05);
+  canopy.add(bridgeHead);
+
+  const canBatch = new PartBatch(UV_SCALE);
+  // Sleek tapered dark neck pedestal
+  canBatch.add(
+    mech,
+    loftSectionsZ([
+      { z: 0.65, xIn: -0.46, xOut: 0.46, yBot: -0.48, yTop: 0.06, bevelX: 0.14, bevelY: 0.08 },
+      { z: -0.48, xIn: -0.38, xOut: 0.38, yBot: -0.48, yTop: 0.06, bevelX: 0.12, bevelY: 0.08 },
+    ]),
+    { tint: pal.frame }
+  );
+
+  // Razor-sharp raked Gundam-style faceted pearl-white armored bridge helmet
+  const headPlan: Point2[] = [
+    [-0.74, 0.78],
+    [-0.86, -0.18],
+    [-0.46, -0.96],
+    [0.46, -0.96],
+    [0.86, -0.18],
+    [0.74, 0.78],
+  ];
+  canBatch.add(
+    armor,
+    loft(headPlan, [
+      [-0.1, 0.14],
+      [0.06, 0.0],
+    ]),
+    { tint: pal.primary }
+  );
+  canBatch.add(
+    armor,
+    loft(headPlan, [
+      [0.32, 0.02],
+      [0.44, 0.06],
+      [0.62, 0.24],
+    ]),
+    { tint: pal.primary }
+  );
+  // Swept slate dorsal sensor crown & crimson crest stripe
+  canBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: 0.72, xIn: -0.34, xOut: 0.34, yBot: 0.56, yTop: 0.74, bevelX: 0.1, bevelY: 0.05 },
+      { z: -0.42, xIn: -0.22, xOut: 0.22, yBot: 0.56, yTop: 0.66, bevelX: 0.06, bevelY: 0.03 },
+    ]),
+    { tint: pal.secondary }
+  );
+  canBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: 0.52, xIn: -0.11, xOut: 0.11, yBot: 0.72, yTop: 0.8, bevelX: 0.03, bevelY: 0.02 },
+      { z: -0.3, xIn: -0.07, xOut: 0.07, yBot: 0.66, yTop: 0.73, bevelX: 0.02, bevelY: 0.02 },
+    ]),
+    { tint: pal.accent }
+  );
+
+  // Twin swept pearl-white bridge cheek-wings & angled dorsal comms antennae
+  const deployFins: Array<{ pivot: THREE.Group; side: 1 | -1 }> = [];
+  for (const side of [1, -1] as const) {
+    const finPivot = new THREE.Group();
+    finPivot.position.set(side * 0.74, 0.42, 0.22);
+    bridgeHead.add(finPivot);
+
+    const fb = new PartBatch(UV_SCALE);
+    const finPoly: Point2[] =
+      side > 0
+        ? [[0, -0.48], [1.05, -0.04], [1.34, 0.64], [0, 0.64]]
+        : [[0, 0.64], [-1.34, 0.64], [-1.05, -0.04], [0, -0.48]];
+    fb.add(armor, loft(finPoly, [[-0.05, 0.02], [0.05, 0.02]]), { tint: pal.primary });
+    fb.build(finPivot);
+    deployFins.push({ pivot: finPivot, side });
+
+    canBatch.pipe(chrome, v3(side * 0.3, 0.68, 0.36), v3(side * 0.56, 1.46, 0.88), 0.022, { tint: pal.steel });
+  }
+
+  // Razor-sharp recessed panoramic command visor slit
   const belt: Point2[] = [
-    [-0.78, 0.78],
-    [-0.78, -0.35],
-    [-0.52, -1.02],
-    [0.52, -1.02],
-    [0.78, -0.35],
-    [0.78, 0.78],
+    [-0.72, 0.44],
+    [-0.76, -0.18],
+    [-0.44, -0.84],
+    [0.44, -0.84],
+    [0.76, -0.18],
+    [0.72, 0.44],
   ];
   const brow: Point2[] = [
-    [-0.62, 0.72],
-    [-0.6, -0.18],
-    [-0.4, -0.68],
-    [0.4, -0.68],
-    [0.6, -0.18],
-    [0.62, 0.72],
+    [-0.66, 0.4],
+    [-0.7, -0.14],
+    [-0.4, -0.74],
+    [0.4, -0.74],
+    [0.7, -0.14],
+    [0.66, 0.4],
   ];
-  const low = (i: number) => v3(belt[i][0], -0.22, belt[i][1]);
-  const high = (i: number) => v3(brow[i][0], 0.68, brow[i][1]);
-  const axis = v3(0, 0.2, 0.05);
   const glassTris: THREE.Vector3[] = [];
   const cabinTris: THREE.Vector3[] = [];
   const cabinUv: number[] = [];
-
+  const axis = v3(0, 0.2, 0.0);
   for (let i = 0; i < belt.length - 1; i++) {
-    const a = low(i);
-    const b = low(i + 1);
-    const c = high(i + 1);
-    const d = high(i);
+    const a = v3(belt[i][0], 0.05, belt[i][1]);
+    const b = v3(belt[i + 1][0], 0.05, belt[i + 1][1]);
+    const c = v3(brow[i + 1][0], 0.33, brow[i + 1][1]);
+    const d = v3(brow[i][0], 0.33, brow[i][1]);
     glassTris.push(a, c, b, a, d, c);
-    const ia = a.clone().lerp(axis, 0.16);
-    const ib = b.clone().lerp(axis, 0.16);
-    const ic = c.clone().lerp(axis, 0.16);
-    const id = d.clone().lerp(axis, 0.16);
+    const ia = a.clone().lerp(axis, 0.14);
+    const ib = b.clone().lerp(axis, 0.14);
+    const ic = c.clone().lerp(axis, 0.14);
+    const id = d.clone().lerp(axis, 0.14);
     cabinTris.push(ia, ic, ib, ia, id, ic);
     const u0 = i / (belt.length - 1);
     const u1 = (i + 1) / (belt.length - 1);
     cabinUv.push(u0, 0, u1, 1, u1, 0, u0, 0, u0, 1, u1, 1);
-
-    canBatch.beam(mech, a, b, 0.11, 0.12, { tint: pal.frame });
-    canBatch.beam(armor, d, c, 0.13, 0.16, { tint: pal.secondary });
-    canBatch.beam(metal, a, d, 0.085, 0.1, { tint: pal.steel });
+    canBatch.beam(metal, a, d, 0.04, 0.05, { tint: pal.frame });
   }
-  canBatch.beam(metal, low(belt.length - 1), high(belt.length - 1), 0.085, 0.1, { tint: pal.steel });
-
-  // Heavy overhanging roof armor cap + accent hatch + twin roll-cage rails + lidar mast
-  canBatch.add(
-    armor,
-    loft(brow, [
-      [0.64, 0],
-      [0.78, 0.04],
-      [0.86, 0.14],
-    ]),
-    { tint: pal.primary }
-  );
-  chamferBox(canBatch, armor, [0.76, 0.1, 0.88], 0.025, { pos: [0, 0.86, 0.08], tint: pal.accent });
-  for (const sx of [-0.48, 0.48]) {
-    canBatch.pipe(chrome, v3(sx, 0.84, -0.58), v3(sx, 0.84, 0.64), 0.042, { tint: pal.steel });
-  }
-  // Aft armored bulkhead sealing cleanly to rear block
-  chamferBox(canBatch, armor, [G - 0.12, 1.05, 0.24], 0.04, { pos: [0, 0.22, HALF - 0.12], tint: pal.secondary });
-
   const cabinGeo = geometryFromTriangles(cabinTris);
   cabinGeo.setAttribute('uv', new THREE.Float32BufferAttribute(cabinUv, 2));
   const cabinMap = typeof document !== 'undefined' ? createCabinTexture() : null;
-  canopy.add(
+  bridgeHead.add(
     new THREE.Mesh(
       cabinGeo,
-      new THREE.MeshBasicMaterial({ map: cabinMap, side: THREE.DoubleSide, color: new THREE.Color(1.4, 1.3, 1.2) })
+      new THREE.MeshBasicMaterial({ map: cabinMap, side: THREE.DoubleSide, color: new THREE.Color(1.0, 1.15, 1.25) })
     )
   );
   const glassGeo = geometryFromTriangles(glassTris);
   glassGeo.computeVertexNormals();
-  canopy.add(
+  bridgeHead.add(
     new THREE.Mesh(
       glassGeo,
       new THREE.MeshStandardMaterial({
-        color: 0x10384e,
-        metalness: 0.9,
-        roughness: 0.08,
+        color: 0x0b2c44,
+        metalness: 0.92,
+        roughness: 0.06,
         transparent: true,
-        opacity: 0.74,
+        opacity: 0.82,
         envMap: mats.armor.envMap,
-        envMapIntensity: 1.4,
+        envMapIntensity: 1.5,
         side: THREE.DoubleSide,
         depthWrite: false,
       })
     )
   );
+  canBatch.build(bridgeHead);
 
-  hullBatch.build(group);
-  canBatch.build(canopy);
+  const poseWing = (sweep: number): void => {
+    const s = THREE.MathUtils.clamp(sweep, 0, 1);
+    const ease = s * s * (3 - 2 * s);
+    bridgeHead.position.y = 0.24 + ease * 0.42;
+    for (const f of deployFins) {
+      f.pivot.rotation.z = f.side * (-0.3 + ease * 0.46);
+    }
+  };
+  poseWing(1);
+
   return {
     group,
     canopySubgroup: canopy,
-    cockpitEyeLocal: v3(0, 0.22, -0.25),
+    poseWing,
+    cockpitEyeLocal: v3(0, 0.46, -0.22),
     headlampLocalPositions: headlamps,
   };
 }
@@ -448,74 +735,73 @@ function buildCockpitBirdcageBlock({ mats, pal, spotLensMat }: BlockBuildContext
   const canopy = new THREE.Group();
   group.add(canopy);
 
-  const hullBatch = new PartBatch(2);
-  const canBatch = new PartBatch(2);
-  const { armor, mech, metal, chrome } = mats;
+  const hullBatch = new PartBatch(UV_SCALE);
+  const canBatch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal, void: dark } = mats;
 
-  // Heavy lower bolted turret collar & forward roll-bar bumper
-  chamferBox(hullBatch, mech, [G - 0.1, 0.36, G - 0.08], 0.04, { pos: [0, -HALF + 0.18, 0], tint: pal.frame });
-  chamferBox(hullBatch, armor, [1.46, 0.2, 0.28], 0.03, { pos: [0, -0.58, -1.04], tint: pal.accent });
+  hullBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.1, xIn: -0.78, xOut: 0.78, yBot: -HALF, yTop: -0.28, bevelX: 0.22, bevelY: 0.16 },
+      { z: -1.35, xIn: -0.5, xOut: 0.5, yBot: -HALF + 0.08, yTop: -0.34, bevelX: 0.16, bevelY: 0.1 },
+    ]),
+    { tint: pal.primary }
+  );
 
   const headlamps: Triple[] = [
-    [0.52, -0.58, -1.16],
-    [-0.52, -0.58, -1.16],
+    [0.38, -0.58, -1.24],
+    [-0.38, -0.58, -1.24],
   ];
   for (const hp of headlamps) {
-    hullBatch.add(metal, new THREE.CylinderGeometry(0.13, 0.1, 0.22, 12), {
-      pos: hp,
-      rot: [Math.PI / 2, 0, 0],
-      tint: pal.steel,
-    });
-    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.095, 14), spotLensMat);
-    lens.position.set(hp[0], hp[1], hp[2] - 0.115);
+    hullBatch.box(dark, [0.2, 0.08, 0.08], { pos: hp });
+    const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.15, 0.05), spotLensMat);
+    lens.position.set(hp[0], hp[1], hp[2] - 0.045);
     lens.rotation.y = Math.PI;
     group.add(lens);
   }
 
-  // Panoramic crane-deck glasshouse + heavy external riveted roll-cage girders
-  const cagePts = [
-    v3(-0.74, -0.42, -1.02),
-    v3(0.74, -0.42, -1.02),
-    v3(0.74, 0.54, -0.82),
-    v3(-0.74, 0.54, -0.82),
+  const frontPts = [
+    v3(-0.6, -0.32, -0.96),
+    v3(0.6, -0.32, -0.96),
+    v3(0.42, 0.34, -0.38),
+    v3(-0.42, 0.34, -0.38),
   ];
   const rearPts = [
-    v3(-0.76, -0.42, 0.72),
-    v3(0.76, -0.42, 0.72),
-    v3(0.72, 0.68, 0.72),
-    v3(-0.72, 0.68, 0.72),
+    v3(-0.68, -0.32, 0.74),
+    v3(0.68, -0.32, 0.74),
+    v3(0.52, 0.48, 0.74),
+    v3(-0.52, 0.48, 0.74),
   ];
   for (let i = 0; i < 4; i++) {
     const j = (i + 1) % 4;
-    canBatch.beam(armor, cagePts[i], cagePts[j], 0.095, 0.1, { tint: pal.accent });
-    canBatch.beam(metal, cagePts[i], rearPts[i], 0.09, 0.1, { tint: pal.steel });
-    canBatch.beam(mech, rearPts[i], rearPts[j], 0.11, 0.12, { tint: pal.frame });
+    canBatch.beam(armor, frontPts[i], frontPts[j], 0.065, 0.075, { tint: pal.primary });
+    canBatch.beam(metal, frontPts[i], rearPts[i], 0.065, 0.075, { tint: pal.steel });
+    canBatch.beam(mech, rearPts[i], rearPts[j], 0.075, 0.085, { tint: pal.frame });
   }
-  // Overhead protective steel cross-ribs
-  for (const dz of [-0.45, 0.1]) {
-    canBatch.beam(metal, v3(-0.74, 0.6, dz), v3(0.74, 0.6, dz), 0.07, 0.08, { tint: pal.steel });
-  }
-  chamferBox(canBatch, armor, [1.5, 0.96, 0.24], 0.04, { pos: [0, 0.14, HALF - 0.12], tint: pal.primary });
-  // External side grab-handles & roof radar dome
-  canBatch.pipe(chrome, v3(0.84, 0.22, -0.65), v3(0.84, 0.22, 0.55), 0.036, { mirror: true, tint: pal.chrome });
-  canBatch.add(metal, new THREE.CylinderGeometry(0.18, 0.24, 0.22, 12), { pos: [0, 0.78, 0.35], tint: pal.steel });
+  canBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.12, xIn: -0.66, xOut: 0.66, yBot: -0.34, yTop: 0.52, bevelX: 0.22, bevelY: 0.18 },
+      { z: 0.42, xIn: -0.66, xOut: 0.66, yBot: -0.34, yTop: 0.52, bevelX: 0.22, bevelY: 0.18 },
+    ]),
+    { tint: pal.primary }
+  );
 
-  // Wrap-around faceted glasshouse box
   const glass = new THREE.Mesh(
-    new THREE.BoxGeometry(1.42, 0.96, 1.56),
+    new THREE.BoxGeometry(1.12, 0.68, 1.44),
     new THREE.MeshStandardMaterial({
-      color: 0x164c64,
-      metalness: 0.88,
-      roughness: 0.07,
+      color: 0x0e3d5a,
+      metalness: 0.9,
+      roughness: 0.06,
       transparent: true,
-      opacity: 0.66,
+      opacity: 0.72,
       envMap: mats.armor.envMap,
       envMapIntensity: 1.5,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
   );
-  glass.position.set(0, 0.08, -0.14);
+  glass.position.set(0, 0.04, -0.06);
   canopy.add(glass);
 
   hullBatch.build(group);
@@ -523,173 +809,166 @@ function buildCockpitBirdcageBlock({ mats, pal, spotLensMat }: BlockBuildContext
   return {
     group,
     canopySubgroup: canopy,
-    cockpitEyeLocal: v3(0, 0.18, -0.25),
+    cockpitEyeLocal: v3(0, 0.18, -0.22),
     headlampLocalPositions: headlamps,
   };
 }
 
 // ---------------------------------------------------------------------------
-// 3. PROPULSION BLOCKS
+// 3. PROPULSION BLOCKS (SCULPTED ROUNDED NACELLES & SHOULDER THRUSTER PODS)
 // ---------------------------------------------------------------------------
 
 function buildEngineMainBlock({ mats, pal, coilMat, throatMat, coreMat }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
-  const { armor, mech, metal, chrome, void: dark } = mats;
+  const batch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal, void: dark } = mats;
 
-  // Standardized front bolted thrust flange at -Z face
-  boltedFlange(batch, mats, pal, 0.76, 0.2, 10, { pos: [0, 0, -HALF + 0.1] });
+  // Sculpted rounded-oval aerodynamic cruiser engine nacelle (ZERO square boxes!)
+  batch.add(
+    armor,
+    loftOvalZ([
+      { z: 1.05, rx: 0.78, ry: 0.68 },
+      { z: 0.55, rx: 0.98, ry: 0.84 },
+      { z: -0.2, rx: 0.98, ry: 0.84 },
+      { z: -HALF - 0.1, rx: 0.84, ry: 0.74 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
+  // Crisp dorsal naval-slate cooling spine + crimson accent fin
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: 0.82, xIn: -0.36, xOut: 0.36, yBot: 0.66, yTop: 0.9, bevelX: 0.12, bevelY: 0.08 },
+      { z: -0.65, xIn: -0.44, xOut: 0.44, yBot: 0.66, yTop: 0.9, bevelX: 0.14, bevelY: 0.08 },
+    ]),
+    { tint: pal.secondary }
+  );
+  batch.add(
+    armor,
+    loftSectionsZ([
+      { z: 0.76, xIn: -0.14, xOut: 0.14, yBot: 0.86, yTop: 0.98, bevelX: 0.04, bevelY: 0.03 },
+      { z: 0.18, xIn: -0.14, xOut: 0.14, yBot: 0.86, yTop: 0.98, bevelX: 0.04, bevelY: 0.03 },
+    ]),
+    { tint: pal.accent }
+  );
 
-  // Heavy cylindrical fusion drum + 4 armored thrust collar bays
-  batch.add(mech, new THREE.CylinderGeometry(0.68, 0.74, 0.9, 20), {
+  // Deep gunmetal thrust ring + sleek vectoring fusion nozzle bell
+  batch.add(mech, new THREE.CylinderGeometry(0.66, 0.74, 0.56, 22), {
     rot: [Math.PI / 2, 0, 0],
-    pos: [0, 0, -0.25],
+    pos: [0, 0, 0.82],
     smooth: true,
     tint: pal.frame,
   });
-  for (let k = 0; k < 4; k++) {
-    const a = (k * TAU) / 4 + Math.PI / 4;
-    chamferBox(batch, armor, [0.52, 0.18, 0.74], 0.03, {
-      pos: [Math.cos(a) * 0.68, Math.sin(a) * 0.68, -0.24],
-      rot: [0, 0, a - Math.PI / 2],
-      tint: k % 2 === 0 ? pal.primary : pal.accent,
-    });
-    // Angled chrome hydraulic gimbal actuators bracing the bell
-    const pA = v3(Math.cos(a) * 0.76, Math.sin(a) * 0.76, -0.1);
-    const pB = v3(Math.cos(a) * 0.78, Math.sin(a) * 0.78, 0.96);
-    const mid = pA.clone().lerp(pB, 0.55);
-    batch.pipe(armor, pA, mid, 0.065, { tint: pal.accent });
-    batch.pipe(chrome, mid, pB, 0.038, { tint: pal.chrome });
-  }
-  // Copper collector torus
-  batch.add(chrome, new THREE.TorusGeometry(0.74, 0.045, 8, 24), {
-    pos: [0, 0, 0.18],
-    smooth: true,
-    tint: pal.copper,
-  });
-
-  // Monumental ribbed flared fusion bell extending from z=0.18 to z=1.42
   batch.add(
     metal,
     latheZ(
       [
-        [0.54, 0.18],
-        [0.64, 0.48],
-        [0.78, 0.96],
-        [0.86, 1.36],
-        [0.8, 1.42],
-        [0.74, 1.42],
-        [0.64, 1.0],
-        [0.48, 0.62],
-        [0.42, 0.42],
+        [0.52, 0.82],
+        [0.64, 1.08],
+        [0.74, 1.38],
+        [0.68, 1.44],
+        [0.62, 1.44],
+        [0.52, 1.1],
+        [0.42, 0.84],
       ],
       28
     ),
-    { smooth: true, tint: 0x343a42 }
+    { smooth: true, tint: 0x3b4452 }
   );
-  for (const [z, r] of [
-    [0.58, 0.68],
-    [0.95, 0.8],
-    [1.26, 0.87],
-  ] as const) {
-    batch.add(metal, new THREE.TorusGeometry(r, 0.03, 6, 24), { pos: [0, 0, z], smooth: true, tint: pal.steel });
-  }
-  for (const [z, r] of [
-    [0.68, 0.52],
-    [1.06, 0.66],
-  ] as const) {
-    batch.add(coilMat, new THREE.TorusGeometry(r, 0.02, 6, 24), { pos: [0, 0, z], smooth: true });
-  }
-  batch.add(dark, new THREE.CircleGeometry(0.45, 20), { pos: [0, 0, 0.36] });
+  batch.add(coilMat, new THREE.TorusGeometry(0.56, 0.022, 6, 24), { pos: [0, 0, 1.2], smooth: true });
+  batch.add(dark, new THREE.CircleGeometry(0.46, 20), { pos: [0, 0, 0.84] });
   batch.build(group);
 
   const throat = new THREE.Mesh(new THREE.CircleGeometry(0.46, 24), throatMat);
-  throat.position.set(0, 0, 0.56);
-  const core = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 10), coreMat);
-  core.position.set(0, 0, 0.62);
+  throat.position.set(0, 0, 0.96);
+  const core = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 10), coreMat);
+  core.position.set(0, 0, 1.02);
   group.add(throat, core);
 
   return {
     group,
-    mainEngineNozzleLocal: v3(0, 0, 1.36),
+    mainEngineNozzleLocal: v3(0, 0, 1.4),
   };
 }
 
 function buildEngineVtolBlock({ mats, pal, gimbalMat, subCoilMat, subThroatMat }: BlockBuildContext, mirrorX: boolean): BuiltBlockResult {
   const group = new THREE.Group();
-  const baseBatch = new PartBatch(2);
-  const { armor, mech, metal, chrome, vent, cyan } = mats;
+  const baseBatch = new PartBatch(UV_SCALE);
+  const { armor, mech, metal, void: dark } = mats;
   const side = mirrorX ? -1 : 1;
 
-  // Heavy inboard mounting stub & flanged I-beam pylon arm connecting from -side*HALF to pivot at (0,0,0)
-  boltedFlange(baseBatch, mats, pal, 0.48, 0.14, 8, {
-    pos: [-side * (HALF - 0.07), 0, 0],
-    rot: [0, Math.PI / 2, 0],
-  });
-  iBeam(baseBatch, mech, v3(-side * (HALF - 0.08), 0, 0), v3(-side * 0.42, 0, 0), 0.32, 0.42, { tint: pal.frame });
-  baseBatch.add(gimbalMat, new THREE.TorusGeometry(0.32, 0.028, 8, 24), {
-    pos: [-side * 0.46, 0, 0],
+  // Longer, lower-profile streamlined Argama shoulder pod with tapered aerodynamic tailcone!
+  baseBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: 1.75, xIn: -0.44, xOut: 0.44, yBot: -0.44, yTop: 0.42, bevelX: 0.18, bevelY: 0.16 },
+      { z: 0.55, xIn: -0.66, xOut: 0.66, yBot: -0.56, yTop: 0.62, bevelX: 0.28, bevelY: 0.24 },
+      { z: -0.85, xIn: -0.64, xOut: 0.64, yBot: -0.54, yTop: 0.6, bevelX: 0.28, bevelY: 0.24 },
+      { z: -1.02, xIn: -0.52, xOut: 0.52, yBot: -0.42, yTop: 0.48, bevelX: 0.2, bevelY: 0.18 },
+    ]),
+    { pos: [-side * 0.16, -0.02, 0], tint: pal.primary }
+  );
+
+  // Recessed dark forward thruster cavity + twin iconic anodized-gold maneuvering nozzles
+  baseBatch.box(dark, [0.84, 0.42, 0.08], { pos: [-side * 0.16, 0.02, -1.01] });
+  for (const dx of [-0.22, 0.22]) {
+    baseBatch.add(armor, new THREE.TorusGeometry(0.175, 0.044, 8, 20), {
+      pos: [-side * 0.16 + dx, 0.02, -1.04],
+      smooth: true,
+      tint: pal.copper,
+    });
+    baseBatch.add(dark, new THREE.CircleGeometry(0.135, 16), {
+      pos: [-side * 0.16 + dx, 0.02, -1.03],
+      rot: [0, Math.PI, 0],
+    });
+  }
+  baseBatch.add(gimbalMat, new THREE.TorusGeometry(0.28, 0.026, 8, 22), {
+    pos: [side * 0.5, 0.04, 0.05],
     rot: [0, Math.PI / 2, 0],
     smooth: true,
   });
   baseBatch.build(group);
 
-  // Rotating 360-degree nacelle pivot (rotates around local X!)
+  // Rotating 360-degree sleek teardrop aerospace vectoring nacelle (NO blocky cube!)
   const pivot = new THREE.Group();
   pivot.name = 'BlockSubEnginePivot';
+  pivot.position.set(side * 0.72, 0.04, 0.05);
   group.add(pivot);
 
-  const nb = new PartBatch(2);
-  const octShell = (profile: ReadonlyArray<readonly [number, number]>): THREE.BufferGeometry => {
-    const g = latheZ(profile, 8);
-    g.rotateZ(Math.PI / 8);
-    return g;
-  };
-  nb.add(mech, octShell([[0.28, -0.78], [0.42, -0.62], [0.43, 0.42], [0.3, 0.58]]), { tint: pal.frame });
-  nb.add(armor, octShell([[0.24, -0.88], [0.33, -0.88], [0.45, -0.62], [0.48, -0.28], [0.4, -0.26]]), { tint: pal.copper });
-  nb.add(armor, octShell([[0.4, -0.22], [0.49, -0.2], [0.49, 0.22], [0.4, 0.24]]), { tint: pal.primary });
-  nb.add(armor, octShell([[0.4, 0.28], [0.48, 0.3], [0.43, 0.5], [0.34, 0.6]]), { tint: pal.secondary });
+  const nb = new PartBatch(UV_SCALE);
+  nb.add(
+    armor,
+    loftOvalZ([
+      { z: 0.54, rx: 0.34, ry: 0.34 },
+      { z: 0.0, rx: 0.42, ry: 0.42 },
+      { z: -0.52, rx: 0.38, ry: 0.38 },
+      { z: -0.78, rx: 0.24, ry: 0.24 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
+  nb.add(mech, new THREE.TorusGeometry(0.25, 0.04, 8, 20), { pos: [0, 0, -0.76], smooth: true, tint: pal.frame });
+  nb.add(armor, new THREE.TorusGeometry(0.18, 0.026, 6, 20), { pos: [0, 0, -0.78], smooth: true, tint: pal.copper });
 
-  // Forward circular intake + stator blades
-  nb.add(metal, new THREE.TorusGeometry(0.28, 0.04, 8, 20), { pos: [0, 0, -0.88], smooth: true, tint: pal.steel });
-  nb.add(cyan, new THREE.TorusGeometry(0.16, 0.016, 6, 20), { pos: [0, 0, -0.85] });
-
-  // Dorsal & ventral glowing heat louvers + bolted axle index wheels
-  for (const s of [1, -1]) {
-    nb.box(vent, [0.24, 0.03, 0.36], { pos: [0, s * 0.47, 0] });
-    nb.add(armor, new THREE.TorusGeometry(0.24, 0.04, 6, 16), {
-      pos: [s * 0.48, 0, 0],
-      rot: [0, Math.PI / 2, 0],
-      tint: pal.accent,
-    });
-    nb.add(chrome, new THREE.CylinderGeometry(0.12, 0.12, 0.08, 8), {
-      pos: [s * 0.5, 0, 0],
-      rot: [0, 0, Math.PI / 2],
-      tint: pal.chrome,
-    });
-  }
-
-  // Cooled vectoring bell (reaches z = 1.18)
   nb.add(
     metal,
     latheZ(
       [
-        [0.24, 0.56],
-        [0.34, 0.88],
-        [0.4, 1.16],
-        [0.36, 1.18],
-        [0.26, 0.86],
-        [0.18, 0.62],
+        [0.24, 0.5],
+        [0.32, 0.8],
+        [0.36, 1.08],
+        [0.32, 1.1],
+        [0.24, 0.8],
+        [0.18, 0.56],
       ],
-      22
+      20
     ),
-    { smooth: true, tint: 0x867d76 }
+    { smooth: true, tint: 0x454f5e }
   );
-  nb.add(subCoilMat, new THREE.TorusGeometry(0.29, 0.015, 6, 22), { pos: [0, 0, 0.92], smooth: true });
+  nb.add(subCoilMat, new THREE.TorusGeometry(0.27, 0.015, 6, 20), { pos: [0, 0, 0.86], smooth: true });
   nb.build(pivot);
 
-  const throat = new THREE.Mesh(new THREE.CircleGeometry(0.21, 18), subThroatMat);
-  throat.position.z = 0.64;
+  const throat = new THREE.Mesh(new THREE.CircleGeometry(0.2, 18), subThroatMat);
+  throat.position.z = 0.58;
   pivot.add(throat);
 
   return {
@@ -700,39 +979,52 @@ function buildEngineVtolBlock({ mats, pal, gimbalMat, subCoilMat, subThroatMat }
 
 function buildJumpRingBlock({ mats, pal, ringCoilMat }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
+  const batch = new PartBatch(UV_SCALE);
   const { armor, mech, metal } = mats;
-  const ringR = 2.25;
+  const ringR = 1.56;
 
-  // Heavy spine mounting collar + 4 radial structural struts holding the stator ring
-  boltedFlange(batch, mats, pal, 0.72, 0.18, 8, { pos: [0, 0, -HALF + 0.09] });
-  chamferBox(batch, mech, [0.88, 0.88, 0.65], 0.04, { pos: [0, 0, -0.35], tint: pal.frame });
+  boltedFlange(batch, mats, pal, 0.68, 0.16, 8, { pos: [0, 0, -HALF + 0.08] });
+  batch.add(
+    armor,
+    loftOvalZ([
+      { z: 0.05, rx: 0.52, ry: 0.46 },
+      { z: -0.68, rx: 0.68, ry: 0.6 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
   for (let i = 0; i < 4; i++) {
     const a = (i * TAU) / 4 + Math.PI / 4;
     batch.beam(
       armor,
-      v3(Math.cos(a) * 0.4, Math.sin(a) * 0.4, -0.3),
-      v3(Math.cos(a) * ringR, Math.sin(a) * ringR, 0.35),
-      0.16,
+      v3(Math.cos(a) * 0.42, Math.sin(a) * 0.42, -0.26),
+      v3(Math.cos(a) * ringR, Math.sin(a) * ringR, 0.24),
+      0.15,
       0.22,
-      { tint: pal.secondary }
+      { tint: pal.primary }
     );
   }
   batch.build(group);
 
-  // Rotating electromagnetic clamp ring rotor
   const rotor = new THREE.Group();
-  rotor.position.set(0, 0, 0.42);
-  const rb = new PartBatch(2);
-  rb.add(mech, new THREE.TorusGeometry(ringR, 0.085, 8, 48), { tint: pal.frame });
-  for (let i = 0; i < 18; i++) {
-    const a = (i * TAU) / 18;
+  rotor.position.set(0, 0, 0.28);
+  const rb = new PartBatch(UV_SCALE);
+  rb.add(mech, new THREE.TorusGeometry(ringR, 0.095, 8, 24), { smooth: true, tint: pal.frame });
+  for (let i = 0; i < 12; i++) {
+    const a = (i * TAU) / 12;
     const quat = new THREE.Quaternion().setFromAxisAngle(Z_AXIS, a);
-    rb.box(i % 3 === 0 ? ringCoilMat : metal, [0.1, 0.18, 0.34], {
+    const isEmitter = i % 3 === 0;
+    rb.box(isEmitter ? ringCoilMat : armor, [0.16, 0.24, 0.42], {
       quat,
       pos: [Math.cos(a) * ringR, Math.sin(a) * ringR, 0],
-      tint: i % 3 === 0 ? 0xffffff : pal.steel,
+      tint: isEmitter ? 0xffffff : i % 2 === 0 ? pal.primary : pal.secondary,
     });
+    if (!isEmitter) {
+      rb.box(metal, [0.06, 0.28, 0.14], {
+        quat,
+        pos: [Math.cos(a) * (ringR + 0.08), Math.sin(a) * (ringR + 0.08), 0],
+        tint: pal.steel,
+      });
+    }
   }
   rb.build(rotor);
   group.add(rotor);
@@ -740,90 +1032,139 @@ function buildJumpRingBlock({ mats, pal, ringCoilMat }: BlockBuildContext): Buil
   return {
     group,
     jumpRingRotor: rotor,
-    jumpRingCenterLocal: v3(0, 0, 0.42),
+    jumpRingCenterLocal: v3(0, 0, 0.28),
   };
 }
 
 // ---------------------------------------------------------------------------
-// 4. AERODYNAMICS & FLIGHT SURFACES
+// 4. VARIABLE-GEOMETRY CURVED PODS, WINGS & STABILIZER BLADES
 // ---------------------------------------------------------------------------
 
 function buildWingSweepBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): BuiltBlockResult {
   const group = new THREE.Group();
   const side = mirrorX ? -1 : 1;
-  const foldAngle = THREE.MathUtils.degToRad(55);
-  const { armor, mech, metal, chrome } = mats;
+  const foldAngle = THREE.MathUtils.degToRad(58);
+  const { armor, mech, metal, void: dark } = mats;
 
-  // Fixed slewing-bearing turret bolted onto the 1.6m grid cell
-  const baseBatch = new PartBatch(2);
-  chamferBox(baseBatch, mech, [G - 0.1, 0.62, G - 0.1], 0.05, { pos: [0, -0.45, 0], tint: pal.frame });
-  baseBatch.add(metal, new THREE.CylinderGeometry(0.76, 0.82, 0.22, 22), { pos: [0, -0.04, 0], tint: pal.steel });
-  baseBatch.add(armor, new THREE.CylinderGeometry(0.36, 0.42, 0.16, 8), { pos: [0, 0.46, 0], tint: pal.accent });
-  baseBatch.add(chrome, new THREE.CylinderGeometry(0.14, 0.14, 0.12, 6), { pos: [0, 0.56, 0], tint: pal.chrome });
-  // Fixed clevis anchor for the hydraulic sweep ram
-  const hullAnchor = v3(-side * 0.55, 0.08, -0.68);
-  clevisYoke(baseBatch, mats, pal, 0.34, 0.38, 0.08, {
+  // Elongated organic curved teardrop outboard nacelle pod (sleek & aerodynamic!)
+  const baseBatch = new PartBatch(UV_SCALE);
+  baseBatch.add(
+    armor,
+    loftOvalZ([
+      { z: 2.55, rx: 0.48, ry: 0.38, cx: -side * 0.08, cy: -0.06 },
+      { z: 1.15, rx: 1.04, ry: 0.7, cx: side * 0.05, cy: -0.04 },
+      { z: -0.4, rx: 1.12, ry: 0.74, cx: side * 0.06, cy: -0.04 },
+      { z: -1.95, rx: 0.68, ry: 0.48, cx: -side * 0.08, cy: -0.08 },
+      { z: -2.95, rx: 0.22, ry: 0.18, cx: -side * 0.2, cy: -0.1 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
+
+  // Signature curved crescent white outer skirt wrapping the pod with crisp black intake vents!
+  const skirtPlan: Point2[] =
+    side > 0
+      ? [
+          [0.32, -1.45],
+          [1.45, -0.88],
+          [1.82, 0.18],
+          [1.56, 1.38],
+          [0.42, 1.82],
+          [0.2, 0.2],
+        ]
+      : [
+          [-0.2, 0.2],
+          [-0.42, 1.82],
+          [-1.56, 1.38],
+          [-1.82, 0.18],
+          [-1.45, -0.88],
+          [-0.32, -1.45],
+        ];
+  baseBatch.add(
+    armor,
+    loft(skirtPlan, [
+      [-0.42, 0.16],
+      [-0.16, 0.0],
+      [0.18, 0.04],
+      [0.38, 0.24],
+    ]),
+    { tint: pal.primary }
+  );
+  for (let i = 0; i < 3; i++) {
+    const vz = -0.74 + i * 0.72;
+    const vx = side * (1.52 + (i === 1 ? 0.22 : 0));
+    baseBatch.box(dark, [0.12, 0.22, 0.44], { pos: [vx, -0.04, vz], rot: [0, side * (0.3 - i * 0.3), 0] });
+  }
+
+  const hullAnchor = v3(-side * 0.22, 0.18, -0.72);
+  clevisYoke(baseBatch, mats, pal, 0.24, 0.28, 0.06, {
     pos: [hullAnchor.x, hullAnchor.y, hullAnchor.z],
     rot: [0, Math.PI / 2, 0],
   });
   baseBatch.build(group);
 
-  // Articulated heavy folding wing blade extending 5.6 m outboard along +side*X
+  // Articulated Variable-Geometry Swept Aerospace Wing Blade
   const wingPivot = new THREE.Group();
-  wingPivot.position.set(0, 0.16, 0);
+  wingPivot.position.set(side * 0.54, 0.22, -0.05);
   group.add(wingPivot);
 
-  const wb = new PartBatch(2);
-  // Giant toothed ring hub
-  wb.add(metal, new THREE.CylinderGeometry(0.72, 0.76, 0.34, 20), { tint: pal.steel });
-  for (let i = 0; i < 16; i++) {
-    const a = (i / 16) * TAU;
-    wb.box(metal, [0.09, 0.18, 0.14], {
-      pos: [Math.cos(a) * 0.76, 0, Math.sin(a) * 0.76],
-      rot: [0, -a, 0],
-      tint: i % 4 === 0 ? pal.accent : pal.steel,
-    });
-  }
-
+  const wb = new PartBatch(UV_SCALE);
   const plan: Point2[] = [
-    [0.2, -0.62],
-    [2.2, 0.18],
-    [5.6, 2.35],
-    [5.6, 3.42],
-    [2.4, 2.45],
-    [0.2, 0.88],
+    [0.0, -0.86],
+    [1.8, -0.18],
+    [5.45, 1.6],
+    [5.45, 2.48],
+    [2.1, 1.94],
+    [0.0, 0.98],
   ];
   const mx = (pts: readonly Point2[]): Point2[] =>
     side > 0 ? [...pts] : pts.map(([x, z]) => [-x, z] as const).reverse();
 
-  // Dark structural torsion box
-  wb.add(mech, loft(mx(plan), [[-0.18, 0.06], [-0.1, 0.02], [0.1, 0.02], [0.16, 0.06]]), { tint: pal.frame });
-  // Floating beveled armor panels
-  const panel1 = mx([[0.55, -0.35], [2.4, 0.42], [2.4, 2.18], [0.55, 0.8]]);
-  const panel2 = mx([[2.55, 0.52], [5.4, 2.4], [5.4, 3.3], [2.55, 2.35]]);
-  wb.add(armor, loft(panel1, [[0.11, 0.03], [0.22, 0.02], [0.26, 0.06]]), { tint: pal.primary });
-  wb.add(armor, loft(panel2, [[0.11, 0.03], [0.2, 0.02], [0.24, 0.06]]), { tint: pal.secondary });
-  // Heavy canted wingtip stabilizer fence with ochre stripe
-  chamferBox(wb, armor, [0.15, 0.68, 1.38], 0.03, {
-    pos: [side * 5.65, 0.16, 2.88],
-    rot: [0, 0, -0.15 * side],
+  wb.add(
+    armor,
+    loft(mx(plan), [
+      [-0.14, 0.08],
+      [-0.05, 0.01],
+      [0.07, 0.01],
+      [0.14, 0.09],
+    ]),
+    { tint: pal.primary }
+  );
+  const slatePanel = mx([
+    [0.75, -0.22],
+    [4.5, 1.4],
+    [4.5, 2.16],
+    [0.75, 0.92],
+  ]);
+  wb.add(armor, loft(slatePanel, [[0.1, 0.02], [0.16, 0.03]]), { tint: pal.secondary });
+  const tipPanel = mx([
+    [4.6, 1.38],
+    [5.4, 1.66],
+    [5.4, 2.42],
+    [4.6, 2.2],
+  ]);
+  wb.add(armor, loft(tipPanel, [[0.1, 0.02], [0.17, 0.02]]), { tint: pal.accent });
+  // Angled swept wingtip bladelet
+  chamferBox(wb, armor, [0.11, 0.54, 1.16], 0.025, {
+    pos: [side * 5.48, 0.16, 2.04],
+    rot: [0, 0, -0.26 * side],
     tint: pal.primary,
   });
-  chamferBox(wb, armor, [0.18, 0.16, 1.2], 0.02, {
-    pos: [side * 5.68, 0.42, 2.9],
-    rot: [0, 0, -0.15 * side],
+  chamferBox(wb, armor, [0.13, 0.14, 1.02], 0.02, {
+    pos: [side * 5.52, 0.36, 2.06],
+    rot: [0, 0, -0.26 * side],
     tint: pal.accent,
   });
+  wb.add(metal, new THREE.CylinderGeometry(0.44, 0.5, 0.24, 16), { tint: pal.steel });
+  wb.add(mech, new THREE.CylinderGeometry(0.26, 0.28, 0.3, 12), { tint: pal.frame });
 
-  const wingAnchorLocal = v3(side * 1.48, -0.06, -0.18);
-  clevisYoke(wb, mats, pal, 0.3, 0.34, 0.07, {
+  const wingAnchorLocal = v3(side * 1.12, -0.02, -0.24);
+  clevisYoke(wb, mats, pal, 0.22, 0.26, 0.055, {
     pos: [wingAnchorLocal.x, wingAnchorLocal.y, wingAnchorLocal.z],
     rot: [0, side * Math.PI * 0.5, 0],
   });
   wb.build(wingPivot);
 
-  // Live 2-point chrome hydraulic sweep ram
-  const ram = new HydraulicRam(group, mats, pal, 1.45, 0.095, 1.65, 0.055, pal.accent);
+  const ram = new HydraulicRam(group, mats, pal, 1.25, 0.072, 1.45, 0.042, pal.steel);
   const tmpW = new THREE.Vector3();
 
   const poseWing = (sweep: number): void => {
@@ -840,50 +1181,91 @@ function buildWingSweepBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean)
 
 function buildTailFinBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): BuiltBlockResult {
   const group = new THREE.Group();
-  const batch = new PartBatch(2);
+  const batch = new PartBatch(UV_SCALE);
   const { armor, mech, metal } = mats;
   const side = mirrorX ? -1 : 1;
 
-  // Heavy root mounting cradle
-  chamferBox(batch, mech, [0.95, 0.44, G - 0.08], 0.04, { pos: [0, -HALF + 0.22, 0], tint: pal.frame });
-  gussetPlate(batch, armor, v3(0, -0.38, -0.68), v3(0, -0.38, 0.68), v3(side * 0.45, 0.55, 0.68), 0.14, {
-    tint: pal.secondary,
-  });
+  // Tapered teardrop aerodynamic fin root fairing (zero square base block!)
+  batch.add(
+    armor,
+    loftOvalZ([
+      { z: 1.05, rx: 0.32, ry: 0.22, cy: -HALF + 0.16 },
+      { z: 0.0, rx: 0.52, ry: 0.3, cy: -HALF + 0.2 },
+      { z: -1.05, rx: 0.22, ry: 0.16, cy: -HALF + 0.14 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
 
-  // Tall canted vertical stabilizer fin
-  const finShape = (pts: Point2[], halfW: number, tint: number): void => {
-    batch.add(
-      armor,
-      loft(pts, [
-        [-halfW, 0.04],
-        [-halfW * 0.65, 0],
-        [halfW * 0.65, 0],
-        [halfW, 0.04],
-      ]),
-      { rot: [0, 0, side * 1.34], pos: [0, -0.35, 0], tint }
-    );
+  // Symmetrical sleek low-drag swept pearl-white stabilizer blade with crimson trailing tip
+  const finSub = new THREE.Group();
+  finSub.position.set(0, -0.44, 0.12);
+  finSub.rotation.z = -side * 0.82;
+  const fb = new PartBatch(UV_SCALE);
+
+  const blade = (ptsYZ: ReadonlyArray<readonly [number, number]>, halfW: number, tint: number): void => {
+    fb.add(armor, prismAlongX(ptsYZ, halfW), { tint });
   };
-  finShape([[0, -0.74], [2.7, 0.45], [2.7, 1.3], [0, 0.78]], 0.14, pal.primary);
-  finShape([[0.25, -0.4], [2.05, 0.45], [2.05, 1.16], [0.25, 0.68]], 0.155, pal.frame);
-  finShape([[2.1, 0.28], [2.64, 0.52], [2.64, 1.24], [2.1, 1.18]], 0.16, pal.accent);
-  batch.pipe(metal, v3(0, -0.2, 0.76), v3(side * 0.62, 2.28, 1.26), 0.065, { tint: pal.steel });
+  blade(
+    [
+      [0, -1.25],
+      [2.55, 2.35],
+      [2.55, 3.25],
+      [0, 1.05],
+    ],
+    0.09,
+    pal.primary
+  );
+  blade(
+    [
+      [0.2, -0.68],
+      [1.55, 1.38],
+      [1.55, 2.02],
+      [0.2, 0.76],
+    ],
+    0.1,
+    pal.secondary
+  );
+  blade(
+    [
+      [1.92, 1.68],
+      [2.56, 2.36],
+      [2.56, 3.24],
+      [1.92, 2.66],
+    ],
+    0.105,
+    pal.accent
+  );
+  fb.pipe(metal, v3(0, 0.1, 1.0), v3(0, 2.52, 3.2), 0.038, { tint: pal.steel });
+  fb.build(finSub);
+  group.add(finSub);
 
+  // Sleek aft gunmetal lance barrel along inboard fairing
+  batch.pipe(mech, v3(-side * 0.34, -0.36, -0.85), v3(-side * 0.34, -0.36, 2.75), 0.062, { tint: pal.frame });
   batch.build(group);
+
+  const tipWorld = v3(0, 2.58, 3.22).applyAxisAngle(Z_AXIS, -side * 0.82).add(v3(0, -0.44, 0.12));
   return {
     group,
-    strobeLocalPositions: [[side * 0.64, 2.34, 1.26]],
+    strobeLocalPositions: [[tipWorld.x, tipWorld.y, tipWorld.z]],
   };
 }
 
 function buildAirbrakeJawBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
   const group = new THREE.Group();
-  const baseBatch = new PartBatch(2);
+  const baseBatch = new PartBatch(UV_SCALE);
   const { armor, mech, metal, warm } = mats;
-  const maxAngle = THREE.MathUtils.degToRad(64);
+  const maxAngle = THREE.MathUtils.degToRad(58);
 
-  // Heavy dorsal mounting base + glowing internal heat sink revealed when jaws open
-  chamferBox(baseBatch, mech, [G - 0.1, 0.34, G - 0.08], 0.04, { pos: [0, -HALF + 0.17, 0], tint: pal.frame });
-  louverBank(baseBatch, mats, pal, 0.92, 1.18, 6, warm, { pos: [0, -HALF + 0.34, 0] });
+  // Low-profile sloped trapezoidal dorsal aero spine bay (blends smoothly into hull, zero boxy toaster!)
+  baseBatch.add(
+    armor,
+    loftSectionsZ([
+      { z: HALF + 0.06, xIn: -0.78, xOut: 0.78, yBot: -HALF, yTop: -HALF + 0.24, bevelX: 0.24, bevelY: 0.08 },
+      { z: -HALF - 0.06, xIn: -0.78, xOut: 0.78, yBot: -HALF, yTop: -HALF + 0.24, bevelX: 0.24, bevelY: 0.08 },
+    ]),
+    { tint: pal.frame }
+  );
+  louverBank(baseBatch, mats, pal, 0.86, 1.14, 6, warm, { pos: [0, -HALF + 0.24, 0] });
   baseBatch.build(group);
 
   const jaws: Array<{
@@ -896,36 +1278,30 @@ function buildAirbrakeJawBlock({ mats, pal }: BlockBuildContext): BuiltBlockResu
 
   for (const side of [1, -1] as const) {
     const pivot = new THREE.Group();
-    pivot.position.set(side * 0.68, -HALF + 0.36, 0);
+    pivot.position.set(side * 0.64, -HALF + 0.24, 0);
     group.add(pivot);
 
-    const jb = new PartBatch(1.5);
+    const jb = new PartBatch(UV_SCALE);
     const pts: Point2[] = [
-      [0, -0.72],
-      [-0.72, -0.64],
-      [-0.78, 0.64],
-      [0, 0.72],
+      [0, -0.74],
+      [-0.66, -0.62],
+      [-0.68, 0.62],
+      [0, 0.74],
     ];
     const poly = side > 0 ? pts : pts.map(([x, z]) => [-x, z] as const).reverse();
-    jb.add(mech, loft(poly, [[0, 0.02], [0.1, 0.01], [0.14, 0.04]]), { tint: pal.frame });
-    jb.add(armor, loft(poly, [[0.12, 0.04], [0.22, 0.02], [0.25, 0.06]]), { tint: pal.primary });
-    chamferBox(jb, armor, [0.2, 0.08, 1.18], 0.02, { pos: [-side * 0.56, 0.24, 0], tint: pal.accent });
-    for (let i = 0; i < 3; i++) {
-      chamferBox(jb, metal, [0.2, 0.08, 0.18], 0.015, {
-        pos: [-side * 0.76, 0.14, -0.44 + i * 0.44 + (side > 0 ? 0 : 0.1)],
-        tint: pal.steel,
-      });
-    }
-    jb.add(metal, new THREE.CylinderGeometry(0.075, 0.075, 1.4, 10), {
+    jb.add(mech, loft(poly, [[0, 0.02], [0.06, 0.01], [0.09, 0.03]]), { tint: pal.frame });
+    jb.add(armor, loft(poly, [[0.08, 0.04], [0.16, 0.04], [0.22, 0.14]]), { tint: pal.primary });
+    chamferBox(jb, armor, [0.14, 0.05, 1.08], 0.015, { pos: [-side * 0.48, 0.2, 0], tint: pal.accent });
+    jb.add(metal, new THREE.CylinderGeometry(0.055, 0.055, 1.32, 10), {
       rot: [Math.PI / 2, 0, 0],
-      pos: [0, 0.06, 0],
+      pos: [0, 0.04, 0],
       tint: pal.steel,
     });
     jb.build(pivot);
 
-    const baseAnchor = v3(side * 0.2, -HALF + 0.34, 0);
-    const jawAnchor = v3(-side * 0.54, 0.04, 0);
-    const ram = new HydraulicRam(group, mats, pal, 0.48, 0.045, 0.52, 0.026, pal.accent);
+    const baseAnchor = v3(side * 0.18, -HALF + 0.22, 0);
+    const jawAnchor = v3(-side * 0.5, 0.04, 0);
+    const ram = new HydraulicRam(group, mats, pal, 0.46, 0.04, 0.5, 0.022, pal.steel);
     jaws.push({ side, pivot, ram, baseAnchor, jawAnchor });
   }
 
@@ -946,7 +1322,7 @@ function buildAirbrakeJawBlock({ mats, pal }: BlockBuildContext): BuiltBlockResu
 }
 
 // ---------------------------------------------------------------------------
-// 5. UNDERCARRIAGE POD BLOCK
+// 5. RETRACTABLE UNDERCARRIAGE POD BLOCK (TAPERED TEARDROP FAIRING)
 // ---------------------------------------------------------------------------
 
 function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
@@ -954,39 +1330,45 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
   const { armor, mech, metal, chrome, void: dark } = mats;
   const radius = SHIP_CONSTANTS.WHEEL_RADIUS;
   const ankleH = 0.3;
-  const fullLength = 2.05; // extends cleanly ~1.85m below block bottom!
+  const fullLength = 2.05;
 
-  // Heavy recessed gear housing box at top of cell
-  const baseBatch = new PartBatch(2);
-  chamferBox(baseBatch, mech, [G - 0.14, 0.58, G - 0.14], 0.04, { pos: [0, HALF - 0.29, 0], tint: pal.frame });
-  chamferBox(baseBatch, armor, [G - 0.36, 0.22, G - 0.36], 0.03, { pos: [0, HALF - 0.08, 0], tint: pal.secondary });
-  baseBatch.box(dark, [1.1, 0.05, 1.1], { pos: [0, HALF - 0.58, 0] });
+  // Sleek tapered aerodynamic teardrop ventral fairing (no square hanging box!)
+  const baseBatch = new PartBatch(UV_SCALE);
+  baseBatch.add(
+    armor,
+    loftOvalZ([
+      { z: 1.02, rx: 0.38, ry: 0.18, cy: HALF - 0.18 },
+      { z: 0.35, rx: 0.72, ry: 0.32, cy: HALF - 0.24 },
+      { z: -0.35, rx: 0.72, ry: 0.32, cy: HALF - 0.24 },
+      { z: -1.06, rx: 0.34, ry: 0.16, cy: HALF - 0.18 },
+    ]),
+    { smooth: true, tint: pal.primary }
+  );
+  baseBatch.box(dark, [0.84, 0.05, 0.92], { pos: [0, HALF - 0.54, 0] });
   baseBatch.build(group);
 
-  // Articulated upper oleo leg pivoting from (0, HALF - 0.45, 0)
   const hingeY = HALF - 0.45;
   const leg = new THREE.Group();
   leg.position.set(0, hingeY, 0);
-  const ub = new PartBatch(2);
-  ub.add(mech, new THREE.CylinderGeometry(0.18, 0.18, 0.52, 12), { rot: [0, 0, Math.PI / 2], tint: pal.frame });
-  ub.add(armor, new THREE.CylinderGeometry(0.165, 0.145, 1.08, 10), { pos: [0, -0.6, 0], tint: pal.primary });
-  chamferBox(ub, armor, [0.38, 0.22, 0.38], 0.03, { pos: [0, -0.82, 0], tint: pal.accent });
-  for (const sx of [-0.18, 0.18]) {
-    ub.pipe(chrome, v3(sx, -0.1, 0), v3(sx, -1.08, 0), 0.03, { tint: pal.copper });
+  const ub = new PartBatch(UV_SCALE);
+  ub.add(mech, new THREE.CylinderGeometry(0.16, 0.16, 0.48, 12), { rot: [0, 0, Math.PI / 2], tint: pal.frame });
+  ub.add(armor, new THREE.CylinderGeometry(0.15, 0.13, 1.08, 12), { pos: [0, -0.6, 0], tint: pal.primary });
+  chamferBox(ub, armor, [0.32, 0.18, 0.32], 0.04, { pos: [0, -0.82, 0], tint: pal.secondary });
+  for (const sx of [-0.16, 0.16]) {
+    ub.pipe(chrome, v3(sx, -0.1, 0), v3(sx, -1.08, 0), 0.025, { tint: pal.steel });
   }
   ub.build(leg);
 
   const piston = new THREE.Mesh(
-    ensureWhiteVertexColors(new THREE.CylinderGeometry(0.082, 0.082, 0.96, 12)),
+    ensureWhiteVertexColors(new THREE.CylinderGeometry(0.08, 0.08, 0.96, 12)),
     chrome
   );
   leg.add(piston);
   group.add(leg);
 
-  // Foot: swappable hex VTOL pad & dual-tire runway bogie
   const foot = new THREE.Group();
   const padGroup = new THREE.Group();
-  const pb = new PartBatch(2);
+  const pb = new PartBatch(UV_SCALE);
   const sole = -ankleH;
   pb.add(metal, new THREE.CylinderGeometry(0.58, 0.54, 0.07, 6), { pos: [0, sole + 0.035, 0], tint: pal.frame });
   pb.add(armor, new THREE.CylinderGeometry(0.36, 0.56, 0.12, 6), { pos: [0, sole + 0.12, 0], tint: pal.primary });
@@ -1008,7 +1390,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
     pos: [0.24, 0, 0],
     rot: [0, 0, Math.PI / 2],
     mirror: true,
-    tint: pal.steel,
+    tint: pal.primary,
   });
   for (let i = 0; i < 6; i++) {
     const a = (TAU * i) / 6;
@@ -1025,8 +1407,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
   foot.add(padGroup, wheelWrap);
   group.add(foot);
 
-  // Diagonal drag brace
-  const brace = new THREE.Mesh(ensureWhiteVertexColors(new THREE.CylinderGeometry(0.055, 0.055, 1, 8)), metal);
+  const brace = new THREE.Mesh(ensureWhiteVertexColors(new THREE.CylinderGeometry(0.05, 0.05, 1, 8)), metal);
   group.add(brace);
   const braceAnchor = v3(0, hingeY, -0.56);
   const tmpSpan = new THREE.Vector3();

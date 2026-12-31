@@ -66,9 +66,9 @@ export function assembleBlockShip(
   const finish = getFinishDef(blueprint.finish);
   const palette = buildMechPalette(finish, blueprint.wear);
 
-  mats.armor.roughness = THREE.MathUtils.lerp(0.86, 1.0, blueprint.wear);
-  mats.armor.envMapIntensity = THREE.MathUtils.lerp(1.22, 0.78, blueprint.wear);
-  mats.mech.envMapIntensity = THREE.MathUtils.lerp(1.08, 0.72, blueprint.wear);
+  mats.armor.roughness = THREE.MathUtils.lerp(0.44, 0.88, blueprint.wear);
+  mats.armor.envMapIntensity = THREE.MathUtils.lerp(1.18, 0.72, blueprint.wear);
+  mats.mech.envMapIntensity = THREE.MathUtils.lerp(1.05, 0.72, blueprint.wear);
 
   const ctx: BlockBuildContext = { mats, pal: palette, ...hooks };
 

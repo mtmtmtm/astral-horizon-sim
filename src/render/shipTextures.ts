@@ -92,9 +92,9 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
   const u = size / 1024;
 
   const base = {
-    armor: { height: 0.6, rough: 0.52, metal: 0.3 },
-    mech: { height: 0.5, rough: 0.46, metal: 0.78 },
-    thermal: { height: 0.6, rough: 0.74, metal: 0.18 },
+    armor: { height: 0.6, rough: 0.42, metal: 0.16 },
+    mech: { height: 0.5, rough: 0.46, metal: 0.74 },
+    thermal: { height: 0.6, rough: 0.66, metal: 0.22 },
   }[style];
   height.fillStyle = grey(base.height);
   rough.fillStyle = grey(base.rough);
@@ -136,44 +136,42 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
       style === 'thermal'
         ? createRng(Math.round(((p.x + size) % size) * 7 + p.y * 131) + seed)()
         : rng();
-    const gun = style === 'armor' && rng() < 0.09;
+    const gun = false;
     let r: number;
     let g: number;
     let b: number;
     if (style === 'armor') {
-      const v = gun ? 128 + tone * 26 : 200 + tone * 30;
-      const warm = gun ? -4 : (rng() - 0.35) * 9;
-      [r, g, b] = [v + warm, v + 1, v + 4 - warm * 0.6];
+      const v = 238 + tone * 14;
+      [r, g, b] = [v - 1, v, Math.min(255, v + 4)];
     } else if (style === 'mech') {
-      const v = 92 + tone * 62;
-      const bronze = rng() < 0.12 ? 26 : 0;
-      [r, g, b] = [v + bronze, v + 2 + bronze * 0.3, v + 7 - bronze * 0.5];
+      const v = 112 + tone * 52;
+      [r, g, b] = [v - 2, v + 2, v + 10];
     } else {
-      const v = 78 + tone * 42;
-      [r, g, b] = [v, v, v + 4];
+      const v = 96 + tone * 36;
+      [r, g, b] = [v, v + 2, v + 8];
     }
     albedo.fillStyle = `rgb(${r | 0},${g | 0},${b | 0})`;
     albedo.fillRect(p.x, p.y, p.w, p.h);
-    rough.fillStyle = grey(base.rough + (tone - 0.5) * 0.22 + (gun ? -0.08 : 0));
+    rough.fillStyle = grey(base.rough + (tone - 0.5) * 0.1 + (gun ? -0.05 : 0));
     rough.fillRect(p.x, p.y, p.w, p.h);
-    metal.fillStyle = grey(gun ? 0.62 : base.metal + (tone - 0.5) * 0.12);
+    metal.fillStyle = grey(gun ? 0.36 : base.metal + (tone - 0.5) * 0.05);
     metal.fillRect(p.x, p.y, p.w, p.h);
 
     // Plate heights differ slightly, with a chamfered edge next to each seam.
-    const level = base.height + (style === 'thermal' ? 0 : (rng() - 0.5) * 0.14);
+    const level = base.height + (style === 'thermal' ? 0 : (rng() - 0.5) * 0.06);
     for (let k = 0; k < 4; k++) {
       const inset = (1.5 + k * 1.4) * u;
-      height.fillStyle = grey(level - 0.2 + k * 0.065);
+      height.fillStyle = grey(level - 0.14 + k * 0.045);
       height.fillRect(p.x + inset, p.y + inset, p.w - inset * 2, p.h - inset * 2);
     }
 
-    // Panel seams: near-black gap with a bright worn edge.
-    albedo.lineWidth = 3.2 * u;
-    albedo.strokeStyle = 'rgba(14,17,21,0.9)';
+    // Crisp mecha panel seams: sharp dark engraved line with clean bright edge.
+    albedo.lineWidth = (style === 'armor' ? 2.0 : 2.8) * u;
+    albedo.strokeStyle = style === 'armor' ? 'rgba(34,46,66,0.52)' : 'rgba(14,18,24,0.82)';
     albedo.strokeRect(p.x, p.y, p.w, p.h);
-    albedo.lineWidth = 1.1 * u;
-    albedo.strokeStyle = style === 'thermal' ? 'rgba(150,152,160,0.16)' : 'rgba(255,255,255,0.3)';
-    albedo.strokeRect(p.x + 3.4 * u, p.y + 3.4 * u, p.w - 6.8 * u, p.h - 6.8 * u);
+    albedo.lineWidth = 1.0 * u;
+    albedo.strokeStyle = style === 'thermal' ? 'rgba(150,156,168,0.18)' : 'rgba(255,255,255,0.45)';
+    albedo.strokeRect(p.x + 2.4 * u, p.y + 2.4 * u, p.w - 4.8 * u, p.h - 4.8 * u);
     height.lineWidth = 3.4 * u;
     height.strokeStyle = grey(0.08);
     height.strokeRect(p.x, p.y, p.w, p.h);
@@ -188,13 +186,13 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
       const m = 10 * u;
       const step = (style === 'mech' ? 19 : 24) * u;
       const dot = (x: number, y: number): void => {
-        height.fillStyle = grey(level + 0.24);
+        height.fillStyle = grey(level + (style === 'armor' ? 0.12 : 0.24));
         height.beginPath();
-        height.arc(x, y, 2.1 * u, 0, Math.PI * 2);
+        height.arc(x, y, (style === 'armor' ? 1.2 : 2.1) * u, 0, Math.PI * 2);
         height.fill();
-        albedo.fillStyle = 'rgba(20,24,30,0.55)';
+        albedo.fillStyle = style === 'armor' ? 'rgba(36,46,64,0.2)' : 'rgba(20,24,30,0.55)';
         albedo.beginPath();
-        albedo.arc(x, y, 1.8 * u, 0, Math.PI * 2);
+        albedo.arc(x, y, (style === 'armor' ? 1.1 : 1.8) * u, 0, Math.PI * 2);
         albedo.fill();
       };
       const nx = Math.max(1, Math.round((p.w - m * 2) / step));
@@ -252,12 +250,12 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
     }
   }
 
-  // Broad weathering: soot blooms, sun-bleached patches and streaks trailing off seams.
-  const blooms = style === 'thermal' ? 16 : 30;
+  // Subtle surface tone variation without muddying clean ceramic armor.
+  const blooms = style === 'armor' ? 10 : style === 'thermal' ? 14 : 20;
   for (let i = 0; i < blooms; i++) {
     const rad = (50 + rng() * 170) * u;
-    const dark = rng() < 0.68;
-    const a = 0.05 + rng() * 0.11;
+    const dark = rng() < 0.62;
+    const a = style === 'armor' ? 0.018 + rng() * 0.032 : 0.04 + rng() * 0.08;
     wrapped(rng() * size, rng() * size, rad, (x, y) => {
       const grad = albedo.createRadialGradient(x, y, 0, x, y, rad);
       grad.addColorStop(0, dark ? `rgba(44,38,32,${a})` : `rgba(255,252,244,${a})`);
