@@ -432,34 +432,36 @@ ${PLASMA_NOISE}
 void main() {
   float along = clamp(vUv.y, 0.0, 1.0);
   float ang = vUv.x * 6.2831853;
-  vec3 flow = vec3(ang * 2.4, along * 6.5 - uTime * 12.0, uTime * 1.6);
+  vec3 flow = vec3(ang * 2.2, along * 7.2 - uTime * 11.5, uTime * 1.4);
   float n = fbm(flow);
-  float n2 = fbm(flow * 2.6 + vec3(1.4, -uTime * 3.2, 2.8));
+  float n2 = fbm(flow * 2.4 + vec3(1.4, -uTime * 2.9, 2.8));
   float turb = n * 0.58 + n2 * 0.42;
-  float flicker = 0.74 + 0.26 * sin(uTime * 21.0 + n * 16.0 + along * 9.0);
+  float flicker = 0.8 + 0.2 * sin(uTime * 19.0 + n * 14.0 + along * 8.0);
 
-  vec3 gold = vec3(2.35, 1.42, 0.38);
-  vec3 orange = vec3(2.05, 0.62, 0.12);
-  vec3 crimson = vec3(1.55, 0.16, 0.38);
-  vec3 magenta = vec3(1.28, 0.12, 1.18);
-  vec3 col = mix(gold, orange, smoothstep(0.0, 0.28, along));
-  col = mix(col, crimson, smoothstep(0.22, 0.62, along));
-  col = mix(col, magenta, smoothstep(0.55, 1.0, along));
-  col *= 0.68 + 0.7 * turb;
-  col += gold * (1.0 - along) * (0.55 + 0.45 * n2);
+  vec3 gold = vec3(2.25, 1.32, 0.42);
+  vec3 orange = vec3(2.0, 0.58, 0.12);
+  vec3 crimson = vec3(1.45, 0.2, 0.08);
+  vec3 ember = vec3(0.82, 0.1, 0.04);
+  vec3 col = mix(gold, orange, smoothstep(0.06, 0.34, along));
+  col = mix(col, crimson, smoothstep(0.3, 0.7, along));
+  col = mix(col, ember, smoothstep(0.65, 1.0, along));
+  col *= 0.72 + 0.58 * turb;
+  col += gold * (1.0 - smoothstep(0.0, 0.32, along)) * (0.35 + 0.35 * n2);
 
-  float fres = pow(max(0.0, 1.0 - abs(dot(normalize(vNormal), normalize(vView)))), 1.35);
-  col += mix(orange, magenta, along) * fres * 0.7;
+  float ndv = abs(dot(normalize(vNormal), normalize(vView)));
+  float fres = pow(max(0.0, 1.0 - ndv), 1.45);
+  // Soften silhouette rim so the wake never shows a hard curved shell edge.
+  float edgeSoft = smoothstep(0.06, 0.44, ndv);
+  col += mix(orange, crimson, along) * fres * 0.38;
 
-  float heat = pow(max(uHeat, 0.0), 0.55);
-  float fade = smoothstep(0.0, 0.09, along) * (1.0 - along) * (1.0 - along * 0.35);
-  float alpha = heat * flicker * fade * (0.28 + 0.62 * turb + fres * 0.22);
+  float heat = pow(max(uHeat, 0.0), 0.6);
+  float fade = smoothstep(0.04, 0.26, along) * pow(1.0 - along, 1.7);
+  float alpha = heat * flicker * fade * edgeSoft * (0.24 + 0.56 * turb);
   alpha = clamp(alpha, 0.0, 1.0);
-  if (alpha < 0.012) discard;
-  // Two nested wakes, each visible from both sides, can cross the chase camera.
-  float visibility = smoothstep(2.0, 16.0, length(vView));
-  float filaments = smoothstep(0.25, 0.75, turb + 0.18 * sin(ang * 13.0 + n2 * 6.0));
-  gl_FragColor = vec4(col * (0.06 + heat * 0.12), alpha * visibility * filaments);
+  if (alpha < 0.01) discard;
+  float visibility = smoothstep(2.5, 14.0, length(vView));
+  float filaments = smoothstep(0.22, 0.78, turb + 0.16 * sin(ang * 11.0 + n2 * 5.0));
+  gl_FragColor = vec4(col * (0.055 + heat * 0.11), alpha * visibility * filaments);
 ` + VFX_OUTPUT;
 
 const PULSE_FRAG = /* glsl */ `
@@ -996,11 +998,13 @@ function makeBowShockGeometry(): THREE.BufferGeometry {
 }
 
 function makeWakeGeometry(): THREE.BufferGeometry {
-  return makeLatheShell(40, 28, (t) => {
-    const flare = Math.sin(Math.min(1, t * 1.15) * Math.PI);
-    const radius = 1.55 + t * 3.4 + flare * 1.85;
-    const taper = 1 - Math.pow(t, 1.65) * 0.62;
-    return { radius: radius * taper, z: -t };
+  return makeLatheShell(44, 32, (t) => {
+    // Starts seamlessly at the bow shock envelope, wraps outside the full hull,
+    // and tapers gradually into a soft ionized tail far behind the stern.
+    const noseRamp = Math.pow(Math.min(1, t / 0.22), 0.55);
+    const body = 1.4 + 4.4 * noseRamp;
+    const tailTaper = 1 - Math.pow(Math.max(0, (t - 0.24) / 0.76), 1.25) * 0.58;
+    return { radius: body * tailTaper, z: -t };
   });
 }
 
@@ -1088,6 +1092,7 @@ export class SpaceVfxRenderer {
   private tmpTangent = new THREE.Vector3();
   private tmpBitangent = new THREE.Vector3();
   private tmpZAxis = new THREE.Vector3(0, 0, 1);
+  private tmpBasisMat = new THREE.Matrix4();
   private landingReticle: THREE.Group;
   private landingRingMat: THREE.MeshBasicMaterial;
   private landingInnerMat: THREE.MeshBasicMaterial;
@@ -2605,96 +2610,71 @@ export class SpaceVfxRenderer {
       this.tmpQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
       this.tmpVel.set(0, 0, -1).applyQuaternion(this.tmpQuat);
     }
-    if (!this.reentryGroup.visible || dt <= 1e-4) {
+    if (!this.reentryGroup.visible || dt <= 1e-4 || this.reentryFlow.dot(this.tmpVel) < 0.5) {
       this.reentryFlow.copy(this.tmpVel);
     } else {
-      const blend = 1 - Math.exp(-dt * 9.5);
+      const blend = 1 - Math.exp(-dt * 24);
       this.reentryFlow.lerp(this.tmpVel, blend);
     }
     if (this.reentryFlow.lengthSq() < 1e-8) this.reentryFlow.copy(this.tmpVel);
     this.reentryFlow.normalize();
     this.reentryGroup.visible = true;
 
-    this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.reentryFlow);
-    this.bowShock.quaternion.copy(this.tmpQuat);
+    this.tmpShipQuat.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
+    this.tmpUp.set(0, 1, 0).applyQuaternion(this.tmpShipQuat);
+    this.tmpUp.addScaledVector(this.reentryFlow, -this.tmpUp.dot(this.reentryFlow));
+    if (this.tmpUp.lengthSq() < 1e-6) {
+      this.tmpUp.set(0, 0, 1).applyQuaternion(this.tmpShipQuat);
+      this.tmpUp.addScaledVector(this.reentryFlow, -this.tmpUp.dot(this.reentryFlow));
+    }
+    if (this.tmpUp.lengthSq() < 1e-6) {
+      this.tmpQuat.setFromUnitVectors(this.tmpZAxis, this.reentryFlow);
+    } else {
+      this.tmpUp.normalize();
+      this.tmpRight.crossVectors(this.tmpUp, this.reentryFlow).normalize();
+      this.tmpUp.crossVectors(this.reentryFlow, this.tmpRight).normalize();
+      this.tmpBasisMat.makeBasis(this.tmpRight, this.tmpUp, this.reentryFlow);
+      this.tmpQuat.setFromRotationMatrix(this.tmpBasisMat);
+    }
+    // ShipRenderer already renders the front bow shock dome around the nose;
+    // keep the duplicate inner bowShock cone hidden so nothing cuts across mid-ship.
+    this.bowShock.visible = false;
     this.plasmaWake.quaternion.copy(this.tmpQuat);
     this.plasmaWakeCore.quaternion.copy(this.tmpQuat);
 
-    const shockScale = 0.78 + heat * 0.62;
-    this.bowShock.scale.setScalar(shockScale);
-    this.bowShockUniforms.uTime.value = elapsedTime;
-    this.bowShockUniforms.uHeat.value = heat;
-
-    const wakeLen = 40 + heat * 45;
-    const wakeRad = 0.82 + heat * 0.55;
-    this.plasmaWake.scale.set(wakeRad, wakeRad, wakeLen);
-    this.plasmaWakeCore.scale.set(wakeRad * 0.48, wakeRad * 0.48, wakeLen * 0.78);
+    // Anchor wake origin ahead of the nose (matching ShipRenderer's bow shock dome)
+    // so plasma streams continuously from front to stern instead of starting mid-hull.
+    const wakeLead = 9.8;
+    const wakeLen = 46 + heat * 40;
+    const wakeRad = 0.88 + heat * 0.34;
+    this.plasmaWake.position.set(
+      this.reentryFlow.x * wakeLead,
+      this.reentryFlow.y * wakeLead,
+      this.reentryFlow.z * wakeLead
+    );
+    this.plasmaWakeCore.position.set(
+      this.reentryFlow.x * (wakeLead - 1.4),
+      this.reentryFlow.y * (wakeLead - 1.4),
+      this.reentryFlow.z * (wakeLead - 1.4)
+    );
+    this.plasmaWake.scale.set(wakeRad * 1.18, wakeRad * 0.72, wakeLen);
+    this.plasmaWakeCore.scale.set(wakeRad * 0.72, wakeRad * 0.44, wakeLen * 0.84);
     this.wakeUniforms.uTime.value = elapsedTime;
     this.wakeUniforms.uHeat.value = heat;
     this.wakeCoreUniforms.uTime.value = elapsedTime;
-    this.wakeCoreUniforms.uHeat.value = Math.min(1, heat * 1.18);
+    this.wakeCoreUniforms.uHeat.value = Math.min(1, heat * 1.1);
 
     this.reentryLight.position.set(
-      this.reentryFlow.x * (3.4 + heat * 1.6),
-      this.reentryFlow.y * (3.4 + heat * 1.6),
-      this.reentryFlow.z * (3.4 + heat * 1.6)
+      this.reentryFlow.x * (5.2 + heat * 2.0),
+      this.reentryFlow.y * (5.2 + heat * 2.0),
+      this.reentryFlow.z * (5.2 + heat * 2.0)
     );
     this.reentryLight.intensity = 9 * heat;
     this.reentryLight.distance = 48 + heat * 36;
 
-    const sparkOn = heat > REENTRY_SPARK_ON;
-    this.reentrySparks.visible = sparkOn;
-    const sparkMat = this.reentrySparks.material as THREE.LineBasicMaterial;
-    if (!sparkOn) {
-      sparkMat.opacity = 0;
-      return;
-    }
-
-    sparkMat.opacity = 0.18 + heat * 0.34;
-    this.tmpRight.set(this.reentryFlow.y, -this.reentryFlow.x, 0);
-    if (this.tmpRight.lengthSq() < 1e-6) this.tmpRight.set(1, 0, 0);
-    this.tmpRight.normalize();
-    this.tmpUp.crossVectors(this.reentryFlow, this.tmpRight).normalize();
-    this.tmpRight.crossVectors(this.tmpUp, this.reentryFlow).normalize();
-
-    const cockpitBoost = cameraMode === 'COCKPIT' ? 1.35 : 1;
-    const travelSpeed = 1.55 + heat * 2.4;
-    const span = 16 + heat * 22;
-    const streak = (1.8 + heat * 4.6) * cockpitBoost;
-
-    for (let i = 0; i < REENTRY_SPARK_COUNT; i++) {
-      const phase = (this.reentrySparkPhase[i] + elapsedTime * travelSpeed * (0.72 + this.reentrySparkSeed[i * 3 + 2] * 0.7)) % 1;
-      const ang = this.reentrySparkSeed[i * 3] + elapsedTime * (2.4 + heat * 3.8) + i * 0.11;
-      const radial = this.reentrySparkSeed[i * 3 + 1] * (0.72 + heat * 0.55) * cockpitBoost;
-      const along = 7.5 - phase * span;
-      const wobble = Math.sin(elapsedTime * 14.0 + i) * 0.18 * heat;
-      const ox = this.tmpRight.x * Math.cos(ang) * radial + this.tmpUp.x * Math.sin(ang) * radial;
-      const oy = this.tmpRight.y * Math.cos(ang) * radial + this.tmpUp.y * Math.sin(ang) * radial;
-      const oz = this.tmpRight.z * Math.cos(ang) * radial + this.tmpUp.z * Math.sin(ang) * radial;
-      const px = ox + this.reentryFlow.x * (along + wobble);
-      const py = oy + this.reentryFlow.y * (along + wobble);
-      const pz = oz + this.reentryFlow.z * (along + wobble);
-      const qx = px - this.reentryFlow.x * streak;
-      const qy = py - this.reentryFlow.y * streak;
-      const qz = pz - this.reentryFlow.z * streak;
-      const o = i * 6;
-      this.reentrySparkPositions[o] = px;
-      this.reentrySparkPositions[o + 1] = py;
-      this.reentrySparkPositions[o + 2] = pz;
-      this.reentrySparkPositions[o + 3] = qx;
-      this.reentrySparkPositions[o + 4] = qy;
-      this.reentrySparkPositions[o + 5] = qz;
-      const fade = (1 - phase) * (0.55 + heat * 0.7);
-      const hot = 0.85 + this.reentrySparkSeed[i * 3 + 2] * 0.55;
-      this.reentrySparkColors[o] = (1.35 + hot * 0.4) * fade;
-      this.reentrySparkColors[o + 1] = (0.62 + hot * 0.55) * fade;
-      this.reentrySparkColors[o + 2] = (0.22 + hot * 0.55) * fade;
-      this.reentrySparkColors[o + 3] = (1.55 + hot * 0.35) * fade;
-      this.reentrySparkColors[o + 4] = (1.05 + hot * 0.4) * fade;
-      this.reentrySparkColors[o + 5] = (0.55 + hot * 0.5) * fade;
-    }
-    (this.reentrySparkGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-    (this.reentrySparkGeom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+    // Floating red dash/spark streaks removed for a clean, continuous plasma flow.
+    this.reentrySparks.visible = false;
+    (this.reentrySparks.material as THREE.LineBasicMaterial).opacity = 0;
   }
 
   private updateVaporCone(
