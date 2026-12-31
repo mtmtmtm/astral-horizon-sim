@@ -165,7 +165,9 @@ function loftSectionsZ(
     const b = rings[r + 1];
     for (let i = 0; i < n; i++) {
       const j = (i + 1) % n;
-      tris.push(a[i], a[j], b[j], a[i], b[j], b[i]);
+      // Sections run from +Z (a) to -Z (b) with rings wound CCW from +Z:
+      // (b[i]-a[i]) x (a[j]-a[i]) points strictly OUTWARD.
+      tris.push(a[i], b[i], b[j], a[i], b[j], a[j]);
     }
   }
   const first = rings[0];
@@ -198,7 +200,7 @@ function loftOvalZ(
     const b = rings[r + 1];
     for (let i = 0; i < segs; i++) {
       const j = (i + 1) % segs;
-      tris.push(a[i], a[j], b[j], a[i], b[j], b[i]);
+      tris.push(a[i], b[i], b[j], a[i], b[j], a[j]);
     }
   }
   const first = rings[0];

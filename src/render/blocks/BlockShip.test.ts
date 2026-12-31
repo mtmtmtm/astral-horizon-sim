@@ -72,12 +72,12 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
     }
   });
 
-  it('builds every single block type in BLOCK_CATALOG cleanly', () => {
+  it('builds every single block type in BLOCK_CATALOG cleanly with outward-facing winding', () => {
     const bp = {
       version: 2 as const,
       name: 'Catalog Showcase',
-      finish: 'yard-steel' as const,
-      wear: 0.3,
+      finish: 'argama-pearl' as const,
+      wear: 0.1,
       blocks: BLOCK_CATALOG.map((def, i) => ({
         id: `t-${i}`,
         type: def.id,
@@ -87,8 +87,36 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
         rotY: (i % 4) as 0 | 1 | 2 | 3,
       })),
     };
-    const { rig } = assembleForTest(bp);
+    const { hull, rig } = assembleForTest(bp);
     expect(rig.colliders.length).toBe(BLOCK_CATALOG.length);
+
+    // Verify closed solid hull meshes have strictly positive signed volume (outward normals, no backface holes)
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    const ab = new THREE.Vector3();
+    const ac = new THREE.Vector3();
+    let totalSignedVol = 0;
+    hull.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const geo = obj.geometry;
+      const pos = geo.getAttribute('position');
+      if (!pos) return;
+      const idx = geo.getIndex();
+      const triCount = idx ? idx.count / 3 : pos.count / 3;
+      for (let t = 0; t < triCount; t++) {
+        const i0 = idx ? idx.getX(t * 3) : t * 3;
+        const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        a.fromBufferAttribute(pos, i0);
+        b.fromBufferAttribute(pos, i1);
+        c.fromBufferAttribute(pos, i2);
+        ab.crossVectors(b, c);
+        totalSignedVol += a.dot(ab) / 6;
+      }
+      ac.set(0, 0, 0);
+    });
+    expect(totalSignedVol).toBeGreaterThan(20);
   });
 
   it('snaps blocks onto open cells with X-mirror symmetry and updates bounded stats live', () => {
