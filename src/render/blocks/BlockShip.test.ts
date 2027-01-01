@@ -51,7 +51,7 @@ function assembleForTest(bp = createDefaultBlueprint()) {
 }
 
 describe('Freeform Block-Grid Spaceship Constructor', () => {
-  it('assembles all 4 starter presets and grounds every gear-equipped preset to -GEAR_HEIGHT', () => {
+  it('assembles all starter presets and grounds every gear-equipped preset to -GEAR_HEIGHT', () => {
     for (const preset of BLOCK_SHIP_PRESETS) {
       const bp = preset.create();
       const { hull, rig } = assembleForTest(bp);
@@ -67,6 +67,10 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
 
       const spec = computeBlockShipSpec(bp);
       expect(spec.certified).toBe(true);
+      expect(spec.counts.command).toBe(1);
+      expect(rig.mainNozzles).toHaveLength(spec.counts.mainEngines);
+      expect(rig.subEnginePivots).toHaveLength(spec.counts.vtolPods);
+      expect(rig.impellers).toHaveLength(bp.blocks.filter((b) => b.type === 'hull-turbine').length);
       expect(spec.constants.MAIN_ENGINE_ACCEL).toBeGreaterThanOrEqual(BOUNDED_STAT_LIMITS.MAIN_ENGINE_ACCEL[0]);
       expect(spec.constants.VTOL_ACCEL).toBeGreaterThanOrEqual(BOUNDED_STAT_LIMITS.VTOL_ACCEL[0]);
     }
@@ -82,7 +86,7 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
         id: `t-${i}`,
         type: def.id,
         x: (i % 5) - 2,
-        y: Math.floor(i / 5),
+        y: Math.floor(i / 5) - 2,
         z: 0,
         rotY: (i % 4) as 0 | 1 | 2 | 3,
       })),
@@ -162,13 +166,19 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
     expect(afterRemove!.blocks.length).toBe(core.blocks.length - 2);
   });
 
-  it('round-trips AH2 block blueprint share codes accurately', () => {
-    const bp = BLOCK_SHIP_PRESETS[1].create();
+  it('retains the original AH2 part indices for older builds', () => {
+    const decoded = decodeBlueprintCode('AH2-01-0.ggg0,9.ggh0,f.gfh0');
+    expect(decoded?.blocks.map((b) => b.type)).toEqual(['cockpit-bastion', 'engine-main', 'gear-oleo']);
+  });
+
+  it.each(BLOCK_SHIP_PRESETS)('round-trips the $id blueprint through AH2', ({ create }) => {
+    const bp = create();
     const code = encodeBlueprintCode(bp);
     expect(code.startsWith('AH2-')).toBe(true);
     const decoded = decodeBlueprintCode(code);
     expect(decoded).not.toBeNull();
     expect(decoded!.finish).toBe(bp.finish);
-    expect(decoded!.blocks.length).toBe(bp.blocks.length);
+    // Block IDs are assigned afresh when importing a code.
+    expect(decoded!.blocks.map(({ id, ...b }) => b)).toEqual(bp.blocks.map(({ id, ...b }) => b));
   });
 });

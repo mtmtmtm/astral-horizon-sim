@@ -14,6 +14,7 @@ import {
 import {
   geometryFromTriangles,
   latheZ,
+  loftSectionsZ,
   loft,
   PartBatch,
   v3,
@@ -21,6 +22,7 @@ import {
   type Point2,
   type Triple,
 } from '../shipParts.ts';
+import { buildFoundryBridge, buildIndustrialHull, buildKiln, buildTrunnion, buildDelta, petalBell } from './IndustrialParts.ts';
 import { createCabinTexture } from '../shipTextures.ts';
 
 const TAU = Math.PI * 2;
@@ -28,7 +30,7 @@ const G = BLOCK_GRID; // 1.6 m
 const HALF = G * 0.5; // 0.8 m
 const UP = v3(0, 1, 0);
 const Z_AXIS = v3(0, 0, 1);
-const UV_SCALE = 0.52;
+const UV_SCALE = 2.65;
 
 export interface BlockBuildContext {
   mats: HullMaterials;
@@ -55,6 +57,7 @@ export interface BuiltBlockResult {
   /** Optional emitters in block-local space */
   mainEngineNozzleLocal?: THREE.Vector3;
   subEnginePivot?: THREE.Group;
+  impeller?: THREE.Group;
   jumpRingRotor?: THREE.Group;
   jumpRingCenterLocal?: THREE.Vector3;
   cockpitEyeLocal?: THREE.Vector3;
@@ -103,6 +106,24 @@ export function buildBlockInstance(
       return buildTailFinBlock(ctx, mirrorX);
     case 'airbrake-jaw':
       return buildAirbrakeJawBlock(ctx);
+    case 'cockpit-foundry':
+      return buildFoundryBridge(ctx);
+    case 'hull-breaker':
+    case 'hull-mantle':
+    case 'hull-conduit':
+    case 'hull-jack':
+    case 'hull-exchanger':
+    case 'hull-turbine':
+    case 'fuel-drum':
+      return buildIndustrialHull(type, ctx);
+    case 'engine-kiln':
+      return buildKiln(ctx);
+    case 'engine-trunnion':
+      return buildTrunnion(ctx, mirrorX);
+    case 'wing-delta':
+      return buildDelta(ctx, mirrorX);
+    case 'gear-bogie':
+      return buildGearOleoBlock(ctx, true);
     case 'gear-oleo':
       return buildGearOleoBlock(ctx);
   }
@@ -120,61 +141,6 @@ function prismAlongX(profileYZ: ReadonlyArray<readonly [number, number]>, halfWi
   for (let i = 0; i < L.length; i++) {
     const j = (i + 1) % L.length;
     tris.push(L[i], L[j], R[j], L[i], R[j], R[i]);
-  }
-  return geometryFromTriangles(tris);
-}
-
-/**
- * Lofts an array of sculpted 8-point octagonal/chined cross-sections along Z
- * (sections ordered from +Z aft to -Z forward). Produces crisp angled aerospace
- * fuselages and tapered nacelles with ZERO boxy 90-degree rectangular walls.
- */
-function loftSectionsZ(
-  sections: ReadonlyArray<{
-    z: number;
-    xIn: number;
-    xOut: number;
-    yBot: number;
-    yTop: number;
-    bevelX?: number;
-    bevelY?: number;
-  }>
-): THREE.BufferGeometry {
-  const ringVerts = (s: (typeof sections)[number]): THREE.Vector3[] => {
-    const w = s.xOut - s.xIn;
-    const h = s.yTop - s.yBot;
-    const bx = s.bevelX ?? Math.min(0.24, w * 0.24);
-    const by = s.bevelY ?? Math.min(0.24, h * 0.28);
-    const { z, xIn, xOut, yBot, yTop } = s;
-    return [
-      v3(xIn + bx, yBot, z),
-      v3(xOut - bx, yBot, z),
-      v3(xOut, yBot + by, z),
-      v3(xOut, yTop - by, z),
-      v3(xOut - bx, yTop, z),
-      v3(xIn + bx, yTop, z),
-      v3(xIn, yTop - by, z),
-      v3(xIn, yBot + by, z),
-    ];
-  };
-  const rings = sections.map(ringVerts);
-  const tris: THREE.Vector3[] = [];
-  const n = 8;
-  for (let r = 0; r < rings.length - 1; r++) {
-    const a = rings[r];
-    const b = rings[r + 1];
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      // Sections run from +Z (a) to -Z (b) with rings wound CCW from +Z:
-      // (b[i]-a[i]) x (a[j]-a[i]) points strictly OUTWARD.
-      tris.push(a[i], b[i], b[j], a[i], b[j], a[j]);
-    }
-  }
-  const first = rings[0];
-  const last = rings[rings.length - 1];
-  for (let i = 1; i < n - 1; i++) {
-    tris.push(first[0], first[i], first[i + 1]);
-    tris.push(last[0], last[i + 1], last[i]);
   }
   return geometryFromTriangles(tris);
 }
@@ -234,7 +200,13 @@ function buildHullCubeBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
     { tint: pal.primary }
   );
 
-  // Flush naval-slate dorsal deck inlay & sleek thermal belly fairing
+  // Service rails and clamped tie-downs along the armor shoulders.
+  for (const side of [-1, 1]) {
+    batch.pipe(mats.metal, v3(side*.619,.545,-.8), v3(side*.619,.545,.8), .046, {tint:pal.steel});
+    for (const z of [-.56,.56]) batch.box(mech,[.15,.084,.14],{
+      pos:[side*.619,.572,z], rot:[0,0,-side*.68], tint:pal.steel,
+    });
+  }
   batch.add(
     armor,
     loftSectionsZ([
@@ -820,7 +792,8 @@ function buildCockpitBirdcageBlock({ mats, pal, spotLensMat }: BlockBuildContext
 // 3. PROPULSION BLOCKS (SCULPTED ROUNDED NACELLES & SHOULDER THRUSTER PODS)
 // ---------------------------------------------------------------------------
 
-function buildEngineMainBlock({ mats, pal, coilMat, throatMat, coreMat }: BlockBuildContext): BuiltBlockResult {
+function buildEngineMainBlock(ctx: BlockBuildContext): BuiltBlockResult {
+  const { mats, pal, coilMat, throatMat, coreMat } = ctx;
   const group = new THREE.Group();
   const batch = new PartBatch(UV_SCALE);
   const { armor, mech, metal, void: dark } = mats;
@@ -877,6 +850,8 @@ function buildEngineMainBlock({ mats, pal, coilMat, throatMat, coreMat }: BlockB
     ),
     { smooth: true, tint: 0x3b4452 }
   );
+  petalBell(batch, ctx, .714, 1.22, 14);
+  boltedFlange(batch, mats, pal, .846, .15, 10, {pos:[0,0,.844]});
   batch.add(coilMat, new THREE.TorusGeometry(0.56, 0.022, 6, 24), { pos: [0, 0, 1.2], smooth: true });
   batch.add(dark, new THREE.CircleGeometry(0.46, 20), { pos: [0, 0, 0.84] });
   batch.build(group);
@@ -1027,6 +1002,13 @@ function buildJumpRingBlock({ mats, pal, ringCoilMat }: BlockBuildContext): Buil
         tint: pal.steel,
       });
     }
+  }
+  for (let i=0; i<12; i++) {
+    const a = (i+.5)*TAU/12;
+    const quat = new THREE.Quaternion().setFromAxisAngle(Z_AXIS,a);
+    const pos: Triple = [Math.cos(a)*ringR,Math.sin(a)*ringR,0];
+    rb.box(metal,[.24,.49,.265],{pos,quat,tint:pal.steel});
+    rb.box(armor,[.162,.32,.301],{pos,quat,tint:i%3 ? pal.secondary : pal.accent});
   }
   rb.build(rotor);
   group.add(rotor);
@@ -1198,10 +1180,26 @@ function buildTailFinBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): 
     { smooth: true, tint: pal.primary }
   );
 
-  // Symmetrical sleek low-drag swept pearl-white stabilizer blade with crimson trailing tip
+  // Canted stabilizer and exposed hinge barrel.
   const finSub = new THREE.Group();
   finSub.position.set(0, -0.44, 0.12);
-  finSub.rotation.z = -side * 0.82;
+  finSub.rotation.z = -side * 0.62;
+  batch.add(armor, loftSectionsZ([
+    {z:1.92,xIn:-.66,xOut:.66,yBot:-.94,yTop:-.52},
+    {z:.24,xIn:-.78,xOut:.78,yBot:-1.03,yTop:-.18},
+    {z:-1.21,xIn:-.62,xOut:.62,yBot:-.98,yTop:-.48},
+    {z:-1.9,xIn:-.43,xOut:.43,yBot:-1.06,yTop:-.79},
+  ]),{tint:pal.secondary});
+  for(const sx of [-1,1]) {
+    batch.pipe(metal,v3(.67*sx,-.54,-.72),v3(.67*sx,-.54,1.05),.071,{tint:pal.copper});
+    for(let i=0;i<5;i++) batch.box(armor,[.29,.09,.076],{
+      pos:[sx*.51,-.19-i*.018,i*.21+.18], rot:[.4,0,0],tint:i===0?pal.accent:pal.steel,
+    });
+  }
+  batch.pipe(metal,v3(0,-.48,-.95),v3(0,-.48,.93),.17,{tint:pal.steel});
+  for(const z of [-.52,.53]) {
+    batch.pipe(armor,v3(0,-.48,z-.1),v3(0,-.48,z+.1),.211,{tint:pal.accent});
+  }
   const fb = new PartBatch(UV_SCALE);
 
   const blade = (ptsYZ: ReadonlyArray<readonly [number, number]>, halfW: number, tint: number): void => {
@@ -1245,7 +1243,7 @@ function buildTailFinBlock({ mats, pal }: BlockBuildContext, mirrorX: boolean): 
   batch.pipe(mech, v3(-side * 0.34, -0.36, -0.85), v3(-side * 0.34, -0.36, 2.75), 0.062, { tint: pal.frame });
   batch.build(group);
 
-  const tipWorld = v3(0, 2.58, 3.22).applyAxisAngle(Z_AXIS, -side * 0.82).add(v3(0, -0.44, 0.12));
+  const tipWorld = v3(0, 2.58, 3.22).applyAxisAngle(Z_AXIS, finSub.rotation.z).add(v3(0, -0.44, 0.12));
   return {
     group,
     strobeLocalPositions: [[tipWorld.x, tipWorld.y, tipWorld.z]],
@@ -1327,7 +1325,7 @@ function buildAirbrakeJawBlock({ mats, pal }: BlockBuildContext): BuiltBlockResu
 // 5. RETRACTABLE UNDERCARRIAGE POD BLOCK (TAPERED TEARDROP FAIRING)
 // ---------------------------------------------------------------------------
 
-function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult {
+function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): BuiltBlockResult {
   const group = new THREE.Group();
   const { armor, mech, metal, chrome, void: dark } = mats;
   const radius = SHIP_CONSTANTS.WHEEL_RADIUS;
@@ -1358,6 +1356,14 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
   chamferBox(ub, armor, [0.32, 0.18, 0.32], 0.04, { pos: [0, -0.82, 0], tint: pal.secondary });
   for (const sx of [-0.16, 0.16]) {
     ub.pipe(chrome, v3(sx, -0.1, 0), v3(sx, -1.08, 0), 0.025, { tint: pal.steel });
+  }
+  if (tandem) {
+    for (const z of [-.14,.14]) {
+      ub.pipe(metal, v3(0,-.08,z), v3(0,-1.08,z), .094, { tint:pal.steel });
+    }
+    for (let i=0; i<4; i++) {
+      ub.add(armor, new THREE.CylinderGeometry(.225,.225,.07,10), {pos:[0,-.28-i*.135,0], tint:pal.accent});
+    }
   }
   ub.build(leg);
 
@@ -1406,6 +1412,18 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
   wb.build(wheels);
   wheels.position.y = radius - ankleH;
   wheelWrap.add(wheels);
+  const trailer = tandem ? wheels.clone() : null;
+  if (trailer) {
+    wheels.position.z = -.49;
+    trailer.position.z = .49;
+    wheelWrap.add(trailer);
+    const linkage = new PartBatch(1.5);
+    chamferBox(linkage, metal, [.28,.264,1.28], .056, {pos:[0,radius-ankleH,0],tint:pal.steel});
+    linkage.pipe(chrome,v3(0,.29,0),v3(0,radius-ankleH,-.48),.055);
+    linkage.pipe(chrome,v3(0,.29,0),v3(0,radius-ankleH,.48),.055);
+    linkage.build(wheelWrap);
+    padGroup.scale.set(1.23,1,1.52);
+  }
   foot.add(padGroup, wheelWrap);
   group.add(foot);
 
@@ -1426,7 +1444,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
 
     const len = lerp(0.55, fullLength, travel) - strokeComp;
     const fold = (1 - travel) * 1.42;
-    leg.rotation.x = fold;
+    leg.rotation.x = -fold;
     piston.position.y = -(len - 0.48);
 
     const footY = hingeY - Math.cos(fold) * len;
@@ -1435,6 +1453,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext): BuiltBlockResult 
     padGroup.visible = mode !== 'WHEELS';
     wheelWrap.visible = mode === 'WHEELS';
     wheels.rotation.x = wheelAngle;
+    if (trailer) trailer.rotation.x = wheelAngle;
 
     const kneeY = hingeY - Math.cos(fold) * len * 0.5;
     const kneeZ = Math.sin(fold) * len * 0.5;

@@ -126,14 +126,15 @@ export class HangarBayRenderer {
     this.group.add(cart);
 
     // 5. Crisp 3-point industrial studio lighting
-    const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.5);
+    const keyLight = new THREE.DirectionalLight(0xffefd7, 3.15);
     keyLight.position.set(16, 18, -14);
-    const rimLight = new THREE.DirectionalLight(0x8ec8ff, 2.1);
+    const rimLight = new THREE.DirectionalLight(0x9ed9ff, 2.55);
     rimLight.position.set(-14, 9, 16);
     const underFill = new THREE.DirectionalLight(0xb8d4f0, 0.95);
     underFill.position.set(2, -10, 6);
-    const hemi = new THREE.HemisphereLight(0xdce8f8, 0x303844, 0.72);
-    this.group.add(keyLight, rimLight, underFill, hemi);
+    const hemi = new THREE.HemisphereLight(0xdce8f8, 0x5f6879, 1.18);
+    // Keep all three lights aimed at the chassis when the camera orbits.
+    this.group.add(keyLight, rimLight, underFill, hemi, keyLight.target, rimLight.target, underFill.target);
 
     // 6. Live 3D block-snap ghost preview boxes & glowing face highlight
     const boxGeo = new THREE.BoxGeometry(BLOCK_GRID * 1.02, BLOCK_GRID * 1.02, BLOCK_GRID * 1.02);

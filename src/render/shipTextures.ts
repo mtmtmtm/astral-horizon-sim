@@ -92,7 +92,7 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
   const u = size / 1024;
 
   const base = {
-    armor: { height: 0.6, rough: 0.42, metal: 0.16 },
+    armor: { height: 0.6, rough: 0.56, metal: 0.62 },
     mech: { height: 0.5, rough: 0.46, metal: 0.74 },
     thermal: { height: 0.6, rough: 0.66, metal: 0.22 },
   }[style];
@@ -136,12 +136,12 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
       style === 'thermal'
         ? createRng(Math.round(((p.x + size) % size) * 7 + p.y * 131) + seed)()
         : rng();
-    const gun = false;
+    const gun = style === 'armor' && tone < .07;
     let r: number;
     let g: number;
     let b: number;
     if (style === 'armor') {
-      const v = 238 + tone * 14;
+      const v = gun ? 201 + tone * 100 : 225 + tone * 22;
       [r, g, b] = [v - 1, v, Math.min(255, v + 4)];
     } else if (style === 'mech') {
       const v = 112 + tone * 52;
@@ -154,7 +154,7 @@ export function createSurfaceMaps(style: SurfaceStyle, size: number, seed: numbe
     albedo.fillRect(p.x, p.y, p.w, p.h);
     rough.fillStyle = grey(base.rough + (tone - 0.5) * 0.1 + (gun ? -0.05 : 0));
     rough.fillRect(p.x, p.y, p.w, p.h);
-    metal.fillStyle = grey(gun ? 0.36 : base.metal + (tone - 0.5) * 0.05);
+    metal.fillStyle = grey(gun ? 0.83 : base.metal + (tone - 0.5) * 0.05);
     metal.fillRect(p.x, p.y, p.w, p.h);
 
     // Plate heights differ slightly, with a chamfered edge next to each seam.
@@ -364,6 +364,11 @@ export function createReflectionEnvironment(): THREE.Texture {
   blob(330, 48, 96, 18, '170,205,240', 0.75);
   blob(430, 100, 44, 30, '255,226,190', 0.6);
   blob(230, 176, 90, 22, '120,96,78', 0.5);
+  // Narrow overhead work lights read as distinct bands on steel and polished rods.
+  ctx.fillStyle = '#e4effa';
+  for (const x of [21, 125, 267, 381]) ctx.fillRect(x, 85, 67, 7);
+  ctx.fillStyle = '#202738';
+  ctx.fillRect(0, 138, w, 13);
   const tex = new THREE.CanvasTexture(ctx.canvas);
   tex.mapping = THREE.EquirectangularReflectionMapping;
   tex.colorSpace = THREE.SRGBColorSpace;

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   BLOCK_GRID,
   getBlockDef,
@@ -23,6 +24,7 @@ export interface AssembledBlockShip {
   mainNozzles: Array<{ pos: THREE.Vector3; dir: THREE.Vector3 }>;
   /** 360-degree vectoring sub-engine pivots attached inside hull space. */
   subEnginePivots: Array<{ pivot: THREE.Group; front: boolean }>;
+  impellers: THREE.Group[];
   /** Placed jump-drive ring rotors + world centers in ship space. */
   jumpRings: Array<{ rotor: THREE.Group; center: THREE.Vector3 }>;
   /** Strobe & headlamp world positions in ship coordinates. */
@@ -66,8 +68,8 @@ export function assembleBlockShip(
   const finish = getFinishDef(blueprint.finish);
   const palette = buildMechPalette(finish, blueprint.wear);
 
-  mats.armor.roughness = THREE.MathUtils.lerp(0.44, 0.88, blueprint.wear);
-  mats.armor.envMapIntensity = THREE.MathUtils.lerp(1.18, 0.72, blueprint.wear);
+  mats.armor.roughness = THREE.MathUtils.lerp(.68, 1, blueprint.wear);
+  mats.armor.envMapIntensity = THREE.MathUtils.lerp(1.26, .85, blueprint.wear);
   mats.mech.envMapIntensity = THREE.MathUtils.lerp(1.05, 0.72, blueprint.wear);
 
   const ctx: BlockBuildContext = { mats, pal: palette, ...hooks };
@@ -172,6 +174,32 @@ export function assembleBlockShip(
     }
   }
 
+  // Block-level batches are stationary relative to the grid. Articulated
+  // parts live in child groups, and snap boxes are in a separate raycast tree.
+  const batches = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  for (const { res } of built) {
+    res.group.updateMatrix();
+    for (const mesh of [...res.group.children]) {
+      if (!(mesh instanceof THREE.Mesh) || !mesh.userData.staticBatch) continue;
+      const geometry = mesh.geometry as THREE.BufferGeometry;
+      geometry.applyMatrix4(res.group.matrix);
+      res.group.remove(mesh);
+      const bucket = batches.get(mesh.material);
+      if (bucket) bucket.push(geometry);
+      else batches.set(mesh.material, [geometry]);
+    }
+    if (!res.group.children.length) hullRoot.remove(res.group);
+  }
+  for (const [material, pieces] of batches) {
+    if (pieces.length === 1) hullRoot.add(new THREE.Mesh(pieces[0], material));
+    else {
+      const merged = mergeGeometries(pieces);
+      if (!merged) throw new Error('Incompatible hull geometry');
+      hullRoot.add(new THREE.Mesh(merged, material));
+      for (const piece of pieces) piece.dispose();
+    }
+  }
+
   return {
     blueprint,
     palette,
@@ -179,6 +207,7 @@ export function assembleBlockShip(
     cockpitEye,
     mainNozzles,
     subEnginePivots,
+    impellers: built.flatMap(({ res }) => res.impeller ? [res.impeller] : []),
     jumpRings,
     strobes,
     headlamps,

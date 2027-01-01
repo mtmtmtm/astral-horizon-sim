@@ -785,6 +785,8 @@ export class GameEngine {
   private closeHangar(applied: boolean): void {
     if (!this.hangarOpen) return;
     this.hangarOpen = false;
+    this.camera.zoom = 1;
+    this.camera.clearViewOffset();
     this.hangarHoveredHit = null;
     this.hangarBay.updateBuildGhost(null);
     this.hangarUI.setOpen(false);
@@ -970,7 +972,7 @@ export class GameEngine {
   private applyHangarCameraPreset(preset: HangarCameraPreset): void {
     this.hangarCamPreset = preset;
     const presets: Record<Exclude<HangarCameraPreset, 'cockpit'>, { yaw: number; pitch: number; dist: number; target: [number, number, number] }> = {
-      overview: { yaw: 2.42, pitch: 0.28, dist: 23, target: [0, 0.2, 0] },
+      overview: { yaw: 2.36, pitch: 0.36, dist: 21, target: [0, 0, -1] },
       bow: { yaw: 2.65, pitch: 0.2, dist: 19, target: [0, 0.3, -2.0] },
       chase: { yaw: 0.46, pitch: 0.26, dist: 22, target: [0, 0.4, 1.2] },
       profile: { yaw: Math.PI * 0.5, pitch: 0.08, dist: 23, target: [0, 0.0, 0] },
@@ -1602,6 +1604,13 @@ export class GameEngine {
       this.camera.fov += (BASE_FOV - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();
     }
+
+    // Fit the model in the gap between panels. A view offset also keeps
+    // raycasting accurate when only one sidebar is present.
+    const area = this.hangarUI.viewport.getBoundingClientRect();
+    const width = this.canvas.clientWidth, height = this.canvas.clientHeight;
+    this.camera.zoom = isCockpit ? 1 : Math.max(.1, Math.min(1.12, area.width / height * .763, area.height / height * 1.42));
+    this.camera.setViewOffset(width,height,(width-area.left-area.right)*.5,(height-area.top-area.bottom)*.5,width,height);
 
     const tb = this.hangarTestbench;
     let wings = tb.wings;

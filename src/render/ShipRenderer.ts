@@ -58,6 +58,10 @@ function disposeTree(
     m.dispose();
   }
   for (const g of geometries) g.dispose();
+  // Canopy glass borrows the hull's environment during blueprint swaps.
+  for (const shared of keepMaterials ?? []) {
+    if (shared instanceof THREE.MeshStandardMaterial && shared.envMap) textures.delete(shared.envMap);
+  }
   for (const t of textures) t.dispose();
 }
 
@@ -724,6 +728,9 @@ export class ShipRenderer {
 
     const throttle = clamp(ship.throttle, 0, 1);
     const sub = clamp(ship.subEngineThrottle, 0, 1);
+    for (const fan of this.rig.impellers) {
+      fan.rotation.y = (fan.rotation.y + dt * (1.4 + throttle * 13 + sub * 21)) % TAU;
+    }
     this.updateSpotlights(ship, dt);
 
     if (cockpit) {

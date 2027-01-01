@@ -83,10 +83,11 @@ export function defaultBuildToolState(): HangarBuildToolState {
  */
 export class HangarUI {
   readonly root: HTMLElement;
+  readonly viewport: HTMLElement;
   private readonly callbacks: HangarCallbacks;
 
   private open = false;
-  private activeTab: ActivePaletteTab = 'hull';
+  private activeTab: ActivePaletteTab = 'presets';
   private draftBlueprint: BlockShipBlueprint = createDefaultBlueprint();
   private toolState: HangarBuildToolState = defaultBuildToolState();
   private testbench: HangarTestbenchState = defaultTestbenchState();
@@ -132,6 +133,7 @@ export class HangarUI {
     this.callbacks = callbacks;
     this.root = el('div', 'ah-hangar', container);
     this.root.hidden = true;
+    this.viewport = el('div', 'ah-hangar-viewport', this.root);
     this.buildTopBar();
     this.buildLeftPanel();
     this.buildRightPanel();
@@ -210,12 +212,12 @@ export class HangarUI {
   private buildTopBar(): void {
     const bar = el('header', 'ah-hangar-top ah-hangar-panel ah-panel', this.root);
     const brand = el('div', 'ah-hangar-brand', bar);
-    el('span', 'ah-hangar-kicker', brand, 'FREEFORM BOX CONSTRUCTOR · CLICK ANY FACE TO SNAP');
+    el('span', 'ah-hangar-kicker', brand, 'MODULAR ASSEMBLY BAY');
     el('strong', 'ah-hangar-title', brand, 'ASTRAL SHIPWORKS');
 
     // Freeform build tools right in the top bar
     const tools = el('div', 'ah-hangar-cams', bar);
-    this.placeBtn = button('ah-btn ah-btn--sm', tools, 'SNAP BOX', 'Left-click any face to connect a block', () => {
+    this.placeBtn = button('ah-btn ah-btn--sm', tools, 'FIT PART', 'Left-click any face to connect a block', () => {
       this.toolState.tool = 'place';
       this.syncToolButtons();
       this.callbacks.onToolStateChange({ ...this.toolState });
@@ -343,7 +345,7 @@ export class HangarUI {
       'p',
       'ah-hangar-note',
       panel,
-      'Left-click any face to snap a box · Right-click any block to remove · Drag viewport to orbit · R rotate · X mirror.'
+      'Click a face to fit a part. Right-click to remove it. Drag to orbit and scroll to zoom.'
     );
   }
 
@@ -455,6 +457,8 @@ export class HangarUI {
   // -------------------------------------------------------------------------
 
   private selectTab(tab: ActivePaletteTab): void {
+    this.cardsGrid.scrollTop = 0;
+    this.cardsGrid.scrollLeft = 0;
     this.activeTab = tab;
     this.updateTabActiveState();
     this.renderCards();
@@ -497,22 +501,27 @@ export class HangarUI {
     this.cardsGrid.replaceChildren();
 
     if (this.activeTab === 'presets') {
-      setText(this.cardsTitle, 'Curated Block Blueprints');
-      setText(this.cardsSubtitle, 'Load any starter craft and freely modify or expand it');
+      setText(this.cardsTitle, 'Fleet blueprints');
+      setText(this.cardsSubtitle, 'Choose a ship to preview and customize');
       for (const preset of BLOCK_SHIP_PRESETS) {
         const card = document.createElement('button');
         card.type = 'button';
         card.className = 'ah-hangar-card';
-        card.dataset.selected = String(this.draftBlueprint.name === preset.name);
+        const model = preset.create();
+        card.dataset.selected = String(this.draftBlueprint.name === model.name);
+        const preview = el('img', 'ah-fleet-preview', card);
+        preview.src = '/fleet/' + preset.id + '.png';
+        preview.alt = '';
+        preview.loading = 'lazy';
         card.addEventListener('click', () => {
-          this.draftBlueprint = preset.create();
+          this.draftBlueprint = cloneBlueprint(model);
           this.renderCards();
           this.renderSpecs();
           this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));
         });
         const top = el('div', 'ah-hangar-card-top', card);
-        el('span', 'ah-hangar-card-code', top, 'BLUEPRINT');
-        el('span', 'ah-hangar-card-pill', top, `${preset.create().blocks.length} BOXES`);
+        el('span', 'ah-hangar-card-code', top, computeBlockShipSpec(model).dryMassTons.toFixed(1) + ' t');
+        el('span', 'ah-hangar-card-pill', top, `${model.blocks.length} PARTS`);
         el('strong', 'ah-hangar-card-name', card, preset.name);
         el('span', 'ah-hangar-card-tag', card, preset.tagline);
         this.cardsGrid.append(card);

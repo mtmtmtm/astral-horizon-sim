@@ -38,7 +38,19 @@ export type BlockTypeId =
   | 'engine-main'
   | 'engine-vtol'
   | 'jump-ring'
-  | 'gear-oleo';
+  | 'gear-oleo'
+  | 'cockpit-foundry'
+  | 'hull-breaker'
+  | 'hull-mantle'
+  | 'hull-exchanger'
+  | 'hull-turbine'
+  | 'hull-conduit'
+  | 'fuel-drum'
+  | 'hull-jack'
+  | 'engine-kiln'
+  | 'engine-trunnion'
+  | 'wing-delta'
+  | 'gear-bogie';
 
 export interface BlockDefinition {
   id: BlockTypeId;
@@ -291,6 +303,67 @@ export const BLOCK_CATALOG: readonly BlockDefinition[] = [
     perf: { gearStrength: 1.0 },
     swatch: '#d69226',
   },
+  // AH2 share codes store catalog indices. Append new parts after the original sixteen.
+  {
+    id: 'cockpit-foundry', category: 'command', code: 'CMD-03', name: 'Foundry Bridge',
+    tagline: 'Armored observation slit · reinforced ribs · twin lamps',
+    massTons: 8.9, isCommand: true, perf: { rcsBonus: .19 }, swatch: '#67deed',
+  },
+  {
+    id: 'hull-breaker', category: 'hull', code: 'HL-08', name: 'Breaker Prow',
+    tagline: 'Long chisel nose · paired sensor rails · skid plate',
+    massTons: 3.6, perf: { glideLift: .07, gearStrength: .15 }, swatch: '#b2bcc8',
+  },
+  {
+    id: 'hull-mantle', category: 'hull', code: 'HL-09', name: 'Mantle Plating',
+    tagline: 'Overlapping cast armor · recessed tie-downs',
+    massTons: 3.1, perf: { gearStrength: .32 }, swatch: '#aeb9c5',
+  },
+  {
+    id: 'hull-exchanger', category: 'hull', code: 'HL-10', name: 'Heat Exchanger',
+    tagline: 'Recessed cooling fins · copper return headers',
+    massTons: 2.4, perf: { mainThrust: .035 }, swatch: '#ce8043',
+  },
+  {
+    id: 'hull-turbine', category: 'hull', code: 'HL-11', name: 'Cyclone Intake',
+    tagline: 'Radial impeller · protective grille · shrouded intake',
+    massTons: 2.8, perf: { vtolThrust: .055 }, swatch: '#768698',
+  },
+  {
+    id: 'hull-conduit', category: 'hull', code: 'HL-12', name: 'Pressure Manifold',
+    tagline: 'Braided lines · armored pressure couplings',
+    massTons: 1.7, perf: { fuelCapacity: .24 }, swatch: '#cf7643',
+  },
+  {
+    id: 'fuel-drum', category: 'hull', code: 'HL-13', name: 'Caged Cryotank',
+    tagline: 'Banded cryogenic drum · crash rails · extended range',
+    massTons: 3.3, perf: { fuelCapacity: 1.55 }, swatch: '#e59b32',
+  },
+  {
+    id: 'hull-jack', category: 'hull', code: 'HL-14', name: 'Hydraulic Spine',
+    tagline: 'Load-bearing twin rams · forged clevis mounts',
+    massTons: 2.4, perf: { gearStrength: .24, rcsBonus: .03 }, swatch: '#adb7c4',
+  },
+  {
+    id: 'engine-kiln', category: 'propulsion', code: 'PR-04', name: 'Kiln Heavy Drive',
+    tagline: 'Segmented exhaust petals · annular plasma chamber',
+    massTons: 6.6, perf: { mainThrust: .59 }, swatch: '#ff9a39',
+  },
+  {
+    id: 'engine-trunnion', category: 'propulsion', code: 'PR-05', name: 'Trunnion Lift Engine',
+    tagline: 'Exposed bearings · full rotation · high lift',
+    massTons: 3.4, perf: { vtolThrust: .32 }, swatch: '#df8741',
+  },
+  {
+    id: 'wing-delta', category: 'aero', code: 'AE-04', name: 'Hammerhead Delta',
+    tagline: 'Wide folding wing · hydraulic drive · armored spar [J]',
+    massTons: 4.5, perf: { glideLift: .64, rcsBonus: .05 }, swatch: '#b5c1ce',
+  },
+  {
+    id: 'gear-bogie', category: 'gear', code: 'LG-02', name: 'Tandem Bogie',
+    tagline: 'Four-wheel truck · reinforced landing pad [G / U]',
+    massTons: 2.7, perf: { gearStrength: 1.4 }, swatch: '#d79436',
+  },
 ];
 
 const BLOCK_MAP = new Map<BlockTypeId, BlockDefinition>(BLOCK_CATALOG.map((b) => [b.id, b]));
@@ -346,6 +419,100 @@ function mirrorPair(
   ];
 }
 
+// A run describes a continuous fore-to-aft member. Off-axis runs are built
+// on both sides using the same mirror rules as the player's placement tool.
+function run(x: number, y: number, z: number, ...types: BlockTypeId[]): PlacedBlock[] {
+  return types.flatMap((type, i) => mirrorPair(type, x, y, z + i));
+}
+
+const industrialFleet = [
+  {
+    id: 'iron-atlas',
+    name: 'Iron Atlas',
+    tagline: 'Heavy cruiser · armored prow, twin Kiln drives and folding delta wings',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Iron Atlas', finish: 'yard-steel', wear: .29,
+      blocks: [
+        ...run(0, 0, -6, 'hull-breaker', 'hull-mantle', 'hull-mantle', 'hull-cube',
+          'hull-cube', 'fuel-tank', 'reactor-core', 'fuel-tank', 'hull-mantle',
+          'hull-exchanger', 'hull-jack', 'jump-ring'),
+        ...run(0, 1, -3, 'cockpit-foundry', 'hull-exchanger', 'hull-conduit',
+          'hull-turbine', 'airbrake-jaw', 'airbrake-jaw'),
+        ...run(1, 0, -4, 'hull-wedge', 'hull-mantle', 'hull-jack', 'hull-conduit',
+          'fuel-tank', 'hull-mantle', 'hull-mantle', 'hull-exchanger', 'hull-jack'),
+        ...run(2, 0, -2, 'engine-trunnion', 'hull-mantle', 'hull-turbine',
+          'hull-mantle', 'hull-exchanger', 'hull-conduit', 'engine-kiln'),
+        ...run(2, 1, 2, 'tail-fin'),
+        ...run(3, 0, 1, 'wing-delta'),
+        ...run(3, 0, 3, 'engine-trunnion'),
+        ...run(1, -1, -3, 'gear-bogie'),
+        ...run(2, -1, 2, 'gear-bogie'),
+      ],
+    }),
+  },
+  {
+    id: 'prospector',
+    name: 'Prospector IX',
+    tagline: 'Salvage tug · forked bow, open crane arms and triple thrust',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Prospector IX', finish: 'hazard-ochre', wear: .49,
+      blocks: [
+        ...run(0, 0, -2, 'hull-wedge', 'reactor-core', 'fuel-drum', 'hull-conduit', 'engine-kiln'),
+        ...run(0, 1, -1, 'cockpit-foundry', 'hull-turbine', 'airbrake-jaw'),
+        ...run(1, 0, -1, 'hull-mantle', 'hull-jack', 'hull-truss', 'hull-exchanger'),
+        ...run(2, 0, -5, 'hull-wedge', 'hull-jack', 'hull-truss', 'hull-jack',
+          'hull-mantle', 'fuel-drum', 'fuel-drum', 'hull-exchanger', 'engine-main'),
+        ...run(3, 0, -2, 'engine-trunnion'),
+        ...run(3, 0, 0, 'wing-sweep'),
+        ...run(3, 0, 2, 'engine-trunnion'),
+        ...run(2, -1, -2, 'gear-bogie'),
+        ...run(2, -1, 1, 'gear-bogie'),
+      ],
+    }),
+  },
+  {
+    id: 'black-kite',
+    name: 'Black Kite',
+    tagline: 'Fast atmospheric scout · needle nose, swept armor and a central turbine',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Black Kite', finish: 'burnt-gunmetal', wear: .14,
+      blocks: [
+        ...run(0, 0, -5, 'hull-lance', 'hull-mantle', 'hull-mantle', 'hull-cube',
+          'fuel-tank', 'reactor-core', 'fuel-tank', 'hull-conduit', 'engine-kiln'),
+        ...run(0, 1, -2, 'cockpit-birdcage', 'hull-turbine', 'airbrake-jaw'),
+        ...run(1, 0, -2, 'hull-wedge', 'hull-mantle', 'hull-exchanger',
+          'hull-jack', 'hull-mantle', 'tail-fin'),
+        ...run(2, 0, -1, 'engine-vtol', 'wing-delta', 'hull-conduit', 'engine-trunnion'),
+        ...run(0, -1, -3, 'gear-oleo'),
+        ...run(1, -1, 1, 'gear-oleo'),
+      ],
+    }),
+  },
+  {
+    id: 'longhaul',
+    name: 'Longhaul 72',
+    tagline: 'Orbital tanker · four drive bells, exposed cryogenic banks and a raised bridge',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Longhaul 72', finish: 'argama-pearl', wear: .42,
+      blocks: [
+        ...run(0, 0, -6, 'hull-wedge', 'hull-mantle', 'hull-mantle', 'hull-jack',
+          'hull-truss', 'hull-conduit', 'reactor-core', 'hull-truss', 'hull-jack',
+          'hull-mantle', 'hull-exchanger', 'jump-ring'),
+        ...run(0, 1, -4, 'cockpit-foundry', 'hull-mantle', 'hull-exchanger'),
+        ...run(0, 1, 2, 'airbrake-jaw', 'airbrake-jaw'),
+        ...run(1, 0, -4, 'hull-wedge', 'hull-mantle', 'hull-jack', 'fuel-drum',
+          'fuel-drum', 'fuel-drum', 'hull-jack', 'hull-conduit', 'engine-main'),
+        ...run(2, 0, -3, 'engine-trunnion', 'hull-truss', 'fuel-drum', 'fuel-drum',
+          'fuel-drum', 'hull-truss', 'hull-mantle', 'hull-exchanger', 'engine-kiln'),
+        ...run(3, 0, 1, 'wing-sweep'),
+        ...run(3, 0, 3, 'engine-trunnion'),
+        ...run(1, -1, -3, 'gear-bogie'),
+        ...run(2, -1, 3, 'gear-bogie'),
+      ],
+    }),
+  },
+];
+
 /** Curated starter presets built purely from connected aerospace mecha blocks. */
 export const BLOCK_SHIP_PRESETS: ReadonlyArray<{
   id: string;
@@ -353,6 +520,7 @@ export const BLOCK_SHIP_PRESETS: ReadonlyArray<{
   tagline: string;
   create: () => BlockShipBlueprint;
 }> = [
+  ...industrialFleet,
   {
     id: 'argama-vanguard',
     name: 'Argama Vanguard',
@@ -657,7 +825,7 @@ function clamp(v: number, lo: number, hi: number): number {
 
 /**
  * Derives autopilot-safe bounded flight constants from any player-built block ship.
- * The default Rivetkeel Heavy preset lands cleanly near baseline SHIP_CONSTANTS,
+ * The Rivetkeel Heavy preset lands cleanly near baseline SHIP_CONSTANTS,
  * while adding thrusters, wings, fuel drums, airbrakes, or gear visibly shifts
  * performance inside certified autopilot bounds.
  */
@@ -695,12 +863,12 @@ export function computeBlockShipSpec(raw?: Partial<BlockShipBlueprint> | null): 
     gearScore += def.perf.gearStrength ?? 0;
 
     if (def.isCommand) counts.command++;
-    if (b.type === 'engine-main') counts.mainEngines++;
-    if (b.type === 'engine-vtol') counts.vtolPods++;
-    if (b.type === 'wing-sweep') counts.wings++;
+    if (b.type === 'engine-main' || b.type === 'engine-kiln') counts.mainEngines++;
+    if (b.type === 'engine-vtol' || b.type === 'engine-trunnion') counts.vtolPods++;
+    if (b.type === 'wing-sweep' || b.type === 'wing-delta') counts.wings++;
     if (b.type === 'airbrake-jaw') counts.airbrakes++;
-    if (b.type === 'fuel-tank') counts.fuelTanks++;
-    if (b.type === 'gear-oleo') counts.gearPods++;
+    if (b.type === 'fuel-tank' || b.type === 'fuel-drum') counts.fuelTanks++;
+    if (b.type === 'gear-oleo' || b.type === 'gear-bogie') counts.gearPods++;
     if (b.type === 'jump-ring') counts.jumpRings++;
   }
 
@@ -740,9 +908,9 @@ export function computeBlockShipSpec(raw?: Partial<BlockShipBlueprint> | null): 
   };
 
   const warnings: string[] = [];
-  if (counts.mainEngines === 0) warnings.push('No Furnace Main Drive — backup thruster active');
-  if (counts.vtolPods === 0) warnings.push('No 360° Vector Pods — backup VTOL active');
-  if (counts.gearPods === 0) warnings.push('No Atlas Gear Pods — belly skid touchdown');
+  if (counts.mainEngines === 0) warnings.push('No main drive — backup thruster active');
+  if (counts.vtolPods === 0) warnings.push('No lift engines — backup VTOL active');
+  if (counts.gearPods === 0) warnings.push('No landing gear — belly skid touchdown');
 
   return {
     blueprint,

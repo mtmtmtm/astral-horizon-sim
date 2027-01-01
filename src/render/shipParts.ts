@@ -122,6 +122,57 @@ export function slabGeometry(quad: Quad, outwardHint: THREE.Vector3, thickness: 
   return geometryFromTriangles(tris);
 }
 
+/** Chined sections ordered from the stern (+Z) toward the nose. */
+export function loftSectionsZ(
+  sections: ReadonlyArray<{
+    z: number;
+    xIn: number;
+    xOut: number;
+    yBot: number;
+    yTop: number;
+    bevelX?: number;
+    bevelY?: number;
+  }>
+): THREE.BufferGeometry {
+  const ringVerts = (s: (typeof sections)[number]): THREE.Vector3[] => {
+    const w = s.xOut - s.xIn;
+    const h = s.yTop - s.yBot;
+    const bx = s.bevelX ?? Math.min(0.24, w * 0.24);
+    const by = s.bevelY ?? Math.min(0.24, h * 0.28);
+    const { z, xIn, xOut, yBot, yTop } = s;
+    return [
+      v3(xIn + bx, yBot, z),
+      v3(xOut - bx, yBot, z),
+      v3(xOut, yBot + by, z),
+      v3(xOut, yTop - by, z),
+      v3(xOut - bx, yTop, z),
+      v3(xIn + bx, yTop, z),
+      v3(xIn, yTop - by, z),
+      v3(xIn, yBot + by, z),
+    ];
+  };
+  const rings = sections.map(ringVerts);
+  const tris: THREE.Vector3[] = [];
+  const n = 8;
+  for (let r = 0; r < rings.length - 1; r++) {
+    const a = rings[r];
+    const b = rings[r + 1];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      // Sections run from +Z (a) to -Z (b) with rings wound CCW from +Z:
+      // (b[i]-a[i]) x (a[j]-a[i]) points strictly OUTWARD.
+      tris.push(a[i], b[i], b[j], a[i], b[j], a[j]);
+    }
+  }
+  const first = rings[0];
+  const last = rings[rings.length - 1];
+  for (let i = 1; i < n - 1; i++) {
+    tris.push(first[0], first[i], first[i + 1]);
+    tris.push(last[0], last[i + 1], last[i]);
+  }
+  return geometryFromTriangles(tris);
+}
+
 export function latheZ(profile: ReadonlyArray<readonly [radius: number, z: number]>, segments: number): THREE.BufferGeometry {
   const g = new THREE.LatheGeometry(profile.map(([r, z]) => new THREE.Vector2(r, z)), segments);
   g.rotateX(Math.PI / 2);
@@ -183,7 +234,11 @@ export class PartBatch {
     for (const [mat, geos] of this.buckets) {
       const merged = mergeGeometries(geos, false);
       for (const g of geos) g.dispose();
-      if (merged) parent.add(new THREE.Mesh(merged, mat));
+      if (merged) {
+        const mesh = new THREE.Mesh(merged, mat);
+        mesh.userData.staticBatch = true;
+        parent.add(mesh);
+      }
     }
     this.buckets.clear();
   }

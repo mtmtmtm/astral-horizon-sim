@@ -3189,6 +3189,11 @@
 .ah-hangar[hidden] {
   display: none !important;
 }
+.ah-hangar-viewport {
+  grid-column: 2;
+  grid-row: 2;
+  pointer-events: none;
+}
 .ah-hangar-panel {
   pointer-events: auto;
 }
@@ -3291,6 +3296,8 @@
   flex: 1 1 auto;
 }
 .ah-hangar-card {
+  flex-shrink: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -3316,6 +3323,12 @@
 .ah-hangar-card[data-locked='true'] {
   opacity: 0.56;
   cursor: not-allowed;
+}
+.ah-fleet-preview {
+  width: 100%;
+  height: 98px;
+  object-fit: contain;
+  background: radial-gradient(ellipse at center, rgba(102,156,182,.16), transparent 73%);
 }
 .ah-hangar-card-top {
   width: 100%;
@@ -3542,7 +3555,7 @@
   font-size: 11px !important;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1130px) {
   .ah-hangar {
     grid-template-columns: 240px 1fr;
     grid-template-rows: auto 1fr auto;
@@ -3551,16 +3564,49 @@
     display: none;
   }
 }
+@media (max-width: 960px) {
+  .ah-hangar { gap: 6px; padding: 7px; }
+  .ah-hangar-top, .ah-hangar-bottom, .ah-hangar-left { gap: 6px; padding: 7px; }
+  .ah-hangar-brand, .ah-hangar-slot-sub { display: none; }
+  .ah-hangar .ah-btn--sm { font-size: 10px !important; padding: 6px !important; }
+  .ah-hangar-cams, .ah-hangar-actions { gap: 4px; }
+  .ah-hangar-bottom { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .ah-hangar-toggles { grid-column: 1 / -1; flex-wrap: nowrap; overflow-x: auto; }
+  .ah-hangar-toggles button { flex-shrink: 0; }
+  .ah-hangar-slider { min-width: 0; }
+  .ah-hangar-slider input[type='range'] { min-width: 0; margin: 0; }
+  .ah-hangar-tab { padding: 6px 3px; }
+  .ah-hangar-slot-head { display: none; }
+  .ah-fleet-preview { height: 66px; }
+}
 @media (max-width: 680px) {
   .ah-hangar {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr auto auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
   }
+  .ah-hangar-top { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .ah-hangar-cams, .ah-hangar-actions, .ah-hangar-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .ah-hangar-top button, .ah-hangar-tab { flex: 1 0 auto; }
+  .ah-hangar-tab { font-size: 9px; letter-spacing: 0; }
+  .ah-hangar-viewport { grid-column: 1; }
   .ah-hangar-left {
     grid-column: 1;
     grid-row: 3;
-    max-height: 32vh;
+    max-height: min(215px, 29vh);
   }
+  .ah-hangar-cards {
+    flex-direction: row;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+  }
+  .ah-hangar-card { width: 164px; padding: 7px; scroll-snap-align: start; }
+  .ah-hangar-card-tag { font-size: 10px; }
+  .ah-hangar-slider-top { font-size: 9px; flex-direction: column; gap: 1px; }
+  .ah-hangar-slider-top .ah-label { font-size: 9px; }
   .ah-hangar-bottom {
     grid-row: 4;
   }
