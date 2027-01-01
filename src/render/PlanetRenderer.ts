@@ -1,7 +1,11 @@
+import { AureliaWilds } from './AureliaWilds.ts';
+import { runwayFrame } from '../core/runway.ts';
+import { AureliaPort, CITY } from './AureliaPort.ts';
+import { AureliaClouds, CLOUD_SHADOW_GLSL } from './AureliaClouds.ts';
 import { buildRunway } from './Runway.ts';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { SHIP_CONSTANTS } from '../core/constants.ts';
+import { GALAXY_CONSTANTS, SHIP_CONSTANTS } from '../core/constants.ts';
 import { getQualityProfile } from '../core/device.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import type { PlanetDef, Vec3 } from '../core/types.ts';
@@ -146,6 +150,10 @@ function makeNoiseVolume(): THREE.Data3DTexture {
 const VERT = /* glsl */ `
 #include <common>
 #include <logdepthbuf_pars_vertex>
+#ifdef AURELIA
+  #include <shadowmap_pars_vertex>
+  uniform float uTime;
+#endif
 varying vec3 vEyePos;
 varying vec3 vPlanet;
 #ifdef SURFACE
@@ -166,6 +174,12 @@ void main() {
     #ifdef WATER
       // Raise the same patch to sea level, retaining the skirt drop.
       vec3 delta = normalize(aPlanet) * (uSea - aHeight);
+      #ifdef AURELIA
+        float near = 1.0 - smoothstep(250., 1100., length((modelMatrix * vec4(pos + delta, 1.)).xyz));
+        float crest = sin(dot(aPlanet,vec3(.079,.041,.063)) - uTime * .89)
+                    + .46 * sin(dot(aPlanet,vec3(.073,-.091,-.111)) - uTime * 1.28);
+        delta += normalize(aPlanet) * (crest * .43 * near * smoothstep(0., 6., uSea - aHeight));
+      #endif
       pos += delta;
       vPlanet += delta;
     #endif
@@ -175,6 +189,9 @@ void main() {
     vPlanet = mat3(modelMatrix) * position;
   #endif
   vEyePos = (modelMatrix * vec4(pos, 1.0)).xyz;
+  #if defined(AURELIA) && defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+    vDirectionalShadowCoord[0] = directionalShadowMatrix[0] * vec4(vEyePos, 1.);
+  #endif
   gl_Position = projectionMatrix * viewMatrix * vec4(vEyePos, 1.0);
   #include <logdepthbuf_vertex>
 }
@@ -193,6 +210,20 @@ vec4 field(vec3 p) {
   return texture(uNoise, (p + uSeed) / 64.0) - 0.5;
 }
 float noise3(vec3 p) { return field(p).a; }
+#ifdef AURELIA
+  #include <packing>
+  #include <shadowmap_pars_fragment>
+  ${CLOUD_SHADOW_GLSL}
+  float localShadow() {
+    #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+      DirectionalLightShadow sh = directionalLightShadows[0];
+      return getShadow(directionalShadowMap[0], sh.shadowMapSize, sh.shadowIntensity, sh.shadowBias,
+                       sh.shadowRadius, vDirectionalShadowCoord[0]);
+    #else
+      return 1.;
+    #endif
+  }
+#endif
 float dusk(float sun) { return exp(-56.0 * sun * sun); }
 vec3 sunlight(float sun) {
   return mix(uStar, uSunsetColor, dusk(sun) * min(1.0, uDensity) * 0.87);
@@ -207,6 +238,11 @@ vec3 airlight(vec3 col, vec3 up, float sun) {
   float distanceFog = 1.0 - exp(-length(vEyePos) / max(1.0, uScaleHeight * 2.8));
   float amount = distanceFog * (0.02 + 0.43 * pow4(grazing)) * min(1.3, uDensity);
   vec3 haze = uAtmoColor * (0.008 + 0.46 * smoothstep(-0.23, 0.42, sun));
+  #ifdef AURELIA
+    float layer = (1. - exp(-length(vEyePos) * .000064)) * pow(grazing, 1.4);
+    amount = max(amount, layer * .80);
+    haze += vec3(.13,.125,.10) * smoothstep(-.12,.45,sun) * grazing;
+  #endif
   return mix(col, haze + uSunsetColor * dusk(sun) * 0.44, amount);
 }
 `;
@@ -225,6 +261,9 @@ varying float vHeight;
 uniform float uAmplitude, uSea;
 uniform bool uCities, uVolcanic, uGlints, uGas;
 uniform vec3 uPad, uOutpost;
+#ifdef AURELIA
+uniform vec3 uCityEast, uCityRight;
+#endif
 
 // Surface gradients from three orthogonal sections of the noise volume.
 vec4 triplanar(vec3 p, vec3 n) {
@@ -290,12 +329,66 @@ void main() {
     albedo = mix(albedo * 1.04, stone * (0.62 + 0.16 * layers), cliff);
     albedo *= 1.0 + 0.32 * broad + 0.22 * rock.a * nearDetail + 0.31 * grain.a * nearDetail;
 
+    #ifdef AURELIA
+      float valley = 1. - smoothstep(14000., 30000., length(up - uPad) * uRadius);
+      float meadow = (1. - cliff) * valley * (1. - smoothstep(700.,1100.,vHeight));
+      float flecks = noise3(vPlanet * .051) + .48 * rock.a + grain.a * .25;
+      vec3 grasses = mix(vec3(.052,.155,.053), vec3(.50,.53,.11), smoothstep(-.55,.55,flecks + broad * .38));
+      float green = smoothstep(29., 49., length(up - uPad) * uRadius) * smoothstep(4.,35.,vHeight);
+      albedo = mix(albedo, grasses, meadow * green * .53);
+      // Wind scours steep faces. Broken bands of snow cling to high ledges.
+      float slope = 1. - dot(n,up);
+      vec3 face = vPlanet - up * vHeight * .63;
+      float fissure = noise3(face * .008) + .62 * noise3(face * .026) + .33 * noise3(face * .075);
+      float shelf = noise3(vPlanet * .003) + fissure * .68;
+      float snow = smoothstep(-110., 100., vHeight - 1570. + shelf*840. - slope*2850.);
+      vec3 shale = mix(vec3(.055,.071,.092), vec3(.32,.294,.26),
+                       smoothstep(-.45,.55,fissure + .21*layers + .32*broad));
+      vec3 alpine = mix(shale, vec3(.82,.89,.95) * (1. + .20*shelf), snow);
+      albedo = mix(albedo, alpine, valley * max(smoothstep(.035,.27,slope),
+                   smoothstep(790.,1260.,vHeight + shelf*240.)));
+      // Forest canopy at distances beyond the individual tree meshes.
+      float grove = noise3(vPlanet * .0025) + noise3(vPlanet * .011) * .46;
+      float stands = smoothstep(.025,.29,grove + .2 * flecks) * meadow * green;
+      albedo *= mix(vec3(1.),vec3(.19,.37,.42),stands * smoothstep(470.,1660.,length(vEyePos)));
+      // Paint streets directly onto terrain so LOD changes cannot bury the roads.
+      vec2 city = vec2(dot(up,uCityEast),dot(up,uCityRight));
+      // Contiguous apron, hangar hardstands and two links to the runway.
+      if (valley > 0. && city.x > -420. && city.x < 1680. && city.y < -34. && city.y > -418.) {
+        float link = min(abs(city.x - 1580.),abs(city.x + 325.));
+        float taxi = abs(city.y + 148.);
+        if (city.y < -118. || link < 15.) {
+          float joint = min(abs(fract(city.x/9.)-.5), abs(fract(city.y/9.)-.5));
+          float seam = (1. - smoothstep(.002,.014,joint)) * (1. - smoothstep(80.,350.,length(vEyePos)));
+          vec3 apron = mix(vec3(.055,.063,.074),vec3(.22,.235,.24),smoothstep(28.,29.,taxi));
+          float line = min(taxi, city.y > -148. ? link : abs(taxi - 24.));
+          albedo = mix(apron * (1. + grain.a*.29 + rock.a*.17 - seam*.38),vec3(.94,.59,.065),
+                       1. - smoothstep(.16,.35,line));
+        }
+      }
+      if (valley > 0. && city.x > ${CITY.along0}. && city.x < ${CITY.along1}.
+          && city.y > 770. && city.y < ${CITY.lat1}.) {
+        vec2 lot = vec2(${CITY.lotWidth}., ${CITY.lotDepth}.);
+        vec2 tile = mod(city - vec2(1140.,842.) + .5*lot,lot) - .5*lot;
+        vec2 border = .5*lot - abs(tile);
+        float edge = min(border.x,border.y);
+        float road = 1. - smoothstep(6.,7.,edge);
+        float avenue = abs(city.y - 790.);
+        road = max(road,1. - smoothstep(10.,11.,avenue));
+        float paint = (1. - smoothstep(.13,.38,min(edge,avenue))) * step(.5,fract((city.x+city.y)*.088));
+        vec3 plaza = vec3(.22,.232,.235) * (.89 + grain.a*.2 + rock.a*.4);
+        vec3 pavement = mix(plaza, vec3(.038,.05,.065) + paint*.44,road);
+        float contact = smoothstep(12.,39.,length(tile));
+        albedo = mix(albedo, pavement * (.38 + contact*.62), smoothstep(0.,12.,edge) * .92 + road * (1. - smoothstep(0.,12.,edge)));
+        emission += vec3(1.,.55,.21) * (1. - day) * paint * .65;
+      }
+    #endif
     if (uCities) {
       float lowland = smoothstep(-6.0, 48.0, vHeight - uSea)
                     * (1.0 - smoothstep(0.13, 0.28, elevation)) * (1.0 - cliff);
       lowland *= smoothstep(72.0, 140.0, length(up - uPad) * uRadius);
       float night = 1.0 - smoothstep(-0.24, -0.025, sun);
-      emission = vec3(1.0, 0.52, 0.145) * min(1.45, streets(vPlanet, up)) * night * lowland;
+      emission += vec3(1.0, 0.52, 0.145) * min(1.45, streets(vPlanet, up)) * night * lowland;
     }
     if (uVolcanic) {
       float basin = 1.0 - smoothstep(-0.31, -0.065, elevation);
@@ -313,6 +406,9 @@ void main() {
     }
   }
   float diffuse = max(0.0, dot(n, uSunDir)) * day;
+  #ifdef AURELIA
+    diffuse *= localShadow() * aureliaCloudLight(vPlanet, uSunDir, uTime);
+  #endif
   vec3 bounce = vec3(0.012, 0.016, 0.028) + uAtmoColor * min(1.0, uDensity)
               * (0.01 + 0.095 * smoothstep(-0.18, 0.45, sun)) * (1.0 - cliff * 0.52);
   // Night-side fill: readable starlight/moonlight so ridges, craters and grain
@@ -347,6 +443,14 @@ void main() {
   vec3 ripple = field(vPlanet * 0.14 + wind * 0.42).xyz * 0.15
               + field(vPlanet * 1.45 - wind).xyz * 0.24
               + field(vPlanet * 5.8 + wind.yzx * 1.8).xyz * 0.11;
+  #ifdef AURELIA
+    // Differentiate the same swells used by the water vertices.
+    vec3 d0 = vec3(.079,.041,.063), d1 = vec3(.073,-.091,-.111);
+    float a = dot(vPlanet,d0) - .89*uTime;
+    float b = dot(vPlanet,d1) - 1.28*uTime;
+    float detail = 1. - smoothstep(350., 3400., length(vEyePos));
+    ripple = ripple * .62 - detail * (cos(a)*d0 + .46*cos(b)*d1);
+  #endif
   vec3 n = normalize(up + ripple);
   float sun = dot(up, uSunDir);
   float light = smoothstep(-0.07, 0.16, sun);
@@ -354,6 +458,11 @@ void main() {
   float shallow = exp(-depth / max(1.0, uAmplitude * 0.13));
   vec3 lagoon = uOceanColor * vec3(0.86, 1.46, 1.0);
   vec3 water = mix(uDeepColor * 0.48, lagoon, shallow);
+  #ifdef AURELIA
+    water = mix(vec3(.009,.085,.178), vec3(.044,.48,.45), exp(-depth * .023));
+    water *= .93 + .16 * noise3(vPlanet * .005) + .1 * sin(a) * detail;
+    float shadow = localShadow() * aureliaCloudLight(vPlanet, uSunDir, uTime);
+  #endif
   float fresnel = 0.025 + 0.975 * pow(1.0 - saturate(dot(n, eye)), 5.0);
   vec3 sky = mix(uAtmoColor * uAtmoColor * 0.36, uAtmoColor * 0.62, fresnel);
   sky = mix(sky, uSunsetColor, dusk(sun) * 0.83);
@@ -377,6 +486,18 @@ void main() {
   col = mix(col, sky * (0.018 + light), fresnel);
   col += (water + 0.05) * shipSpotlight(vEyePos, n, light);
   col += sunlight(sun) * path * light * (0.92 + 0.28 * sparkle);
+  #ifdef AURELIA
+    float froth = noise3(vPlanet * .39 + wind) + .5*noise3(vPlanet * 1.5 - wind);
+    float crest = sin(a) + .46*sin(b) + froth*.76 + noise3(vPlanet*.057)*.55;
+    float whitecap = smoothstep(1.29,1.67,crest) * (1. - smoothstep(85.,620.,dist));
+    float wash = 1. - smoothstep(.22, 2.2, depth + .85*sin(.8*uTime + b) + froth);
+    vec3 ray = reflect(-eye, n);
+    float clouds = smoothstep(.04,.31, noise3(ray * 9.) + .45*noise3(ray * 25.));
+    col += mix(vec3(.06,.16,.27),vec3(.6,.64,.67),clouds) * fresnel * light * .55;
+    col = mix(col, vec3(.81,.94,1.) * (.05 + .83*light),
+              clamp(whitecap*.57 + wash*(.72 + froth*.46),0.,1.) * detail);
+    col *= mix(1., shadow, light);
+  #endif
   col = reflected(col);
   gl_FragColor = vec4(airlight(col, up, sun), 1.0);
 ` + OUTPUT;
@@ -425,6 +546,14 @@ void main() {
   vec3 col = scatter / max(0.001, optical);
   float horizon = 1.0 - exp(-0.52 * depth);
   col = reflected(col * (0.31 + 0.57 * horizon));
+  #ifdef AURELIA_SKY
+    // Let daylight scatter through the long, low sightline to the mountain pass.
+    float height = max(length(uPlanetCenter) - uRadius, 0.);
+    float elevation = dot(ray, normalize(-uPlanetCenter));
+    float mist = exp(-5.8 * abs(elevation + sqrt(2.*height/uRadius))) * exp(-height/13000.);
+    vec3 veil = mix(vec3(.4,.56,.7), uSunsetColor, dusk(observerSun));
+    col = mix(col, veil, .7 * mist * smoothstep(-.15,.26,observerSun));
+  #endif
   gl_FragColor = vec4(col, alpha);
 ` + OUTPUT;
 
@@ -546,6 +675,9 @@ void main() {
   vec3 eye = normalize(-vEyePos);
   float glint = pow(saturate(dot(uPad, normalize(eye + uSunDir))), 48.0);
   float flood = exp(-0.027 * dot(q - vec2(9.5, 21.5), q - vec2(9.5, 21.5)));
+  #ifdef AURELIA
+    sun *= localShadow() * aureliaCloudLight(uPad * uRadius, uSunDir, uTime);
+  #endif
   vec3 incident = vec3(0.14) + 0.82 * sun * uStar + night * flood * vec3(0.34, 0.48, 0.65);
   incident += shipSpotlight(vEyePos, uPad, 1.0 - night);
   vec3 col = reflected(metal * incident + uStar * glint * sun * (0.12 + 0.08 * scuff));
@@ -673,6 +805,7 @@ export class PlanetRenderer {
   private sunLight = new THREE.DirectionalLight(0xffffff, 1.85);
   private hemiLight = new THREE.HemisphereLight(0x88aacc, 0x243044, 0.42);
   private ambientLight = new THREE.AmbientLight(0x2a3c58, 0.22);
+  private scenery: (AureliaWilds | AureliaClouds | AureliaPort)[] = [];
   private decor = new THREE.Group();
   private launchpadGroup: THREE.Group | null = null;
   private starportGroup: THREE.Group | null = null;
@@ -705,6 +838,7 @@ export class PlanetRenderer {
     this.time.value = elapsedTime;
     const planetCam = this.planetCenter.set(-cameraWorldPos.x, -cameraWorldPos.y, -cameraWorldPos.z);
     this.decor.position.copy(planetCam);
+    for (const layer of this.scenery) layer.update(shipPos, cameraWorldPos, elapsedTime, dt);
     if (this.auroraUniforms) this.auroraUniforms.uTime.value = elapsedTime;
     if (this.launchpadGroup) {
       this.launchpadGroup.position.addVectors(this.padCenter, planetCam);
@@ -725,6 +859,11 @@ export class PlanetRenderer {
       planetCam.z + sun.z * sunOffset
     );
     this.sunLight.target.position.copy(planetCam);
+    if (this.sunLight.castShadow) {
+      // Keep a tight light frustum around the vessel in floating-origin space.
+      this.sunLight.target.position.copy(shipPos).sub(cameraWorldPos);
+      this.sunLight.position.copy(sun).multiplyScalar(155).add(this.sunLight.target.position);
+    }
     this.sunLight.target.updateMatrixWorld();
     // Light the ship independently of the orbital camera. At altitude the sun
     // remains visible below the local horizontal until it meets the planet limb.
@@ -765,6 +904,7 @@ export class PlanetRenderer {
     this.clearLod();
     this.clearDecor();
     this.noise.dispose();
+    this.sunLight.shadow.dispose();
     this.group.clear();
   }
 
@@ -773,6 +913,16 @@ export class PlanetRenderer {
     this.clearDecor();
     const p = this.planet;
     this.sunLight.color.setRGB(...p.palette.star);
+    this.sunLight.castShadow = p.id === GALAXY_CONSTANTS.HOMEWORLD_ID && !QUALITY.isMobile;
+    if (this.sunLight.castShadow) {
+      const shadow = this.sunLight.shadow;
+      shadow.mapSize.set(1536, 1536);
+      Object.assign(shadow.camera, { left: -52, right: 52, top: 52, bottom: -52, near: 2, far: 320 });
+      shadow.camera.updateProjectionMatrix();
+      shadow.bias = -.00018;
+      shadow.normalBias = .045;
+      shadow.intensity = .69;
+    }
     this.hemiLight.color.setRGB(...p.atmosphereColor);
     this.hemiLight.groundColor.setRGB(0.12, 0.14, 0.20);
     this.buildDecor();
@@ -803,6 +953,11 @@ export class PlanetRenderer {
   }
 
   private clearDecor(): void {
+    for (const layer of this.scenery) {
+      this.group.remove(layer.group);
+      layer.dispose();
+    }
+    this.scenery = [];
     disposeObject(this.decor);
     this.decor.clear();
     if (this.launchpadGroup) {
@@ -865,15 +1020,21 @@ export class PlanetRenderer {
       dist3(shipPos, this.lastShipPos) > this.planet.radius * 0.1;
     const warmup = this.lodNeedsWarmup || this.lastShipPos === null || teleported;
     const splitBudget = warmup ? WARMUP_SPLITS : SPLITS_PER_FRAME;
+    const prime = this.planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID;
+    const backgroundBudget = prime && !warmup ? (QUALITY.isMobile ? 2 : 3) : splitBudget;
+    const mergeBudget = prime && !warmup ? 6 : MERGES_PER_FRAME;
     this.lodNeedsWarmup = false;
     this.lastShipPos = { x: shipPos.x, y: shipPos.y, z: shipPos.z };
 
-    let splits = 0;
+    // Refine the patches under the aircraft first, even if another cube
+    // face happens to come first in traversal order. Avoid a frame of ocean
+    // under the launchpad on startup or when jumping back to the planet.
+    const pending: { node: QuadNode; priority: number }[] = [];
     let merges = 0;
     const visit = (node: QuadNode) => {
       const d = dist3(shipPos, node.center);
       if (node.children) {
-        if (d > node.patchSize * MERGE_K && merges < MERGES_PER_FRAME) {
+        if (d > node.patchSize * MERGE_K && merges < mergeBudget) {
           this.mergeNode(node);
           merges++;
           return;
@@ -882,16 +1043,25 @@ export class PlanetRenderer {
         return;
       }
       const maxDepth = d < this.planet.radius * 0.35 ? MAX_DEPTH : Math.min(MAX_DEPTH, 5);
-      if (node.depth < maxDepth && d < node.patchSize * SPLIT_K && splits < splitBudget) {
-        this.splitNode(node);
-        splits++;
-        const kids = node.children as QuadNode[] | null;
-        if (kids) {
-          for (const child of kids) visit(child);
-        }
+      if (node.depth < maxDepth && d < node.patchSize * SPLIT_K) {
+        pending.push({ node, priority: d / node.patchSize });
       }
     };
     for (const root of this.roots) visit(root);
+    for (let splits = 0; pending.length && splits < splitBudget; splits++) {
+      let best = 0;
+      for (let i = 1; i < pending.length; i++) {
+        if (pending[i].priority < pending[best].priority) best = i;
+      }
+      // Spend the full budget only when the aircraft outruns nearby mesh
+      // generation. Distant refinements can stream in over several frames.
+      if (splits >= backgroundBudget && pending[best].priority > .86) break;
+      const { node } = pending[best];
+      pending[best] = pending[pending.length - 1];
+      pending.pop();
+      this.splitNode(node);
+      for (const child of node.children!) visit(child);
+    }
   }
 
   private splitNode(node: QuadNode): void {
@@ -906,7 +1076,6 @@ export class PlanetRenderer {
       this.makeNode(node.face, node.s0, tm, sm, node.t1, d),
       this.makeNode(node.face, sm, tm, node.s1, node.t1, d),
     ];
-    for (const child of node.children) this.ensureMesh(child);
   }
 
   private mergeNode(node: QuadNode): void {
@@ -941,6 +1110,8 @@ export class PlanetRenderer {
         for (const c of node.children) walk(c);
         return;
       }
+      // Only build the final leaves, after all splits for this frame.
+      this.ensureMesh(node);
       if (node.mesh) {
         node.mesh.position.set(
           node.center.x - cameraWorldPos.x,
@@ -958,7 +1129,11 @@ export class PlanetRenderer {
   }
 
   private buildPatchGeometry(node: QuadNode): THREE.BufferGeometry {
-    const n = GRID;
+    // Refine the alpine skyline where single triangles would span entire ridges.
+    const alpine = !QUALITY.isMobile && this.planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID
+      && node.patchSize > 1250 && node.patchSize < 11000
+      && node.radius > this.planet.radius + 700;
+    const n = alpine ? GRID * 2 - 1 : GRID;
     const innerCount = n * n;
     const skirtCount = n * 4;
     const vertCount = innerCount + skirtCount;
@@ -1138,7 +1313,10 @@ export class PlanetRenderer {
     const p = this.planet;
     const sun = p.sunDir;
     const pad = p.launchpadDir;
+    const prime = p.id === GALAXY_CONSTANTS.HOMEWORLD_ID;
+    const defines = prime ? { AURELIA: 1 } : {};
     const common = {
+      ...(prime ? THREE.UniformsUtils.clone(THREE.UniformsLib.lights) : {}),
       uTime: this.time,
       uNoise: { value: this.noise },
       uSeed: { value: (p.seed % 65536) / 1024 },
@@ -1160,7 +1338,8 @@ export class PlanetRenderer {
       vertexShader: VERT,
       fragmentShader: TERRAIN_FRAG,
       vertexColors: true,
-      defines: { SURFACE: 1 },
+      defines: { ...defines, SURFACE: 1 },
+      lights: prime,
       uniforms: {
         ...common,
         uCities: { value: ['temperate', 'oceanic', 'jungle'].includes(p.biome) },
@@ -1168,6 +1347,10 @@ export class PlanetRenderer {
         uGlints: { value: p.biome === 'crystal' || p.biome === 'ice' },
         uPad: { value: new THREE.Vector3(pad.x, pad.y, pad.z) },
         uOutpost: { value: new THREE.Vector3() },
+        ...(prime ? {
+          uCityEast: { value: new THREE.Vector3().copy(runwayFrame(p).forward).multiplyScalar(runwayFrame(p).radius) },
+          uCityRight: { value: new THREE.Vector3().copy(runwayFrame(p).right).multiplyScalar(runwayFrame(p).radius) },
+        } : {}),
       },
     });
     if (p.hasOcean) {
@@ -1176,7 +1359,8 @@ export class PlanetRenderer {
         vertexShader: VERT,
         fragmentShader: OCEAN_FRAG,
         vertexColors: true,
-        defines: { SURFACE: 1, WATER: 1 },
+        defines: { ...defines, SURFACE: 1, WATER: 1 },
+        lights: prime,
         uniforms: {
           ...common,
           uOceanColor: { value: makeColor(p.palette.ocean) },
@@ -1193,6 +1377,7 @@ export class PlanetRenderer {
           name: 'Atmospheric scattering',
           vertexShader: VERT,
           fragmentShader: ATMOS_FRAG,
+          defines: prime ? { AURELIA_SKY: 1 } : {},
           uniforms: { ...common, uAtmoRadius: { value: radius } },
           side: THREE.BackSide,
           transparent: true,
@@ -1201,7 +1386,10 @@ export class PlanetRenderer {
       );
       atmosphere.renderOrder = -2;
       this.decor.add(atmosphere);
-      if (p.cloudCoverage > 0) {
+      if (prime) {
+        this.scenery = [new AureliaWilds(p), new AureliaPort(p), new AureliaClouds(p)];
+        for (const layer of this.scenery) this.group.add(layer.group);
+      } else if (p.cloudCoverage > 0) {
         const clouds = new THREE.Mesh(
           new THREE.SphereGeometry(p.radius + p.atmosphereHeight * 0.34, 112, 72),
           new THREE.ShaderMaterial({
@@ -1278,6 +1466,16 @@ export class PlanetRenderer {
       this.group.add(this.launchpadGroup);
       this.starportGroup = this.buildStarportLandmarks();
       this.group.add(this.starportGroup);
+      if (prime) {
+        for (const site of [this.launchpadGroup, this.starportGroup]) {
+          site.traverse(o => {
+            if (o instanceof THREE.Mesh && o.material instanceof THREE.MeshStandardMaterial) {
+              o.receiveShadow = true;
+              o.castShadow = o.parent?.name !== 'Runway 09/27';
+            }
+          });
+        }
+      }
     }
   }
 
@@ -1296,7 +1494,8 @@ export class PlanetRenderer {
       name: 'Alpha deck inlays',
       vertexShader: VERT,
       fragmentShader: DECK_FRAG,
-      defines: { DECK: 1 },
+      defines: this.terrainMat.lights ? { DECK: 1, AURELIA: 1 } : { DECK: 1 },
+      lights: this.terrainMat.lights,
       uniforms: { ...this.terrainMat.uniforms },
     });
     const surface = new THREE.Mesh(deck, deckMat);

@@ -1,3 +1,4 @@
+import { GALAXY_CONSTANTS } from './constants.ts';
 import { RUNWAY, runwayCoordinates, runwayFrame, starportElevation } from './runway.ts';
 import type { PlanetDef, TerrainSample, Vec3 } from './types.ts';
 
@@ -191,6 +192,33 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
   const flatBlend = Math.max(480 / Math.max(1000, planet.radius), flatCore * 4.5);
   let isLaunchpad = false;
 
+  // Alpha sits in a sheltered coastal valley. Define the contours in metres
+  // in the runway frame so scenery, flight contacts and the ocean agree.
+  const padDistance = angleFromLP * planet.radius;
+  let valley = 0;
+  if (planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID && padDistance < 32000) {
+    valley = 1 - fade(Math.min(1, Math.max(0, (padDistance - 15500) / 16500)));
+    const { along: x, lateral: y } = runwayCoordinates(runwayFrame(planet), { x: nx, y: ny, z: nz });
+    const range = (v: number) => fade(Math.min(1, Math.max(0, v)));
+    const fjord = y + 4090 + 680 * Math.sin(x * .00062) + 275 * Math.sin(x * .00125);
+    const estuary = x - 5730 - 710 * Math.sin(y * .00084);
+    const carving = Math.min(Math.abs(fjord) - 620, Math.abs(estuary) - 420);
+    const shore = fbm3D(x / 690, y / 690, 0, 737, 3);
+    const water = 1 - range((carving + 200 * shore + 270) / 1080);
+    // Keep low terrain along both final approach paths, and a clear eastbound pass.
+    const edge = Math.max(y - 2530, -y - 5080);
+    const foothills = range((edge + shore * 520) / 2850);
+    const fold = ridged3D(x / 3450, y / 2650, .5, 351, 4);
+    const crags = Math.pow(Math.max(0, .64 + fold * .52 + shore * .14), 1.42);
+    const rock = foothills * (680 + crags * 1320);
+    const basin = elevation * planet.terrainAmplitude + shore * 90 * range((padDistance - 520) / 1200);
+    // A broad shoulder links the launchpad to the airfield above the fjord.
+    const shoulder = 1 - range((padDistance - 280) / 1340);
+    const plateau = starportElevation(planet) * planet.terrainAmplitude;
+    const floor = lerp(lerp(basin + rock, plateau, shoulder), -135 + 46 * shore, water);
+    elevation = lerp(elevation, floor / planet.terrainAmplitude, valley);
+  }
+
   // Target elevation for the launchpad is safely above sea level
   const padTargetElev = starportElevation(planet);
   if (angleFromLP < flatBlend) {
@@ -245,6 +273,15 @@ export function samplePlanetTerrain(planet: PlanetDef, dir: Vec3): TerrainSample
     ) {
       const polarT = Math.min(1, (absLat - 0.78) / 0.14);
       color = mixColor(color, p.peak, polarT * 0.85);
+    }
+
+    if (valley > 0) {
+      const grove = fbm3D(nx * 1070, ny * 1070, nz * 1070, 83, 3);
+      const meadow = mixColor([.053, .159, .072], [.43, .54, .126], .44 + grove * .68);
+      const grass = mixColor([.7, .56, .31], meadow, heightOffset / 48);
+      const granite = mixColor(grass, [.22, .245, .268], (heightOffset - 730 + 305 * grove) / 670);
+      const alpine = mixColor(granite, [.88, .93, 1], (heightOffset - 1550 + 430 * grove) / 340);
+      color = mixColor(color, alpine, valley);
     }
 
     // Glowing magma fissures in low canyons on volcanic worlds

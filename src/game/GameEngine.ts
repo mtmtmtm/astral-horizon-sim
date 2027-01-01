@@ -30,6 +30,7 @@ import type {
 import { GALAXY_WORLDS, getPlanetById, getSystemForPlanet } from '../data/galaxy.ts';
 import { FlightController } from '../physics/flightController.ts';
 import { HangarBayRenderer, type HangarGhostState } from '../render/HangarBayRenderer.ts';
+import { AureliaFlightPass } from '../render/AureliaFlightPass.ts';
 import { PlanetRenderer } from '../render/PlanetRenderer.ts';
 import { ShipRenderer } from '../render/ShipRenderer.ts';
 import { SpaceVfxRenderer } from '../render/SpaceVfxRenderer.ts';
@@ -61,6 +62,7 @@ export class GameEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly quality: QualityProfile;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly flightPass = new AureliaFlightPass();
   private readonly composer: EffectComposer | null;
   private readonly bloomPass: UnrealBloomPass | null;
   private readonly renderTarget: THREE.WebGLRenderTarget | null;
@@ -210,6 +212,8 @@ export class GameEngine {
       powerPreference: 'high-performance',
       logarithmicDepthBuffer: true,
     });
+    this.renderer.shadowMap.enabled = !this.quality.isMobile;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -240,6 +244,7 @@ export class GameEngine {
           {
             type: THREE.HalfFloatType,
             samples: this.quality.bloomSamples,
+            depthTexture: this.quality.isMobile ? null : new THREE.DepthTexture(1, 1),
           }
         );
         composer = new EffectComposer(this.renderer, renderTarget);
@@ -257,6 +262,7 @@ export class GameEngine {
         );
         const outputPass = new OutputPass();
         composer.addPass(renderPass);
+        if (!this.quality.isMobile) composer.addPass(this.flightPass);
         composer.addPass(bloomPass);
         // addPass resets the pass to full composer resolution, including on mobile.
         bloomPass.setSize(bloomW, bloomH);
@@ -539,6 +545,7 @@ export class GameEngine {
     this.stationRenderer.dispose();
     this.vfxRenderer.dispose();
     this.sound.dispose();
+    this.flightPass.dispose();
     this.composer?.dispose();
     this.renderTarget?.dispose();
     this.renderer.dispose();
@@ -1202,7 +1209,7 @@ export class GameEngine {
 
       const basisUp = this.tmpUp
         .clone()
-        .lerp(this.tmpRadial, groundBlend * 0.75)
+        .lerp(this.tmpRadial, groundBlend * (planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID ? .57 : .75))
         .normalize();
       const basisBack = this.tmpForward.clone().negate();
       let basisRight = new THREE.Vector3().crossVectors(basisUp, basisBack);
@@ -1338,7 +1345,11 @@ export class GameEngine {
     // Dynamic hyperspace FOV stretch.
     const baseFov = this.cameraMode === 'COCKPIT' ? this.cockpitFov : BASE_FOV;
     const chargeFov = jump.phase === 'CHARGING' ? jump.phaseProgress * 6 : 0;
-    const targetFov = baseFov + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
+    const rush = this.cameraMode === 'CHASE' && planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID
+      ? THREE.MathUtils.smoothstep(ship.horizontalSpeed, 55, 290)
+        * (1 - THREE.MathUtils.smoothstep(ship.altitudeAGL, 100, 2500))
+      : 0;
+    const targetFov = baseFov + rush * 4.5 + chargeFov + jump.tunnelIntensity * 24 + ship.throttle * 3.0;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, 8 * dt);
       this.camera.updateProjectionMatrix();
@@ -1509,6 +1520,13 @@ export class GameEngine {
       }
     );
 
+    const localView = planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID && this.cameraMode !== 'ORBITAL'
+      && jump.phase === 'IDLE' && ship.altitudeAGL < 10000;
+    this.flightPass.enabled = localView && !this.quality.isMobile;
+    if (this.flightPass.enabled) {
+      this.flightPass.prepare(this.camera, ship, this.shipRenderer.group.position.length(),
+        !this.titleScreenOpen && ship.altitudeAGL < 3500 && ship.reentryHeat < .05);
+    }
     // 6. Render HDR WebGL frame (with graceful non-bloom fallback)
     if (this.composer) {
       this.composer.render();
@@ -1647,6 +1665,7 @@ export class GameEngine {
       this.elapsedTime,
       syntheticJump
     );
+    this.flightPass.enabled = false;
     this.shipRenderer.group.updateMatrixWorld(true);
     this.camera.updateMatrixWorld(true);
     this.updateHangarRaycast();

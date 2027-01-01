@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { Line2 } from 'three/examples/jsm/lines/Line2.js';
 import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { SHIP_CONSTANTS } from '../core/constants.ts';
+import { GALAXY_CONSTANTS, SHIP_CONSTANTS } from '../core/constants.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
 import { getSystemForPlanet } from '../data/galaxy.ts';
 import type {
@@ -1993,9 +1993,21 @@ export class SpaceVfxRenderer {
     this.updateManeuverNode(ship, cameraWorldPos, cameraMode, jump, elapsedTime, extras);
     this.updateLandingTargetBeacon(planet, cameraWorldPos, jump, elapsedTime, extras);
 
-    this.updateOrbit(orbitPath, ship, cameraWorldPos, cameraMode, elapsedTime);
-    this.updateLandingAids(planet, ship, cameraWorldPos, jump, elapsedTime);
-    this.updateImpactMarkers(orbitPath, ship, cameraWorldPos, jump, elapsedTime);
+    // Ballistic arcs are misleading during wing-borne flight. Keep the full
+    // prediction in orbital view, and preserve warnings during steep descents.
+    const cruising = planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID && cameraMode !== 'ORBITAL'
+      && ship.altitudeAGL < 10000 && ship.horizontalSpeed > 35 && ship.verticalSpeed > -30
+      && !ship.gearDeployed && !ship.autoLandAssist && !ship.landed;
+    if (cruising) {
+      this.orbitLine.visible = this.orbitPulse.visible = false;
+      this.apSprite.visible = this.peSprite.visible = false;
+      this.impactRing.visible = this.atmoMarker.visible = false;
+      this.hideLandingAids();
+    } else {
+      this.updateOrbit(orbitPath, ship, cameraWorldPos, cameraMode, elapsedTime);
+      this.updateLandingAids(planet, ship, cameraWorldPos, jump, elapsedTime);
+      this.updateImpactMarkers(orbitPath, ship, cameraWorldPos, jump, elapsedTime);
+    }
     this.updateEquatorRing(planet, cameraWorldPos, cameraMode, jump);
     this.updateJump(ship, jump, cameraWorldPos, cameraMode, elapsedTime);
     this.updateDust(ship, cameraWorldPos, jump, dt);
@@ -2477,11 +2489,15 @@ export class SpaceVfxRenderer {
     const thrusting = ship.vtolThrottle > 0.06 || ship.throttle > 0.15;
     const nearGround = planet.landable && ship.altitudeAGL < Math.max(PAD_STEAM_AGL, DUST_PLUME_AGL);
     const thrustDrive = nearGround && thrusting ? Math.max(ship.vtolThrottle, ship.throttle * 0.72) : 0;
-    const intensity = Math.max(smoke, thrustDrive);
+    const water = nearGround && planet.id === GALAXY_CONSTANTS.HOMEWORLD_ID
+      && ship.altitudeASL - planet.seaLevel < 60 && samplePlanetTerrain(planet, ship.position).isOcean;
+    const skim = water ? THREE.MathUtils.smoothstep(ship.horizontalSpeed, 16, 95)
+      * (1 - THREE.MathUtils.smoothstep(ship.altitudeAGL, 4, 23)) : 0;
+    const intensity = Math.max(smoke, thrustDrive, skim);
     const active = jump.tunnelIntensity <= 0.01 && planet.landable && intensity > 0.035;
     this.plume.visible = active;
-    this.groundWash.visible = active;
-    this.sparks.visible = active && intensity > 0.25;
+    this.groundWash.visible = active && !water;
+    this.sparks.visible = active && !water && intensity > 0.25;
     if (!active) return;
 
     const sample = samplePlanetTerrain(planet, ship.position);
@@ -2517,6 +2533,13 @@ export class SpaceVfxRenderer {
       THREE.MathUtils.lerp(mid[2] * 0.7 + 0.18, 0.82, padBlend)
     );
 
+    if (water) {
+      this.plumeUniforms.uColor.value.setRGB(.54, .87, 1);
+      if (skim > 0) {
+        this.tmpTangent.copy(ship.velocity).projectOnPlane(this.tmpNormal).normalize();
+        this.tmpBitangent.crossVectors(this.tmpNormal, this.tmpTangent);
+      }
+    }
     const swirl = 0.95 + intensity * 0.45;
     const expand = 11 + intensity * 15;
 
@@ -2537,13 +2560,24 @@ export class SpaceVfxRenderer {
       this.plumePositions[i * 3 + 1] = gy + ty * radius + this.tmpNormal.y * height;
       this.plumePositions[i * 3 + 2] = gz + tz * radius + this.tmpNormal.z * height;
       this.plumeSizes[i] = diameter * (0.85 + life * 0.35);
-      this.plumeAlphas[i] = (1 - life) * (1 - life * 0.25) * fade * (0.18 + intensity * 0.34);
+      if (skim > 0) {
+        // Spray separates to port and starboard, falling back to the surface.
+        const aft = -life * Math.min(62, ship.horizontalSpeed * .56);
+        const side = (i % 2 ? 1 : -1) * (2 + life * 13 + 1.6 * Math.sin(i * 37));
+        const rise = .4 + life * (1 - life) * (6 + 13 * skim) * (.7 + .3 * Math.cos(i));
+        const f = this.tmpTangent, r = this.tmpBitangent, n = this.tmpNormal;
+        this.plumePositions[i * 3] = gx + f.x * aft + r.x * side + n.x * rise;
+        this.plumePositions[i * 3 + 1] = gy + f.y * aft + r.y * side + n.y * rise;
+        this.plumePositions[i * 3 + 2] = gz + f.z * aft + r.z * side + n.z * rise;
+        this.plumeSizes[i] = (4 + 16 * life) * (.55 + .45 * skim);
+      }
+      this.plumeAlphas[i] = (1 - life) * (1 - life * 0.25) * fade * (0.18 + intensity * 0.34) * (water ? .54 : 1);
     }
     (this.plumeGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
     (this.plumeGeom.getAttribute('aAlpha') as THREE.BufferAttribute).needsUpdate = true;
 
-    if (intensity > 0.25) {
+    if (this.sparks.visible) {
       for (let i = 0; i < SPARK_COUNT; i++) {
         const life = (elapsedTime * (1.8 + intensity * 2.4) + i / SPARK_COUNT) % 1;
         const ang = (i / SPARK_COUNT) * Math.PI * 2 + elapsedTime * 3.4 + i * 0.37;

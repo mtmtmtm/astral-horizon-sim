@@ -618,6 +618,15 @@ export class ShipRenderer {
       }
     );
 
+    for (const root of [this.blockRoot, this.canopy]) {
+      root.traverse(obj => {
+        if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
+          obj.castShadow = !obj.material.transparent;
+          obj.receiveShadow = true;
+        }
+      });
+    }
+
     // 1. Attach main fusion drive plumes to every placed Furnace Main Drive block
     let seed = 0;
     const nozzles =
@@ -696,7 +705,9 @@ export class ShipRenderer {
     this.group.quaternion.set(ship.orientation.x, ship.orientation.y, ship.orientation.z, ship.orientation.w);
 
     const cockpit = cameraMode === 'COCKPIT';
-    this.canopy.visible = !cockpit;
+    // The flight deck has its own camera-relative mount. Freeform hull
+    // blocks can extend across the pilot's eye and obscure the windscreen.
+    this.hull.visible = !cockpit;
     this.engineLight.visible = this.subLight.visible = !cockpit;
     this.noseSpot.visible = this.bellySpot.visible = !cockpit;
     this.cockpitGroup.visible = cockpit;
