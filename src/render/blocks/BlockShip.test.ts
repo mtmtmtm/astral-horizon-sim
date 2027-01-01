@@ -103,6 +103,40 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
     expect(bounds(0)).toEqual(vertical);
   });
 
+  it.each(['mastiff', 'black-kite'])('splays %s gear while keeping the contact points level under load', (id) => {
+    const bp = BLOCK_SHIP_PRESETS.find((p) => p.id === id)!.create();
+    // Include rotated custom gear mounts.
+    bp.blocks.filter((b) => b.type.startsWith('gear-')).forEach((b, i) => {
+      b.rotY = (i % 4) as 0 | 1 | 2 | 3;
+    });
+    const { hull, rig } = assembleForTest(bp);
+    const ankles = hull.getObjectsByProperty('name', 'Gear ankle');
+    expect(ankles).toHaveLength(computeBlockShipSpec(bp).counts.gearPods);
+    for (const mode of ['PADS', 'WHEELS'] as const) {
+      rig.poseGear(1, mode, 0, 0);
+      hull.updateMatrixWorld(true);
+      const resting = ankles.map((ankle) => ankle.getWorldPosition(new THREE.Vector3()));
+      for (const [i, ankle] of ankles.entries()) {
+        const strut = ankle.parent!.getObjectByName('Gear strut')!;
+        const pivot = strut.getWorldPosition(new THREE.Vector3());
+        const delta = resting[i].clone().sub(pivot);
+        expect(delta.x * Math.sign(pivot.x)).toBeGreaterThanOrEqual(0);
+        expect(delta.z * Math.sign(pivot.z)).toBeGreaterThan(0.6);
+        expect(delta.normalize().dot(new THREE.Vector3(0, -1, 0).transformDirection(strut.matrixWorld))).toBeCloseTo(1);
+        expect(ankle.getWorldQuaternion(new THREE.Quaternion()).angleTo(new THREE.Quaternion())).toBeCloseTo(0);
+      }
+      rig.poseGear(1, mode, 2, 1);
+      for (const [i, ankle] of ankles.entries()) {
+        const shift = ankle.getWorldPosition(new THREE.Vector3()).sub(resting[i]);
+        expect(shift.x).toBeCloseTo(0);
+        expect(shift.z).toBeCloseTo(0);
+        expect(shift.y).toBeCloseTo(0.24);
+      }
+      rig.poseGear(0, mode, 0, 0);
+      expect(ankles.every((a) => !a.visible)).toBe(true);
+    }
+  });
+
   it('builds every single block type in BLOCK_CATALOG cleanly with outward-facing winding', () => {
     const bp = {
       version: 2 as const,

@@ -80,7 +80,7 @@ export function assembleBlockShip(
   const built: Array<{ block: PlacedBlock; res: ReturnType<typeof buildBlockInstance> }> = [];
 
   for (const block of blueprint.blocks) {
-    const res = buildBlockInstance(block.type, ctx, Boolean(block.mirrorX));
+    const res = buildBlockInstance(block, ctx);
     const cellY = block.y * BLOCK_GRID;
     if (res.gearFootBottomLocalY !== undefined) {
       minGearBottom = Math.min(minGearBottom, cellY + res.gearFootBottomLocalY);

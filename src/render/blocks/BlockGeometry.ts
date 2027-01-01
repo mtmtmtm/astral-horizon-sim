@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BLOCK_GRID, type BlockTypeId } from '../../core/blockShip.ts';
+import { BLOCK_GRID, type PlacedBlock } from '../../core/blockShip.ts';
 import { SHIP_CONSTANTS } from '../../core/constants.ts';
 import {
   boltedFlange,
@@ -73,11 +73,8 @@ export interface BuiltBlockResult {
 }
 
 /** Builds a single sculpted aerospace mecha modular block centered at local (0,0,0). */
-export function buildBlockInstance(
-  type: BlockTypeId,
-  ctx: BlockBuildContext,
-  mirrorX = false
-): BuiltBlockResult {
+export function buildBlockInstance(block: PlacedBlock, ctx: BlockBuildContext): BuiltBlockResult {
+  const { type, mirrorX = false } = block;
   switch (type) {
     case 'cockpit-bastion':
       return buildCockpitBastionBlock(ctx);
@@ -135,9 +132,8 @@ export function buildBlockInstance(
     case 'hull-cluster':
       return buildCollector(ctx, mirrorX);
     case 'gear-bogie':
-      return buildGearOleoBlock(ctx, true);
     case 'gear-oleo':
-      return buildGearOleoBlock(ctx);
+      return buildGearOleoBlock(ctx, block);
   }
 }
 
@@ -1337,12 +1333,21 @@ function buildAirbrakeJawBlock({ mats, pal }: BlockBuildContext): BuiltBlockResu
 // 5. RETRACTABLE UNDERCARRIAGE POD BLOCK (TAPERED TEARDROP FAIRING)
 // ---------------------------------------------------------------------------
 
-function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): BuiltBlockResult {
+function buildGearOleoBlock({ mats, pal }: BlockBuildContext, block: PlacedBlock): BuiltBlockResult {
+  const tandem = block.type === 'gear-bogie';
   const group = new THREE.Group();
   const { armor, mech, metal, chrome, void: dark } = mats;
   const radius = SHIP_CONSTANTS.WHEEL_RADIUS;
   const ankleH = 0.3;
-  const fullLength = 2.05;
+  // Keep the vertical reach used by surface contact. The legs fan out
+  // from the keel and rake toward the nearest end of the ship.
+  const drop = 2.05;
+  const yaw = block.rotY * Math.PI / 2;
+  const spread = tandem ? 0.84 : 0.73;
+  const rake = block.x === 0 ? 1.04 : tandem ? 0.83 : 0.67;
+  const offset = v3(Math.sign(block.x) * spread, 0, block.z < 0 ? -rake : rake).applyAxisAngle(UP, -yaw);
+  const down = v3(0, -1, 0);
+  const axis = new THREE.Vector3();
 
   // Sleek tapered aerodynamic teardrop ventral fairing (no square hanging box!)
   const baseBatch = new PartBatch(UV_SCALE);
@@ -1361,6 +1366,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
 
   const hingeY = HALF - 0.45;
   const leg = new THREE.Group();
+  leg.name = 'Gear strut';
   leg.position.set(0, hingeY, 0);
   const ub = new PartBatch(UV_SCALE);
   ub.add(mech, new THREE.CylinderGeometry(0.16, 0.16, 0.48, 12), { rot: [0, 0, Math.PI / 2], tint: pal.frame });
@@ -1387,13 +1393,33 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   ub.build(leg);
 
   const piston = new THREE.Mesh(
-    ensureWhiteVertexColors(new THREE.CylinderGeometry(tandem ? 0.14 : 0.08, tandem ? 0.14 : 0.08, 0.96, 12)),
+    ensureWhiteVertexColors(new THREE.CylinderGeometry(tandem ? 0.14 : 0.08, tandem ? 0.14 : 0.08, 1, 12)),
     chrome
   );
   leg.add(piston);
+  const sleeve = new THREE.Group();
+  const lower = new PartBatch(1.5);
+  const width = tandem ? 0.19 : 0.125;
+  lower.add(armor, new THREE.CylinderGeometry(width, width * 1.17, 0.54, 10), {
+    pos: [0, 0.43, 0], tint: pal.secondary,
+  });
+  for (const y of [0.21, 0.64]) {
+    lower.add(metal, new THREE.CylinderGeometry(width * 1.21, width * 1.21, 0.073, 10), {
+      pos: [0, y, 0], tint: pal.steel,
+    });
+  }
+  if (tandem) {
+    chamferBox(lower, armor, [0.39, 0.58, 0.29], 0.065, { pos: [0, 0.45, -0.132], tint: pal.secondary });
+    lower.box(armor, [0.29, 0.061, 0.024], { pos: [0, 0.56, -0.273], tint: pal.accent });
+  }
+  lower.build(sleeve);
+  leg.add(sleeve);
   group.add(leg);
 
   const foot = new THREE.Group();
+  foot.name = 'Gear ankle';
+  // Leave the contact patch level and the axle transverse, even on rotated pods.
+  foot.rotation.y = -yaw;
   const padGroup = new THREE.Group();
   const pb = new PartBatch(UV_SCALE);
   const sole = -ankleH;
@@ -1407,7 +1433,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   const wheels = new THREE.Group();
   const wb = new PartBatch(1);
   wb.add(metal, new THREE.CylinderGeometry(0.11, 0.11, 0.86, 12), { rot: [0, 0, Math.PI / 2], tint: pal.steel });
-  wb.add(dark, new THREE.TorusGeometry(radius - 0.145, 0.145, 12, 26), {
+  wb.add(dark, new THREE.TorusGeometry(radius - 0.145, 0.145, 12, 32), {
     pos: [0.24, 0, 0],
     rot: [0, Math.PI / 2, 0],
     mirror: true,
@@ -1434,8 +1460,8 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   const trailer = tandem ? wheels.clone() : null;
   if (trailer) {
     const boot = new PartBatch(1.5);
-    chamferBox(boot, armor, [0.39,0.62,0.44],0.08,{pos:[0,0.29,0],tint:pal.secondary});
-    boot.pipe(metal, v3(-0.235,0.12,0), v3(0.235,0.12,0),0.155,{tint:pal.steel});
+    chamferBox(boot, armor, [0.4,0.29,0.46],0.07,{pos:[0,0.1,0],tint:pal.secondary});
+    boot.pipe(metal, v3(-0.235,0.076,0), v3(0.235,0.076,0),0.155,{tint:pal.steel});
     boot.build(foot);
     wheels.position.z = -.49;
     trailer.position.z = .49;
@@ -1450,9 +1476,10 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   foot.add(padGroup, wheelWrap);
   group.add(foot);
 
-  const brace = new THREE.Mesh(ensureWhiteVertexColors(new THREE.CylinderGeometry(0.05, 0.05, 1, 8)), metal);
+  const braceRadius = tandem ? 0.083 : 0.055;
+  const brace = new THREE.Mesh(ensureWhiteVertexColors(new THREE.CylinderGeometry(braceRadius, braceRadius, 1, 8)), metal);
   group.add(brace);
-  const braceAnchor = v3(0, hingeY, -0.56);
+  const braceAnchor = v3(0, hingeY, offset.z > 0 ? -0.66 : 0.66);
   const tmpSpan = new THREE.Vector3();
 
   const { smoothstep, lerp, clamp } = THREE.MathUtils;
@@ -1465,24 +1492,25 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
     leg.visible = foot.visible = brace.visible = vis;
     if (!vis) return;
 
-    const len = lerp(0.55, fullLength, travel) - strokeComp;
-    const fold = (1 - travel) * 1.42;
-    leg.rotation.x = -fold;
-    piston.position.y = -(len - 0.48);
-
-    const footY = hingeY - Math.cos(fold) * len;
-    const footZ = Math.sin(fold) * len;
-    foot.position.set(0, footY, footZ);
+    // Solve the strut from the ankle. Compression changes only height,
+    // keeping the tires and pads from sliding sideways under load.
+    axis.set(offset.x * travel, -lerp(0.08, drop, travel) + strokeComp, lerp(0.55, offset.z, travel));
+    const len = axis.length();
+    foot.position.copy(leg.position).add(axis);
+    leg.quaternion.setFromUnitVectors(down, axis.divideScalar(len));
+    const shaft = Math.max(0.01, len - 0.9);
+    piston.scale.y = shaft;
+    piston.position.y = -len + shaft / 2;
+    sleeve.position.y = -len;
+    sleeve.scale.y = Math.min(1, len / 1.63);
     padGroup.visible = mode !== 'WHEELS';
     wheelWrap.visible = mode === 'WHEELS';
     wheels.rotation.x = wheelAngle;
     if (trailer) trailer.rotation.x = wheelAngle;
 
-    const kneeY = hingeY - Math.cos(fold) * len * 0.5;
-    const kneeZ = Math.sin(fold) * len * 0.5;
-    tmpSpan.set(0, kneeY - braceAnchor.y, kneeZ - braceAnchor.z);
+    tmpSpan.copy(leg.position).addScaledVector(axis, Math.min(1.04, len * 0.62)).sub(braceAnchor);
     const spanLen = tmpSpan.length();
-    brace.position.set(0, braceAnchor.y + tmpSpan.y * 0.5, braceAnchor.z + tmpSpan.z * 0.5);
+    brace.position.copy(braceAnchor).addScaledVector(tmpSpan, 0.5);
     brace.scale.set(1, spanLen, 1);
     brace.quaternion.setFromUnitVectors(UP, tmpSpan.divideScalar(spanLen || 1));
   };
@@ -1491,6 +1519,6 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   return {
     group,
     poseGear,
-    gearFootBottomLocalY: hingeY - fullLength - ankleH,
+    gearFootBottomLocalY: hingeY - drop - ankleH,
   };
 }
