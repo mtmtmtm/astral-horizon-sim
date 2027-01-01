@@ -22,7 +22,10 @@ import {
   type Point2,
   type Triple,
 } from '../shipParts.ts';
-import { buildFoundryBridge, buildIndustrialHull, buildKiln, buildTrunnion, buildDelta, petalBell } from './IndustrialParts.ts';
+import {
+  buildFoundryBridge, buildIndustrialHull, buildKiln, buildTrunnion, buildDelta,
+  buildCarrierWing, buildShieldWing, buildBulwarkBridge, buildCollector, petalBell,
+} from './IndustrialParts.ts';
 import { createCabinTexture } from '../shipTextures.ts';
 
 const TAU = Math.PI * 2;
@@ -108,7 +111,10 @@ export function buildBlockInstance(
       return buildAirbrakeJawBlock(ctx);
     case 'cockpit-foundry':
       return buildFoundryBridge(ctx);
+    case 'cockpit-bulwark':
+      return buildBulwarkBridge(ctx);
     case 'hull-breaker':
+    case 'hull-beacon':
     case 'hull-mantle':
     case 'hull-conduit':
     case 'hull-jack':
@@ -122,6 +128,12 @@ export function buildBlockInstance(
       return buildTrunnion(ctx, mirrorX);
     case 'wing-delta':
       return buildDelta(ctx, mirrorX);
+    case 'wing-carrier':
+      return buildCarrierWing(ctx, mirrorX);
+    case 'wing-shield':
+      return buildShieldWing(ctx, mirrorX);
+    case 'hull-cluster':
+      return buildCollector(ctx, mirrorX);
     case 'gear-bogie':
       return buildGearOleoBlock(ctx, true);
     case 'gear-oleo':
@@ -1358,6 +1370,13 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
     ub.pipe(chrome, v3(sx, -0.1, 0), v3(sx, -1.08, 0), 0.025, { tint: pal.steel });
   }
   if (tandem) {
+    // Twin forged cheek plates flank the shock and carry a through-pin.
+    for (const x of [-0.246, 0.246]) {
+      ub.add(armor, prismAlongX([[0.08,-0.4],[0.08,0.36],[-0.25,0.44],[-1.1,0.13],[-1.1,-0.16],[-0.63,-0.35]],0.069),
+        { pos: [x,0,0], tint: pal.secondary });
+      boltedFlange(ub, mats, pal, 0.244, 0.089, 6, { pos: [x * 1.28,-0.21,0],rot: [0,Math.PI / 2,0] });
+    }
+    ub.pipe(metal, v3(-0.35,-0.21,0), v3(0.35,-0.21,0),0.18,{tint:pal.steel});
     for (const z of [-.14,.14]) {
       ub.pipe(metal, v3(0,-.08,z), v3(0,-1.08,z), .094, { tint:pal.steel });
     }
@@ -1368,7 +1387,7 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   ub.build(leg);
 
   const piston = new THREE.Mesh(
-    ensureWhiteVertexColors(new THREE.CylinderGeometry(0.08, 0.08, 0.96, 12)),
+    ensureWhiteVertexColors(new THREE.CylinderGeometry(tandem ? 0.14 : 0.08, tandem ? 0.14 : 0.08, 0.96, 12)),
     chrome
   );
   leg.add(piston);
@@ -1414,6 +1433,10 @@ function buildGearOleoBlock({ mats, pal }: BlockBuildContext, tandem = false): B
   wheelWrap.add(wheels);
   const trailer = tandem ? wheels.clone() : null;
   if (trailer) {
+    const boot = new PartBatch(1.5);
+    chamferBox(boot, armor, [0.39,0.62,0.44],0.08,{pos:[0,0.29,0],tint:pal.secondary});
+    boot.pipe(metal, v3(-0.235,0.12,0), v3(0.235,0.12,0),0.155,{tint:pal.steel});
+    boot.build(foot);
     wheels.position.z = -.49;
     trailer.position.z = .49;
     wheelWrap.add(trailer);

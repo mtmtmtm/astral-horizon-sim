@@ -50,7 +50,12 @@ export type BlockTypeId =
   | 'engine-kiln'
   | 'engine-trunnion'
   | 'wing-delta'
-  | 'gear-bogie';
+  | 'gear-bogie'
+  | 'wing-carrier'
+  | 'wing-shield'
+  | 'cockpit-bulwark'
+  | 'hull-cluster'
+  | 'hull-beacon';
 
 export interface BlockDefinition {
   id: BlockTypeId;
@@ -364,6 +369,31 @@ export const BLOCK_CATALOG: readonly BlockDefinition[] = [
     tagline: 'Four-wheel truck · reinforced landing pad [G / U]',
     massTons: 2.7, perf: { gearStrength: 1.4 }, swatch: '#d79436',
   },
+  {
+    id: 'wing-carrier', category: 'aero', code: 'AE-05', name: 'Carrier Fold Wing',
+    tagline: 'Folds 90° upward on a hydraulic hinge [J]',
+    massTons: 3.8, perf: { glideLift: 0.55, rcsBonus: 0.06 }, swatch: '#ffbc52',
+  },
+  {
+    id: 'wing-shield', category: 'aero', code: 'AE-06', name: 'Shield Wing',
+    tagline: 'Slides and rotates into a vertical side panel [J]',
+    massTons: 3.1, perf: { glideLift: 0.29, rcsBonus: 0.04 }, swatch: '#91a5b5',
+  },
+  {
+    id: 'cockpit-bulwark', category: 'command', code: 'CMD-04', name: 'Bulwark Bridge',
+    tagline: 'Low armored bow · twin recessed windows · chin guard',
+    massTons: 10.2, isCommand: true, perf: { rcsBonus: 0.16 }, swatch: '#758593',
+  },
+  {
+    id: 'hull-cluster', category: 'hull', code: 'HL-15', name: 'Quad Collector',
+    tagline: 'Four armored intake tubes · illuminated annular grilles',
+    massTons: 5.2, perf: { fuelCapacity: 0.42 }, swatch: '#d98759',
+  },
+  {
+    id: 'hull-beacon', category: 'hull', code: 'HL-16', name: 'Beacon Prow',
+    tagline: 'Blue sensor array · armored keel and twin runners',
+    massTons: 4.1, perf: { rcsBonus: 0.07 }, swatch: '#53caff',
+  },
 ];
 
 const BLOCK_MAP = new Map<BlockTypeId, BlockDefinition>(BLOCK_CATALOG.map((b) => [b.id, b]));
@@ -451,9 +481,43 @@ const industrialFleet = [
     }),
   },
   {
+    id: 'mastiff',
+    name: 'Mastiff',
+    tagline: 'Armored shuttle · four vertical shield wings · slide WINGS to deploy',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Mastiff', finish: 'yard-steel', wear: 0.32,
+      blocks: [
+        ...run(0, 0, -2, 'cockpit-bulwark', 'hull-mantle', 'reactor-core', 'hull-conduit',
+          'hull-exchanger', 'airbrake-jaw'),
+        ...run(1, 0, -2, 'hull-mantle', 'fuel-tank', 'hull-jack', 'hull-mantle', 'hull-mantle', 'engine-kiln'),
+        ...run(1, -1, -2, 'gear-bogie', 'engine-trunnion', 'hull-mantle', 'engine-trunnion', 'gear-bogie'),
+        ...run(2, 0, -2, 'wing-shield'),
+        ...run(2, 0, 2, 'wing-shield'),
+      ],
+    }),
+  },
+  {
+    id: 'argent',
+    name: 'Argent',
+    tagline: 'Deep-space hauler · twin quad collectors and an armored spine',
+    create: (): BlockShipBlueprint => ({
+      version: 2, name: 'Argent', finish: 'yard-steel', wear: 0.51,
+      blocks: [
+        ...run(0, 0, -3, 'hull-beacon', 'hull-mantle', 'hull-mantle', 'reactor-core',
+          'hull-conduit', 'hull-exchanger', 'jump-ring'),
+        ...run(0, 1, 0, 'cockpit-foundry', 'hull-jack', 'airbrake-jaw'),
+        ...run(1, 0, -2, 'hull-cluster', 'hull-jack', 'fuel-tank', 'hull-mantle', 'hull-exchanger', 'engine-kiln'),
+        ...run(2, 0, -1, 'hull-mantle', 'fuel-drum', 'fuel-drum', 'hull-conduit', 'engine-main'),
+        ...run(1, -1, -1, 'gear-bogie', 'hull-mantle', 'hull-mantle', 'gear-bogie'),
+        ...run(2, -1, -1, 'engine-trunnion'),
+        ...run(2, -1, 2, 'engine-trunnion'),
+      ],
+    }),
+  },
+  {
     id: 'prospector',
     name: 'Prospector IX',
-    tagline: 'Salvage tug · forked bow, open crane arms and triple thrust',
+    tagline: 'Salvage tug · forked bow and vertical-fold wings',
     create: (): BlockShipBlueprint => ({
       version: 2, name: 'Prospector IX', finish: 'hazard-ochre', wear: .49,
       blocks: [
@@ -463,7 +527,7 @@ const industrialFleet = [
         ...run(2, 0, -5, 'hull-wedge', 'hull-jack', 'hull-truss', 'hull-jack',
           'hull-mantle', 'fuel-drum', 'fuel-drum', 'hull-exchanger', 'engine-main'),
         ...run(3, 0, -2, 'engine-trunnion'),
-        ...run(3, 0, 0, 'wing-sweep'),
+        ...run(3, 0, 0, 'wing-carrier'),
         ...run(3, 0, 2, 'engine-trunnion'),
         ...run(2, -1, -2, 'gear-bogie'),
         ...run(2, -1, 1, 'gear-bogie'),
@@ -491,7 +555,7 @@ const industrialFleet = [
   {
     id: 'longhaul',
     name: 'Longhaul 72',
-    tagline: 'Orbital tanker · four drive bells, exposed cryogenic banks and a raised bridge',
+    tagline: 'Orbital tanker · vertical-fold wings and exposed cryotanks',
     create: (): BlockShipBlueprint => ({
       version: 2, name: 'Longhaul 72', finish: 'argama-pearl', wear: .42,
       blocks: [
@@ -504,7 +568,7 @@ const industrialFleet = [
           'fuel-drum', 'fuel-drum', 'hull-jack', 'hull-conduit', 'engine-main'),
         ...run(2, 0, -3, 'engine-trunnion', 'hull-truss', 'fuel-drum', 'fuel-drum',
           'fuel-drum', 'hull-truss', 'hull-mantle', 'hull-exchanger', 'engine-kiln'),
-        ...run(3, 0, 1, 'wing-sweep'),
+        ...run(3, 0, 1, 'wing-carrier'),
         ...run(3, 0, 3, 'engine-trunnion'),
         ...run(1, -1, -3, 'gear-bogie'),
         ...run(2, -1, 3, 'gear-bogie'),
@@ -865,7 +929,7 @@ export function computeBlockShipSpec(raw?: Partial<BlockShipBlueprint> | null): 
     if (def.isCommand) counts.command++;
     if (b.type === 'engine-main' || b.type === 'engine-kiln') counts.mainEngines++;
     if (b.type === 'engine-vtol' || b.type === 'engine-trunnion') counts.vtolPods++;
-    if (b.type === 'wing-sweep' || b.type === 'wing-delta') counts.wings++;
+    if (b.type.startsWith('wing-')) counts.wings++;
     if (b.type === 'airbrake-jaw') counts.airbrakes++;
     if (b.type === 'fuel-tank' || b.type === 'fuel-drum') counts.fuelTanks++;
     if (b.type === 'gear-oleo' || b.type === 'gear-bogie') counts.gearPods++;

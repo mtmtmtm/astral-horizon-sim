@@ -50,9 +50,13 @@ export interface HangarCallbacks {
 
 type ActivePaletteTab = BlockCategory | 'presets' | 'finish';
 
-export function defaultTestbenchState(): HangarTestbenchState {
+function previewWingPosition(blueprint?: BlockShipBlueprint): number {
+  return blueprint?.blocks.some((b) => b.type === 'wing-shield' || b.type === 'wing-carrier') ? 0 : 1;
+}
+
+export function defaultTestbenchState(blueprint?: BlockShipBlueprint): HangarTestbenchState {
   return {
-    wings: 1,
+    wings: previewWingPosition(blueprint),
     airbrakes: 0.25,
     gear: 1,
     gearMode: 'PADS',
@@ -115,6 +119,7 @@ export class HangarUI {
 
   // Bottom testbench controls
   private wingSlider!: HTMLInputElement;
+  private wingTarget: number | null = null;
   private brakeSlider!: HTMLInputElement;
   private gearSlider!: HTMLInputElement;
   private gimbalSlider!: HTMLInputElement;
@@ -152,7 +157,8 @@ export class HangarUI {
     this.root.hidden = !open;
     if (open && blueprint) {
       this.draftBlueprint = cloneBlueprint(blueprint);
-      this.testbench = defaultTestbenchState();
+      this.testbench = defaultTestbenchState(blueprint);
+      this.wingTarget = null;
       this.toolState = { ...this.toolState, tool: 'place' };
       this.syncToolButtons();
       this.syncTestbenchDom();
@@ -187,6 +193,26 @@ export class HangarUI {
     this.toolState.mirrorX = !this.toolState.mirrorX;
     this.syncToolButtons();
     this.callbacks.onToolStateChange({ ...this.toolState });
+  }
+
+  toggleWingPreview(): void {
+    if (this.testbench.cycleAll) {
+      this.testbench.cycleAll = false;
+      this.testbench.wings = Number(this.wingSlider.value) / 100;
+      this.syncTestbenchDom();
+    }
+    this.wingTarget = (this.wingTarget ?? this.testbench.wings) < 0.5 ? 1 : 0;
+  }
+
+  advanceWingPreview(dt: number): void {
+    if (this.wingTarget === null) return;
+    const remaining = this.wingTarget - this.testbench.wings;
+    this.testbench.wings += Math.sign(remaining) * Math.min(Math.abs(remaining), dt / 1.5);
+    if (this.testbench.wings === this.wingTarget) this.wingTarget = null;
+    const value = Math.round(this.testbench.wings * 100);
+    this.wingSlider.value = String(value);
+    setText(this.wingVal, value + '%');
+    this.callbacks.onTestbenchChange({ ...this.testbench });
   }
 
   syncAnimatedTestbench(wings: number, airbrakes: number, gear: number, gimbalDeg: number): void {
@@ -379,6 +405,7 @@ export class HangarUI {
     };
 
     const w = makeSlider('WINGS [J]', 0, 100, 100, (n) => {
+      this.wingTarget = null;
       this.testbench.wings = n / 100;
       setText(this.wingVal, `${n}%`);
     });
@@ -438,6 +465,7 @@ export class HangarUI {
       this.callbacks.onTestbenchChange({ ...this.testbench });
     });
     this.cycleBtn = button('ah-btn ah-btn--sm', toggles, 'CYCLE', 'Animate all moving parts', () => {
+      this.wingTarget = null;
       this.testbench.cycleAll = !this.testbench.cycleAll;
       this.syncTestbenchDom();
       this.callbacks.onTestbenchChange({ ...this.testbench });
@@ -515,6 +543,12 @@ export class HangarUI {
         preview.loading = 'lazy';
         card.addEventListener('click', () => {
           this.draftBlueprint = cloneBlueprint(model);
+          this.wingTarget = null;
+          if (!this.testbench.cycleAll) {
+            this.testbench.wings = previewWingPosition(model);
+            this.syncTestbenchDom();
+            this.callbacks.onTestbenchChange({ ...this.testbench });
+          }
           this.renderCards();
           this.renderSpecs();
           this.callbacks.onBlueprintPreview(cloneBlueprint(this.draftBlueprint));

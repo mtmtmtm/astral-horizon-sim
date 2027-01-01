@@ -76,6 +76,33 @@ describe('Freeform Block-Grid Spaceship Constructor', () => {
     }
   });
 
+  it.each([
+    ['mastiff', 4],
+    ['longhaul', 2],
+    ['prospector', 2],
+  ] as const)('folds both sides of %s vertically without striking the ground', (id, count) => {
+    const bp = BLOCK_SHIP_PRESETS.find((p) => p.id === id)!.create();
+    expect(computeBlockShipSpec(bp).counts.wings).toBe(count);
+    const { hull, rig } = assembleForTest(bp);
+    rig.poseGear(1, 'PADS', 0, 1);
+    const bounds = (progress: number) => {
+      rig.poseWings(progress);
+      hull.updateMatrixWorld(true);
+      return new THREE.Box3().setFromObject(hull, true);
+    };
+    const flat = bounds(1);
+    const vertical = bounds(0);
+    expect(vertical.max.y).toBeGreaterThan(flat.max.y + 1);
+    expect(vertical.max.x).toBeLessThan(flat.max.x - 3);
+    expect(vertical.min.x).toBeGreaterThan(flat.min.x + 3);
+    for (let i = 0; i <= 20; i++) {
+      const box = bounds(i / 20);
+      expect(box.min.y).toBeCloseTo(flat.min.y, 4);
+      expect(box.max.x).toBeCloseTo(-box.min.x, 4);
+    }
+    expect(bounds(0)).toEqual(vertical);
+  });
+
   it('builds every single block type in BLOCK_CATALOG cleanly with outward-facing winding', () => {
     const bp = {
       version: 2 as const,

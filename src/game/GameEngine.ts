@@ -822,7 +822,10 @@ export class GameEngine {
 
   private onHangarKeyDown = (e: KeyboardEvent): void => {
     if (!this.hangarOpen) return;
-    if (e.code === 'KeyR') {
+    if (e.code === 'KeyJ' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.hangarUI.toggleWingPreview();
+    } else if (e.code === 'KeyR') {
       e.preventDefault();
       this.sound.playUiClick();
       this.hangarUI.rotateSelectedBlock();
@@ -1612,6 +1615,7 @@ export class GameEngine {
     this.camera.zoom = isCockpit ? 1 : Math.max(.1, Math.min(1.12, area.width / height * .763, area.height / height * 1.42));
     this.camera.setViewOffset(width,height,(width-area.left-area.right)*.5,(height-area.top-area.bottom)*.5,width,height);
 
+    this.hangarUI.advanceWingPreview(dt);
     const tb = this.hangarTestbench;
     let wings = tb.wings;
     let airbrakes = tb.airbrakes;

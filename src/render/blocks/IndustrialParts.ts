@@ -113,7 +113,33 @@ export function buildIndustrialHull(type: BlockTypeId, ctx: BlockBuildContext): 
   let impeller: THREE.Group | undefined;
   const b = new PartBatch(2.25);
   const { mats: m, pal: p } = ctx;
-  if (type === 'hull-breaker') {
+  if (type === 'hull-beacon') {
+    b.add(m.mech, casing([1.15, 1.05, -0.91, 0.89], [-1.66, 1, -0.85, 0.55], [-3.33, 0.64, -0.54, 0.22]), {
+      tint: p.frame,
+    });
+    b.add(
+      m.armor,
+      casing(
+        [0.94, 1.12, -0.32, 0.95],
+        [-1.52, 1.05, -0.43, 0.69],
+        [-2.98, 0.72, -0.41, 0.37],
+        [-3.38, 0.56, -0.33, 0.18]
+      ),
+      { tint: p.primary }
+    );
+    b.add(m.mech, casing([-0.21, 0.98, -1.03, -0.51], [-2.73, 0.68, -0.97, -0.37], [-3.16, 0.54, -0.72, -0.28]), {
+      tint: p.steel,
+    });
+    chamferBox(b, m.metal, [1.12, 0.71, 0.3], 0.09, { pos: [0, -0.15, -3.37], tint: p.steel });
+    chamferBox(b, m.void, [0.98, 0.58, 0.11], 0.038, { pos: [0, -0.15, -3.52] });
+    for (let i = 0; i < 4; i++) b.box(m.cyan, [0.81, 0.089, 0.036], { pos: [0, -0.34 + i * 0.127, -3.584] });
+    for (const s of [-1, 1]) {
+      b.beam(m.metal, v3(s * 0.89, 0.69, -1.31), v3(s * 0.48, 0.29, -3.17), 0.062, 0.063, { tint: p.steel });
+      b.pipe(m.metal, v3(s * 0.63, -0.93, -0.22), v3(s * 0.39, -1.02, -3.53), 0.087, { tint: p.frame });
+      b.box(m.warm, [0.097, 0.055, 0.04], { pos: [s * 0.39, -1.02, -3.54] });
+      b.beam(m.armor, v3(s * 0.55, -0.49, -2.5), v3(s * 0.42, -1.03, -2.99), 0.139, 0.158, { tint: p.secondary });
+    }
+  } else if (type === 'hull-breaker') {
     b.add(m.mech, casing([0.83, 0.92, -0.65, 0.6], [-0.88, 0.79, -0.54, 0.4], [-3.42, 0.35, -0.37, -0.1]), {
       tint: p.steel,
     });
@@ -354,6 +380,459 @@ export function buildTrunnion(ctx: BlockBuildContext, mirrored: boolean): BuiltB
   return { group, subEnginePivot: pivot };
 }
 
+/** A bank of concentric ram scoops with separate intake grilles. */
+export function buildCollector(ctx: BlockBuildContext, mirrored: boolean): BuiltBlockResult {
+  const { mats: m, pal: p } = ctx;
+  const side = mirrored ? -1 : 1;
+  const group = new THREE.Group();
+  const b = new PartBatch(3.4);
+  b.add(m.mech, casing([1.17, 1.44, -1.03, 1.09], [-0.42, 1.35, -0.97, 0.96], [-2.13, 1.12, -0.8, 0.8]), {
+    pos: [0.86 * side, 0, 0],
+    tint: p.frame,
+  });
+  for (const row of [-1, 1])
+    for (const col of [0, 1]) {
+      const x = side * (0.39 + col * 1.215);
+      const y = row * 0.61;
+      const z = -2.78 + col * 0.23;
+      b.add(
+        m.armor,
+        latheZ(
+          [
+            [0.44, z],
+            [0.55, z + 0.14],
+            [0.586, z + 0.34],
+            [0.586, 0.79],
+            [0.49, 1.06],
+          ],
+          16
+        ),
+        { pos: [x, y, 0], tint: row > 0 ? p.primary : p.secondary }
+      );
+      for (const at of [z + 0.37, -0.66, 0.51]) {
+        b.add(m.mech, new THREE.CylinderGeometry(0.626, 0.626, 0.19, 16), {
+          pos: [x, y, at],
+          rot: alongZ,
+          tint: p.frame,
+        });
+        b.add(m.metal, new THREE.TorusGeometry(0.619, 0.029, 6, 16), { pos: [x, y, at - 0.09], tint: p.steel });
+      }
+      boltedFlange(b, m, p, 0.531, 0.154, 10, { pos: [x, y, z + 0.06] });
+      b.add(m.void, new THREE.CircleGeometry(0.45, 20), { pos: [x, y, z + 0.02], rot: [0, PI, 0] });
+      for (const r of [0.205, 0.342]) b.add(m.warm, new THREE.TorusGeometry(r, 0.023, 6, 24), { pos: [x, y, z] });
+      b.add(m.metal, new THREE.CylinderGeometry(0.137, 0.158, 0.18, 10), {
+        pos: [x, y, z],
+        rot: alongZ,
+        tint: p.steel,
+      });
+      for (let i = 0; i < 8; i++) {
+        const a = (i * PI) / 4;
+        b.box(m.mech, [0.307, 0.034, 0.05], {
+          pos: [x + Math.cos(a) * 0.287, y + Math.sin(a) * 0.287, z - 0.042],
+          rot: [0, 0, a],
+          tint: p.frame,
+        });
+      }
+      b.pipe(m.metal, v3(x, y + row * 0.596, z + 0.31), v3(x, y + row * 0.596, 0.68), 0.051, { tint: p.steel });
+    }
+  b.build(group);
+  return { group };
+}
+
+export function buildBulwarkBridge(ctx: BlockBuildContext): BuiltBlockResult {
+  const { mats: m, pal: p } = ctx;
+  const group = new THREE.Group();
+  const b = new PartBatch(4.6);
+  b.add(
+    m.mech,
+    casing(
+      [1.24, 2.32, -1.08, 0.77],
+      [-1.59, 2.25, -1.41, 0.86],
+      [-2.62, 1.79, -1.21, 0.44],
+      [-2.83, 1.57, -1.05, 0.32]
+    ),
+    { tint: p.frame }
+  );
+  b.add(
+    m.armor,
+    casing(
+      [1.04, 2.45, -0.82, 1.13],
+      [-0.78, 2.47, -1.03, 1.06],
+      [-1.92, 2.33, -0.99, 0.81],
+      [-2.56, 1.96, -0.87, 0.55],
+      [-2.76, 1.72, -0.69, 0.32]
+    ),
+    { tint: p.primary }
+  );
+  b.add(
+    m.armor,
+    casing([0.95, 1.21, 1.02, 1.19], [-0.93, 1.22, 0.88, 1.11], [-2.54, 0.8, 0.32, 0.59], [-2.9, 0.62, -0.72, 0.22]),
+    { tint: p.secondary }
+  );
+  b.add(m.mech, casing([-0.25, 1.42, -1.57, -1.05], [-2.52, 1.23, -1.54, -0.97], [-3.02, 0.88, -1.28, -0.89]), {
+    tint: p.steel,
+  });
+  b.pipe(m.metal, v3(-0.68, -1.08, -3.01), v3(0.68, -1.08, -3.01), 0.124, { tint: p.steel });
+  for (const s of [-1, 1]) {
+    // Incline the recessed windows with the curve of the bow.
+    const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.19, -s * 0.24, s * 0.32));
+    const center = v3(s * 1.19, -0.18, -2.81);
+    for (const [w, h, d, offset, material, tint] of [
+      [1.05, 1.47, 0.33, 0.03, m.mech, p.frame],
+      [0.96, 1.38, 0.25, -0.05, m.metal, p.steel],
+      [0.82, 1.25, 0.19, -0.12, m.void, 0xffffff],
+      [0.71, 1.12, 0.13, -0.16, m.chrome, 0x112c38],
+    ] as const) {
+      const at = v3(0, 0, offset).applyQuaternion(quat).add(center);
+      chamferBox(b, material, [w, h, d], 0.16, { pos: [at.x, at.y, at.z], quat, tint });
+    }
+    b.box(ctx.spotLensMat, [0.34, 0.069, 0.07], { pos: [s * 0.51, -0.87, -2.928] });
+    b.pipe(m.metal, v3(s * 0.77, -1.08, -3.01), v3(s * 0.55, -1.08, -3.01), 0.15, { tint: p.frame });
+    for (let i = 0; i < 4; i++)
+      b.box(m.void, [0.062, 0.38, 0.1], { pos: [s * (0.13 + i * 0.102), -0.31, -2.893], rot: [0.18, 0, 0] });
+    b.beam(m.metal, v3(s * 1.22, 1.14, 0.88), v3(s * 1.21, 1.068, -0.71), 0.045, 0.047, { tint: p.frame });
+    chamferBox(b, m.mech, [0.57, 0.112, 0.79], 0.036, { pos: [s * 1.58, 1.08, 0.05], tint: p.steel });
+  }
+  b.build(group);
+  return {
+    group,
+    cockpitEyeLocal: v3(0, 0.33, -2.45),
+    headlampLocalPositions: [
+      [-0.51, -0.87, -2.96],
+      [0.51, -0.87, -2.96],
+    ],
+  };
+}
+
+function wingPlates(blade: PartBatch, side: number) {
+  return (outline: Point2[], y: number, h: number, material: THREE.Material, tint: number) => {
+    const bevel = Math.min(h * 0.27, 0.064);
+    blade.add(
+      material,
+      loft(outline, [
+        [y, bevel],
+        [y + bevel, 0],
+        [y + h - bevel, 0],
+        [y + h, bevel],
+      ]),
+      { tint, scale: [side, 1, 1] }
+    );
+  };
+}
+
+/** A sliding spar lets the wing straddle its bearing when parked. */
+export function buildShieldWing(ctx: BlockBuildContext, mirrored: boolean): BuiltBlockResult {
+  const { mats: m, pal: p } = ctx;
+  const side = mirrored ? -1 : 1;
+  const group = new THREE.Group();
+  const base = new PartBatch(3);
+  base.add(
+    m.armor,
+    casing([1.04, 0.72, -0.43, 0.6], [0.55, 0.89, -0.71, 0.89], [-0.73, 0.93, -0.63, 0.77], [-1.22, 0.61, -0.36, 0.41]),
+    { pos: [-side * 0.34, 0, 0], tint: p.secondary }
+  );
+  base.pipe(m.mech, v3(-0.4 * side, 0, 0), v3(0.76 * side, 0, 0), 0.58, { tint: p.frame });
+  base.build(group);
+  const bearing = new THREE.Group();
+  bearing.position.x = 0.79 * side;
+  group.add(bearing);
+  const carriage = new THREE.Group();
+  bearing.add(carriage);
+  const b = new PartBatch(4.7);
+  const plate = wingPlates(b, side);
+  // The upper skin faces outward in the vertical position.
+  plate(
+    [
+      [-2.72, -0.98],
+      [-2.38, -1.41],
+      [0.42, -1.41],
+      [0.73, -0.98],
+      [2.47, -0.74],
+      [2.82, -0.39],
+      [2.82, 0.68],
+      [2.52, 1.04],
+      [-1.91, 1.36],
+      [-2.69, 0.98],
+    ],
+    -0.435,
+    0.862,
+    m.mech,
+    p.frame
+  );
+  plate(
+    [
+      [-2.57, -0.78],
+      [-2.22, -1.29],
+      [0.34, -1.29],
+      [0.82, -0.63],
+      [2.27, 0.33],
+      [2.43, 0.86],
+      [-1.87, 1.22],
+      [-2.57, 0.89],
+    ],
+    0.31,
+    0.218,
+    m.armor,
+    p.primary
+  );
+  plate(
+    [
+      [-2.69, -0.92],
+      [-2.37, -1.31],
+      [-2.09, -1.31],
+      [-2.33, -0.74],
+      [-2.34, 0.54],
+      [-1.96, 1.25],
+      [-2.6, 0.94],
+    ],
+    0.35,
+    0.211,
+    m.armor,
+    p.secondary
+  );
+  plate(
+    [
+      [0.73, -0.83],
+      [2.41, -0.67],
+      [2.71, -0.34],
+      [2.71, 0.56],
+      [2.52, 0.79],
+      [2.35, 0.23],
+    ],
+    0.33,
+    0.149,
+    m.armor,
+    p.secondary
+  );
+  plate(
+    [
+      [-2.48, -0.94],
+      [-2.26, -1.24],
+      [0.31, -1.23],
+      [2.53, -0.39],
+      [2.58, 0.69],
+      [-1.8, 1.22],
+      [-2.54, 0.91],
+    ],
+    -0.48,
+    0.14,
+    m.armor,
+    p.secondary
+  );
+  plate(
+    [
+      [-0.49, -0.46],
+      [0.22, -0.46],
+      [0.35, 0.21],
+    ],
+    0.512,
+    0.08,
+    m.metal,
+    p.steel
+  );
+  b.beam(m.mech, v3(-1.67 * side, 0.532, 1.18), v3(2.21 * side, 0.532, 0.85), 0.048, 0.055, { tint: p.frame });
+  for (let i = 0; i < 3; i++) {
+    chamferBox(b, m.armor, [0.82, 0.83, 0.16], 0.045, {
+      pos: [(-1.86 + i * 0.875) * side, 0, -1.399],
+      tint: p.primary,
+    });
+    b.box(m.metal, [0.03, 0.094, 0.75], { pos: [(-1.88 + i * 0.071) * side, 0.525, 0.58], tint: p.frame });
+  }
+  b.pipe(m.metal, v3(1.62 * side, 0, -0.67), v3(1.62 * side, 0, -0.91), 0.21, { tint: p.steel });
+  b.add(m.void, new THREE.CircleGeometry(0.149, 16), { pos: [1.62 * side, 0, -0.915], rot: [0, PI, 0] });
+  b.box(m.warm, [0.21, 0.08, 0.065], { pos: [-2.05 * side, 0.23, -1.49] });
+  for (const z of [-0.44, 0.44])
+    b.pipe(m.chrome, v3(-2.42 * side, -0.47, z), v3(0.35 * side, -0.47, z), 0.076, { tint: p.steel });
+  b.build(carriage);
+  const poseWing = (open: number) => {
+    const angle = (THREE.MathUtils.smoothstep(open, 0, 1) * PI) / 2;
+    bearing.rotation.z = side * (angle - PI / 2);
+    // Advance the inner tip along the rails before it reaches the hull.
+    carriage.position.x = side * 2.42 * Math.sin(angle) ** 2;
+  };
+  poseWing(1);
+  return { group, poseWing };
+}
+
+/** A fixed shoulder and an outboard panel hinged along the fore-aft axis. */
+export function buildCarrierWing(ctx: BlockBuildContext, mirrored: boolean): BuiltBlockResult {
+  const { mats: m, pal: p } = ctx;
+  const side = mirrored ? -1 : 1;
+  const group = new THREE.Group();
+  const base = new PartBatch(2.5);
+  const hinge = new THREE.Group();
+  hinge.position.set(side * 1.12, 0.31, 0);
+  group.add(hinge);
+  const blade = new PartBatch(3.6);
+  const plate = wingPlates(blade, side);
+
+  base.add(
+    m.armor,
+    casing([1.2, 0.57, -0.2, 0.39], [0.69, 0.86, -0.49, 0.56], [-0.71, 0.86, -0.49, 0.56], [-1.48, 0.43, -0.14, 0.23]),
+    { tint: p.secondary }
+  );
+  stripes(base, ctx, 0, 0.568, -0.56, 1.22);
+  base.pipe(m.metal, v3(hinge.position.x, 0.31, -1.15), v3(hinge.position.x, 0.31, 1.15), 0.158, { tint: p.steel });
+  // Alternating fixed and moving knuckles share a single through-pin.
+  for (let i = -2; i <= 2; i++) {
+    const z = i * 0.415;
+    const fixed = i % 2 === 0;
+    const batch = fixed ? base : blade;
+    const x = fixed ? hinge.position.x : 0;
+    const y = fixed ? hinge.position.y : 0;
+    batch.add(m.mech, new THREE.CylinderGeometry(0.225, 0.225, 0.365, 14), {
+      pos: [x, y, z],
+      rot: alongZ,
+      tint: fixed ? p.frame : p.accent,
+    });
+    batch.box(m.metal, [0.48, 0.23, 0.3], { pos: [x + (fixed ? -0.27 : 0.27) * side, y, z], tint: p.steel });
+  }
+  for (const z of [-1.06, 1.06]) {
+    boltedFlange(base, m, p, 0.245, 0.106, 6, { pos: [hinge.position.x, 0.31, z] });
+  }
+  base.box(m.mech, [0.36, 0.18, 0.25], { pos: [-0.28 * side, 0.59, 0], tint: p.frame });
+  base.build(group);
+
+  // Keep the hinge line clear of the skins even at full deflection.
+  plate(
+    [
+      [0.26, -1.06],
+      [0.86, -0.99],
+      [4.98, 1.34],
+      [5.21, 1.69],
+      [5.21, 2.35],
+      [3.94, 2.24],
+      [0.26, 1.28],
+    ],
+    -0.163,
+    0.326,
+    m.mech,
+    p.frame
+  );
+  plate(
+    [
+      [0.31, -0.98],
+      [0.81, -0.93],
+      [4.92, 1.4],
+      [4.25, 1.35],
+      [0.31, -0.38],
+    ],
+    0.127,
+    0.104,
+    m.armor,
+    p.primary
+  );
+  plate(
+    [
+      [0.33, -0.27],
+      [1.74, 0.33],
+      [1.96, 1.43],
+      [0.33, 1.03],
+    ],
+    0.137,
+    0.119,
+    m.armor,
+    p.secondary
+  );
+  plate(
+    [
+      [1.85, 0.38],
+      [4.13, 1.4],
+      [4.28, 2.05],
+      [2.08, 1.47],
+    ],
+    0.123,
+    0.1,
+    m.armor,
+    p.primary
+  );
+  plate(
+    [
+      [4.26, 1.44],
+      [4.96, 1.49],
+      [5.18, 1.76],
+      [5.18, 2.31],
+      [4.4, 2.17],
+    ],
+    0.12,
+    0.126,
+    m.armor,
+    p.accent
+  );
+  plate(
+    [
+      [0.78, 1.34],
+      [3.98, 2.19],
+      [3.78, 2.47],
+      [0.89, 1.76],
+    ],
+    -0.1,
+    0.206,
+    m.metal,
+    p.steel
+  );
+  // Exposed lower spar and inspection panels face outward when stowed.
+  plate(
+    [
+      [0.35, -0.82],
+      [2.03, 0.09],
+      [2.13, 1.06],
+      [0.35, 0.41],
+    ],
+    -0.237,
+    0.104,
+    m.armor,
+    p.primary
+  );
+  plate(
+    [
+      [2.15, 0.17],
+      [4.93, 1.53],
+      [4.97, 2.01],
+      [2.28, 1.1],
+    ],
+    -0.235,
+    0.11,
+    m.armor,
+    p.secondary
+  );
+  plate(
+    [
+      [0.34, 0.5],
+      [1.05, 0.75],
+      [1.19, 1.4],
+      [0.34, 1.18],
+    ],
+    -0.243,
+    0.11,
+    m.armor,
+    p.accent
+  );
+  blade.beam(m.metal, v3(0.45 * side, -0.2, 0.55), v3(4.92 * side, -0.2, 2.09), 0.082, 0.09, { tint: p.steel });
+  for (let i = 0; i < 5; i++) {
+    blade.box(m.metal, [0.5, 0.09, 0.075], {
+      pos: [1.27 * side, 0.26, 0.39 + i * 0.137],
+      rot: [0, -side * 0.3, 0],
+      tint: p.frame,
+    });
+  }
+  blade.box(m.mech, [0.3, 0.165, 0.25], { pos: [0.64 * side, 0.293, 0], tint: p.steel });
+  blade.box(m.warm, [0.087, 0.127, 0.43], { pos: [5.21 * side, 0.074, 2.03] });
+  blade.build(hinge);
+
+  const ram = new HydraulicRam(group, m, p, 1.1, 0.094, 1.04, 0.054, p.accent);
+  const anchor = v3(-0.28 * side, 0.665, 0);
+  const eye = new THREE.Vector3();
+  const poseWing = (open: number) => {
+    const fold = 1 - THREE.MathUtils.smoothstep(open, 0, 1);
+    hinge.rotation.z = (side * fold * PI) / 2;
+    hinge.updateMatrix();
+    ram.solve(anchor, eye.set(0.64 * side, 0.337, 0).applyMatrix4(hinge.matrix));
+  };
+  poseWing(1);
+  return { group, poseWing };
+}
+
 export function buildDelta(ctx: BlockBuildContext, mirrored: boolean): BuiltBlockResult {
   const { mats: m, pal: p } = ctx;
   const side = mirrored ? -1 : 1;
@@ -372,19 +851,7 @@ export function buildDelta(ctx: BlockBuildContext, mirrored: boolean): BuiltBloc
   pivot.position.set(0.3 * side, 0.31, 0);
   group.add(pivot);
   const blade = new PartBatch(3.8);
-  const plate = (outline: Point2[], y: number, h: number, material: THREE.Material, tint: number) => {
-    const bevel = Math.min(h * 0.27, 0.064);
-    blade.add(
-      material,
-      loft(outline, [
-        [y, bevel],
-        [y + bevel, 0],
-        [y + h - bevel, 0],
-        [y + h, bevel],
-      ]),
-      { tint, scale: [side, 1, 1] }
-    );
-  };
+  const plate = wingPlates(blade, side);
   plate(
     [
       [0, -0.93],
