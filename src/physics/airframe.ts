@@ -1,6 +1,7 @@
 import { BLOCK_GRID, getBlockDef, type BlockShipBlueprint, type PlacedBlock } from '../core/blockShip.ts';
 import type { Vec3 } from '../core/types.ts';
 import { add, clamp, cross, length, scale } from './orbitalMath.ts';
+import { ThrustLayout } from './thrust.ts';
 
 /** Body axes in metres from the build grid origin. +X right, +Y up, +Z aft. */
 export interface FlightBalance {
@@ -83,6 +84,8 @@ function panel(block: PlacedBlock, open: number) {
 /** Compile stationary mass and planform once. Only moving panels need
  * individual transforms during flight. Tanks drain at equal fill fractions. */
 export class Airframe {
+  readonly drives: ThrustLayout;
+  get hasWings() { return this.wings.length > 0; }
   private readonly fixed = moments();
   private readonly fuel = moments();
   private readonly wings: { block: PlacedBlock; mass: number; lift: number }[] = [];
@@ -91,6 +94,7 @@ export class Airframe {
   private last?: { fuel: number; open: number; efficiency: number; value: FlightBalance };
 
   constructor(blueprint: BlockShipBlueprint) {
+    this.drives = new ThrustLayout(blueprint);
     const hull = moments();
     const planform = new Map<string, Vec3>();
     for (const block of blueprint.blocks) {
@@ -113,10 +117,10 @@ export class Airframe {
     this.body = center(hull);
   }
 
-  sample(fuelFraction: number, wingProgress: number, speed = 0): FlightBalance {
+  sample(fuelFraction: number, wingProgress: number, speed = 0, wingDamage = 0): FlightBalance {
     const fuel = clamp(fuelFraction),
       open = clamp(wingProgress);
-    const efficiency = 1 - smooth(clamp((speed - 350) / 1450));
+    const efficiency = (1 - smooth(clamp((speed - 350) / 1450))) * (1 - clamp(wingDamage));
     if (this.last && this.last.fuel === fuel && this.last.open === open && this.last.efficiency === efficiency) {
       return this.last.value;
     }
@@ -155,6 +159,10 @@ export class Airframe {
  * Saturate pathological long-arm builds within the flight-control envelope. */
 export function liftAngularAcceleration(balance: FlightBalance, lift: number, alpha: number): Vec3 {
   const moment = cross(balance.arm, { x: 0, y: lift * Math.cos(alpha), z: -lift * Math.sin(alpha) });
+  return angularAcceleration(balance, moment);
+}
+
+export function angularAcceleration(balance: FlightBalance, moment: Vec3): Vec3 {
   const a = { x: moment.x / balance.inertia.x, y: moment.y / balance.inertia.y, z: moment.z / balance.inertia.z };
   return scale(a, 1 / Math.max(1, length(a) / 1.65));
 }

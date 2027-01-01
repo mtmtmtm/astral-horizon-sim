@@ -276,7 +276,14 @@ export interface ShipState {
   horizontalSpeed: number; // Tangential speed relative to planet (m/s)
   speed: number; // |velocity| (m/s)
   atmosphericDensity: number; // kg/m^3 at current altitude
+  atmosphereGas: string;
+  airTemperature: number; // K, zero in vacuum
+  staticPressure: number; // ambient Pa
+  nozzleEfficiency: number; // fraction of vacuum specific impulse
   dynamicPressure: number; // 0.5 * rho * v^2 (Pa)
+  peakDynamicPressure: number; // Pa since launch
+  wingDamage: number; // fraction of wing lift lost
+  thrustOffset: number | null; // shortest distance from CG to resultant thrust line, m
   mach: number; // Atmospheric Mach number (0 in vacuum)
   aoaDeg: number; // Aerodynamic angle of attack in degrees (0 in vacuum/landed)
   liftG: number; // Aerodynamic lifting acceleration in Earth g's

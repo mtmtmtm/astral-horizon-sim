@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { BLOCK_SHIP_PRESETS, placeBlockOnBlueprint } from '../core/blockShip.ts';
 import { Airframe } from './airframe.ts';
+import { atmosphereAt, dynamicPressure, WING_LIMIT } from './atmosphere.ts';
+import { ThrustLayout } from './thrust.ts';
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
 import { RUNWAY, runwayCoordinates, runwayDirection, runwayFrame } from '../core/runway.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
@@ -21,6 +23,90 @@ const neutral: FlightInput = {
   toggleAutoLand: false, cycleSAS: false, setSAS: null, timeWarpDelta: 0, cycleCamera: false,
   toggleGalaxyMap: false, quickOrbitAssist: false, toggleDocking: false,
 };
+
+describe('static pressure and aerodynamic load', () => {
+  it('separates ambient pressure at rest from the load due to airspeed', () => {
+    const ship = new FlightController(home).getShipState();
+    expect(ship.staticPressure).toBeGreaterThan(90_000);
+    expect(ship.dynamicPressure).toBe(0);
+    const surface = atmosphereAt(home, 0);
+    expect(surface.pressure).toBeCloseTo(surface.rho * 287 * surface.temperature);
+    expect(dynamicPressure(surface.rho, 200)).toBe(4 * dynamicPressure(surface.rho, 100));
+    const high = atmosphereAt(home, home.atmosphereScaleHeight);
+    expect(high.pressure).toBeLessThan(surface.pressure);
+    expect(high.efficiency).toBeGreaterThan(surface.efficiency);
+    expect(high.temperature).toBeLessThan(surface.temperature);
+    const hot = atmosphereAt(getPlanetById('pyros-forge'), 0);
+    expect(hot.gas).not.toBe(surface.gas);
+    expect(hot.pressure).toBeGreaterThan(surface.pressure);
+    expect(atmosphereAt(home, home.atmosphereHeight)).toEqual(atmosphereAt(moon, 0));
+    expect(atmosphereAt(moon, 0)).toMatchObject({ pressure: 0, rho: 0, efficiency: 1 });
+  });
+
+  it('spends more propellant for the same burn in dense air', () => {
+    const burn = (altitude: number) => {
+      const f = new FlightController(home);
+      Object.assign(f['ship'], { landed: false, position: scale(UP, home.radius + altitude), sasMode: 'OFF' });
+      f.step(0.2, { ...neutral, setThrottle: 1 });
+      return 1 - f.getShipState().fuel;
+    };
+    const vacuum = burn(150000);
+    expect(burn(500) / vacuum).toBeCloseTo(1 / atmosphereAt(home, 500).efficiency, 3);
+  });
+});
+
+describe('engine layout and thrust moments', () => {
+  const base = BLOCK_SHIP_PRESETS.find(p => p.id === 'starter-core')!.create();
+  const cg = { x: 0, y: 0, z: 0 };
+  const right = { id: 'right', type: 'engine-main', x: 1, y: 0, z: 2, rotY: 0 } as const;
+  const left = { ...right, id: 'left', x: -1 };
+  const pod = { ...right, type: 'engine-trunnion', z: 0 } as const;
+
+  it('centers paired engines and trims an offset CG without changing net power', () => {
+    const layout = new ThrustLayout({ ...base, blocks: [left, right] });
+    expect(layout.solve(cg, 50, 0, 0).offset).toBe(0);
+    const shifted = { ...cg, x: 0.2 };
+    const raw = layout.solve(shifted, 50, 0, 0);
+    const trimmed = layout.solve(shifted, 50, 0, 0, true);
+    expect(raw.offset).toBeCloseTo(0.2);
+    expect(trimmed.offset).toBeCloseTo(0);
+    expect(trimmed.force.z).toBeCloseTo(raw.force.z);
+    expect(layout.solve(cg, 0, 0, 0).center).toBeNull();
+  });
+
+  it('uses each bearing, including mixed thrust, reversed jets and pure couples', () => {
+    const layout = new ThrustLayout({ ...base, blocks: [left, pod] });
+    const mix = layout.solve(cg, 10, 5, Math.PI / 2);
+    expect(mix.force.y).toBeCloseTo(5);
+    expect(mix.force.z).toBeCloseTo(-10);
+    expect(mix.moment.z).toBeCloseTo(5 * (1.6 + 1.06));
+    expect(mix.moment.y).toBeCloseTo(-16);
+    expect(layout.solve(cg, 0, 5, Math.PI).force.z).toBeCloseTo(5);
+    const opposing = new ThrustLayout({ ...base, blocks: [left, { ...right, rotY: 2 }] });
+    const couple = opposing.solve(cg, 10, 0, 0);
+    expect(couple.center).toBeNull();
+    expect(couple.moment.y).toBeCloseTo(-16);
+  });
+
+  it('turns under asymmetric power in vacuum and uses RCS to hold attitude with SAS', () => {
+    const run = (assist: boolean, x: number, y: number) => {
+      const f = new FlightController(home);
+      const bp = placeBlockOnBlueprint(base, 'engine-main', x, y, 2, 0, false)!;
+      f.setBlockBlueprint(bp);
+      f.insertIntoQuickOrbit();
+      f.step(0.1, { ...neutral, setSAS: assist ? 'STAB' : 'OFF', setThrottle: 1 });
+      return f.getShipState();
+    };
+    const free = run(false, 1, 0);
+    expect(free.thrustOffset).toBeGreaterThan(0.1);
+    expect(free.angularVelocity.y).toBeGreaterThan(0);
+    expect(run(false, -1, 0).angularVelocity.y).toBeLessThan(0);
+    expect(run(false, 0, 1).angularVelocity.x).toBeLessThan(0);
+    const held = run(true, 1, 0);
+    expect(length(held.angularVelocity)).toBeLessThan(1e-6);
+    expect(length(held.rcsThrust)).toBeGreaterThan(0);
+  });
+});
 
 describe('two-body mechanics', () => {
   it.each([
@@ -642,6 +728,22 @@ describe('lifting-body flight', () => {
     flight.step(0.25, neutral);
     return flight.getShipState();
   }
+
+  it('records peak Q and reduces only exposed wing lift above the load limit', () => {
+    const bp = BLOCK_SHIP_PRESETS[0].create();
+    const flight = glide(0, 700);
+    flight.setBlockBlueprint(bp);
+    Object.assign(flight['ship'], { wingsDeployed: true, wingProgress: 1 });
+    flight.step(0.5, neutral);
+    const s = flight.getShipState();
+    expect(s.peakDynamicPressure).toBeGreaterThan(WING_LIMIT);
+    expect(s.peakDynamicPressure).toBeGreaterThan(s.dynamicPressure);
+    expect(s.wingDamage).toBeGreaterThan(0);
+    const model = new Airframe(bp);
+    expect(model.sample(1, 1, 100, s.wingDamage).span).toBeLessThan(model.sample(1, 1, 100).span);
+    flight.step(0.1, { ...neutral, toggleWings: true });
+    expect(flight.getShipState().wingDamage).toBe(s.wingDamage);
+  });
 
   it('moves the CG toward loaded tanks without moving the wing lift stations', () => {
     const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();

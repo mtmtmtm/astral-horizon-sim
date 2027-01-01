@@ -645,7 +645,7 @@ export class HangarUI {
 
   private renderSpecs(): void {
     const spec = computeBlockShipSpec(this.draftBlueprint);
-    this.balance.setBlueprint(spec.blueprint);
+    this.balance.setBlueprint(spec);
     const c = spec.constants;
 
     const setBar = (key: string, ratio: number, text: string): void => {

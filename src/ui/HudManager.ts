@@ -1,4 +1,5 @@
 import './ui.css';
+import { WING_LIMIT, WING_WARNING } from '../physics/atmosphere.ts';
 import { PHYSICS_CONSTANTS, SHIP_CONSTANTS } from '../core/constants.ts';
 import type {
   CameraMode,
@@ -445,6 +446,9 @@ export class HudManager {
   private twr!: Readout;
   private deltaV!: Readout;
   private atmosphere!: Readout;
+  private gas!: Readout;
+  private peakQ!: Readout;
+  private thrustOffset!: Readout;
   private aero!: Readout;
   private liftOffset!: Readout;
   private heat!: Gauge;
@@ -890,15 +894,18 @@ export class HudManager {
     this.verticalSpeed = new Readout(panel, 'V/S', 'Vertical speed');
     this.horizontalSpeed = new Readout(panel, 'H/S', 'Horizontal speed');
     this.twr = new Readout(panel, 'TWR', 'Thrust-to-weight ratio: above 1 the main engine can lift the ship');
-    this.deltaV = new Readout(panel, 'ΔV', 'Speed change left in the propellant');
-    this.atmosphere = new Readout(panel, 'ATMO / Q', 'Air density in kg/m³ (full panel only) and dynamic pressure');
+    this.deltaV = new Readout(panel, 'ΔV', 'Estimated speed change remaining in vacuum');
+    this.atmosphere = new Readout(panel, 'P / Q', 'Ambient static pressure / dynamic pressure in kPa');
+    this.gas = new Readout(panel, 'AIR', 'Gas mixture, temperature and engine efficiency relative to vacuum');
+    this.peakQ = new Readout(panel, 'MAX Q', 'Peak dynamic pressure. Fold wings above 135 kPa to avoid damage.');
     this.aero = new Readout(
       panel,
       'AERO',
       'Mach number and angle of attack, then lift (full panel only): GLIDE means the hull carries the ship'
     );
     this.liftOffset = new Readout(panel, 'CL / CG', 'Center of lift relative to the center of gravity');
-    for (const { root: row } of [this.atmosphere, this.aero, this.liftOffset]) row.classList.add('ah-row--dense');
+    this.thrustOffset = new Readout(panel, 'CT / CG', 'Distance from the center of gravity to the active thrust line after engine trim');
+    for (const { root: row } of [this.atmosphere, this.gas, this.peakQ, this.aero, this.liftOffset, this.thrustOffset]) row.classList.add('ah-row--dense');
     this.heat = new Gauge(panel, 'HEAT', 'heat', false);
 
     panel = el('div', 'ah-telemetry-group', root);
@@ -1272,14 +1279,26 @@ export class HudManager {
       formatSpeed(ship.orbitalDeltaV),
       ship.fuel < 0.1 ? 'bad' : ship.fuel < 0.25 ? 'warn' : ''
     );
-    const pressure = formatPressure(ship.dynamicPressure);
-    this.atmosphere.set(
-      ship.atmosphericDensity <= 0.0005
-        ? 'VACUUM'
-        : this.layout === 'wide'
-          ? `${formatNumber(ship.atmosphericDensity, 3)} · ${pressure}`
-          : pressure
-    );
+    const loaded = ship.wingsDeployed && ship.dynamicPressure > WING_WARNING;
+    const danger = loaded && ship.dynamicPressure > WING_LIMIT;
+    const pressure = (pa: number) => pa > 0 && pa < 50 ? '<0.1' : formatNumber(pa / 1000, 1);
+    this.atmosphere.set(ship.atmosphericDensity
+      ? `${pressure(ship.staticPressure)} / ${pressure(ship.dynamicPressure)} kPa` : 'VACUUM',
+      danger ? 'bad' : loaded ? 'warn' : '');
+    this.gas.root.hidden = !ship.atmosphericDensity || this.layout !== 'wide';
+    if (!this.gas.root.hidden) {
+      this.gas.set(`${ship.atmosphereGas} · ${Math.round(ship.airTemperature)} K · ${Math.round(ship.nozzleEfficiency * 100)}%`);
+      this.gas.root.title = `Density ${formatNumber(ship.atmosphericDensity, 3)} kg/m³ · Gas, temperature and engine efficiency relative to vacuum`;
+    }
+    this.peakQ.root.hidden = !ship.peakDynamicPressure && !ship.wingDamage;
+    const damage = ship.wingDamage ? ` · WING −${Math.ceil(ship.wingDamage * 100)}%` : '';
+    this.peakQ.set(danger ? 'FOLD WINGS' : formatPressure(ship.peakDynamicPressure) + damage,
+      danger ? 'bad' : ship.wingDamage ? 'warn' : '');
+    this.thrustOffset.root.hidden = ship.thrustOffset == null;
+    if (ship.thrustOffset != null) {
+      const arm = ship.thrustOffset;
+      this.thrustOffset.set(arm < 0.05 ? 'ALIGNED' : arm.toFixed(2) + ' m', arm > 0.25 ? 'warn' : '');
+    }
     this.aero.set(...aeroReading(ship, this.layout === 'wide'));
     const offset = ship.liftOffset;
     this.liftOffset.root.hidden = offset == null;

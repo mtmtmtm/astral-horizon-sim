@@ -1682,7 +1682,7 @@ export class GameEngine {
     this.flightPass.enabled = false;
     this.shipRenderer.group.updateMatrixWorld(true);
     this.camera.updateMatrixWorld(true);
-    this.hangarUI.balance.update(wings, this.shipRenderer.getVerticalOffset(), this.shipRenderer.group.matrixWorld, this.camera, area, isCockpit);
+    this.hangarUI.balance.update(wings, this.shipRenderer.getVerticalOffset(), this.shipRenderer.group.matrixWorld, this.camera, area, isCockpit, syntheticShip);
     this.updateHangarRaycast();
 
     if (this.composer) {
