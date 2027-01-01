@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { BLOCK_SHIP_PRESETS, placeBlockOnBlueprint } from '../core/blockShip.ts';
+import { Airframe } from './airframe.ts';
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
 import { RUNWAY, runwayCoordinates, runwayDirection, runwayFrame } from '../core/runway.ts';
 import { samplePlanetTerrain } from '../core/terrainMath.ts';
@@ -630,6 +632,74 @@ describe('lifting-body flight', () => {
     flight.step(0, neutral);
     return flight;
   }
+
+  function wingTrial(x: number, z: number, assisted = false, altitude = 3000) {
+    const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();
+    const bp = placeBlockOnBlueprint(core, 'wing-carrier', x || 2, 0, z, 0, x === 0)!;
+    const flight = glide(8, 145, 0, altitude);
+    flight.setBlockBlueprint(bp);
+    Object.assign(flight['ship'], { wingsDeployed: true, wingProgress: 1, sasMode: assisted ? 'STAB' : 'OFF' });
+    flight.step(0.25, neutral);
+    return flight.getShipState();
+  }
+
+  it('moves the CG toward loaded tanks without moving the wing lift stations', () => {
+    const core = BLOCK_SHIP_PRESETS.find((p) => p.id === 'starter-core')!.create();
+    const model = new Airframe(core);
+    const empty = model.sample(0, 1);
+    const full = model.sample(1, 1);
+    expect(full.massTons - empty.massTons).toBeCloseTo(2.5);
+    expect(full.cg.z).toBeGreaterThan(empty.cg.z);
+    expect(full.cl).toEqual(empty.cl);
+    expect(full.loadingFactor).toBeLessThan(empty.loadingFactor);
+    expect(full.span).toBe(0);
+    expect(full).toEqual(model.sample(1, 0));
+  });
+
+  it('tracks the lift and inertia of folding wings in the hangar and flight model', () => {
+    const model = new Airframe(BLOCK_SHIP_PRESETS.find((p) => p.id === 'mastiff')!.create());
+    const folded = model.sample(1, 0);
+    const open = model.sample(1, 1);
+    expect(folded.span).toBe(0);
+    expect(open.span).toBe(1);
+    expect(open.massTons).toBeCloseTo(folded.massTons);
+    expect(open.inertia.z).toBeGreaterThan(folded.inertia.z);
+    expect(open.cl.z).toBeLessThan(folded.cl.z);
+    expect(open.arm.x).toBeCloseTo(0);
+    expect(model.sample(1, 1, 2000).span).toBe(0);
+  });
+
+  it('pitches up with forward wings and down with aft wings, with less drift under STAB', () => {
+    const forward = wingTrial(0, -2);
+    const aft = wingTrial(0, 2);
+    expect(forward.liftOffset).toBeLessThan(0);
+    expect(aft.liftOffset).toBeGreaterThan(0);
+    expect(forward.angularVelocity.x).toBeGreaterThan(0.1);
+    expect(aft.angularVelocity.x).toBeLessThan(-0.1);
+    expect(aft.angularVelocity.z).toBeCloseTo(0);
+    expect(Math.abs(wingTrial(0, 2, true).angularVelocity.x)).toBeLessThan(Math.abs(aft.angularVelocity.x));
+  });
+
+  it('rolls toward the missing wing and produces no aerodynamic torque in vacuum', () => {
+    const right = wingTrial(2, 0);
+    const left = wingTrial(-2, 0);
+    expect(right.angularVelocity.z).toBeGreaterThan(0.1);
+    expect(left.angularVelocity.z).toBeCloseTo(-right.angularVelocity.z);
+    const space = wingTrial(2, 0, false, home.atmosphereHeight + 10000);
+    expect(space.liftOffset).toBeNull();
+    expect(space.liftG).toBe(0);
+    expect(length(space.angularVelocity)).toBeCloseTo(0);
+  });
+
+  it('keeps wingless lift unchanged when toggling the deployment control', () => {
+    const flight = glide(8, 145);
+    flight.setBlockBlueprint(BLOCK_SHIP_PRESETS.find((p) => p.id === 'argent')!.create());
+    const initial = flight.getShipState().liftG;
+    expect(initial).toBeGreaterThan(0);
+    Object.assign(flight['ship'], { wingsDeployed: true, wingProgress: 1 });
+    flight.step(0, neutral);
+    expect(flight.getShipState().liftG).toBeCloseTo(initial);
+  });
 
   it('balances ballistic drag against local gravity at altitude and has no terminal speed in vacuum', () => {
     const low = ballisticTerminalSpeed(home, 1_000);

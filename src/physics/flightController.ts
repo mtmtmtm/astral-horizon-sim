@@ -1,6 +1,7 @@
 import { RUNWAY, runwayCoordinates, runwayDirection, runwayFrame, type RunwayFrame } from '../core/runway.ts';
 import { PHYSICS_CONSTANTS as P, SHIP_CONSTANTS as S } from '../core/constants.ts';
 import {
+  BOUNDED_STAT_LIMITS,
   computeShipSpec,
   DEFAULT_SHIP_CONFIG,
   type EffectiveShipConstants,
@@ -24,6 +25,7 @@ import {
   sampleSurfaceNormal, scale, unit, UP,
 } from './orbitalMath.ts';
 import { OrbitalTraffic, type StationPose } from './orbitalTraffic.ts';
+import { Airframe, liftAngularAcceleration, type FlightBalance } from './airframe.ts';
 
 interface StepResult {
   justLanded: boolean;
@@ -76,7 +78,7 @@ function initialState(planet: PlanetDef, traffic: OrbitalTraffic, landed: boolea
     takeoffSmokeIntensity: 0,
     sasMode: landed ? 'SURFACE_LEVEL' : 'STAB', landed,
     altitudeASL: 0, altitudeAGL: 0, verticalSpeed: 0, horizontalSpeed: 0, speed: 0,
-    atmosphericDensity: 0, dynamicPressure: 0, mach: 0, aoaDeg: 0, liftG: 0,
+    atmosphericDensity: 0, dynamicPressure: 0, mach: 0, aoaDeg: 0, liftG: 0, liftOffset: null,
     reentryHeat: 0, gForce: 0, twr: 0, orbitalDeltaV: 0,
     surfaceNormal: { ...UP }, terrainSlopeDeg: 0, distanceToPad: Infinity, suicideBurnAltitude: 0,
     lastTouchdownSpeed: 0, landingScore: null,
@@ -118,6 +120,7 @@ function sasTarget(s: ShipState, radial: Vec3, level: Vec3): Quat | null {
 function updateAttitude(
   s: ShipState, radial: Vec3, dt: number, input?: FlightInput, level = radial, dockingTarget?: Quat,
   rho = 0, localGravity = 0, c: EffectiveShipConstants = DEFAULT_CONSTANTS,
+  balance?: FlightBalance,
 ) {
   const manual = input && !s.autoLandAssist && (input.pitch || input.yaw || input.roll);
   // Manual steering while airborne releases auto-tracking SAS locks into STAB
@@ -143,8 +146,8 @@ function updateAttitude(
     }
     if (manual) desired.y = input.yaw * c.MAX_ANGULAR_RATE;
   }
-  // Let the fin follow the airflow through a bank. Pitch tends gently toward
-  // glide trim, yielding to pilot commands and all explicit tracking modes.
+  // Let the fin follow the airflow through a bank. With SAS off, the
+  // airframe's actual lift moment governs pitch.
   let stability = 0;
   if (rho > 0 && input && !s.landed && !s.hoverAssist && (s.sasMode === 'STAB' || s.sasMode === 'OFF')) {
     const vFwd = dot(s.velocity, rotate(s.orientation, FORWARD));
@@ -156,19 +159,41 @@ function updateAttitude(
       const turnRate = localGravity * bank / Math.max(vFwd, 30);
       desired.y = stability * clamp(turnRate - 1.8 * slip, -0.55, 0.55);
     }
-    if (!input.pitch) {
+    if (!input.pitch && (!balance || s.sasMode === 'STAB')) {
       const response = 0.78 - 0.66 * smoothStep((vFwd - 350) / 1_000);
-      desired.x = stability * clamp((0.14 - alpha) * response, -0.18, 0.18);
+      // STAB estimates the angle needed to support weight at the current
+      // dynamic pressure, leaving a margin below the stall.
+      const loading = 0.5 * rho * vFwd ** 2 * 0.001 * liftScale(c, balance);
+      const trimAlpha = balance
+        ? Math.asin(clamp((localGravity / Math.max(loading, 0.1) - 0.16) / 3.8, 0.01, 0.28))
+        : 0.14;
+      desired.x = stability * clamp((trimAlpha - alpha) * response, -0.18, 0.18);
     }
   }
   const damping = !input && !dockingTarget ? 3
     : !manual && !s.autoLandAssist && s.sasMode === 'OFF' && !s.landed ? 0.15 + 4 * stability : 10;
+  // A load displaced from the CG turns the ship without firing any jets.
+  // STAB trims most of that disturbance. Tracking modes request full trim,
+  // subject to the same actuator budget as steering.
+  let aeroStep = zero();
+  let trim = 0;
+  if (balance && rho > 0 && !s.landed) {
+    const { lift, alpha } = aerodynamicForce(s.velocity, rho, s, c, balance);
+    aeroStep = scale(liftAngularAcceleration(balance, lift, alpha), dt);
+    trim = dockingTarget || s.hoverAssist || s.autoLandAssist ? 1
+      : s.sasMode === 'OFF' ? 0 : s.sasMode === 'STAB' ? 0.72 : 1;
+  }
   const change = add(desired, scale(s.angularVelocity, -1));
   const maxStep = c.RCS_ANGULAR_ACCEL * dt;
-  const delta = scale(change, Math.min(1 - Math.exp(-damping * dt), maxStep / (length(change) || 1)));
-  s.angularVelocity = add(s.angularVelocity, delta);
+  const command = difference(scale(change, 1 - Math.exp(-damping * dt)), scale(aeroStep, trim));
+  const delta = scale(command, Math.min(1, maxStep / (length(command) || 1)));
+  s.angularVelocity = add(s.angularVelocity, add(delta, aeroStep));
   s.rcsThrust = scale(delta, 1 / maxStep);
-  const rate = length(s.angularVelocity);
+  let rate = length(s.angularVelocity);
+  if (balance && rate > c.MAX_ANGULAR_RATE) {
+    s.angularVelocity = scale(s.angularVelocity, c.MAX_ANGULAR_RATE / rate);
+    rate = c.MAX_ANGULAR_RATE;
+  }
   if (rate > 1e-12) {
     const halfAngle = rate * dt / 2;
     s.orientation = multiply(s.orientation, {
@@ -196,18 +221,20 @@ function runwayStart(planet: PlanetDef) {
  * departures the pitched main drive supplies the missing lift. */
 function takeoffGuidance(
   s: ShipState, planet: PlanetDef, radial: Vec3, g: number, rho: number, c: EffectiveShipConstants,
+  balance?: FlightBalance,
 ) {
   const frame = runwayFrame(planet);
   const { lateral } = runwayCoordinates(frame, radial);
   const forward = unit(cross(radial, frame.right));
   const speed = dot(s.velocity, forward);
-  const rotationSpeed = rho ? clamp(Math.sqrt(g / (0.0014 * rho * c.GLIDE_LIFT_MUL)), 65, 90) : 75;
+  const availableLift = liftScale(c, balance, 1) / 1.85;
+  const rotationSpeed = rho ? clamp(Math.sqrt(g / (0.0014 * rho * availableLift)), 65, 90) : 75;
   if (speed >= rotationSpeed && s.landed) s.takeoffStage = 'ROTATE';
   const rotation = s.landed ? smoothStep((speed - rotationSpeed) / 22) : 1;
   const pitch = rotation * 0.26;
   const climbPower = clamp((g + 5) / (c.MAIN_ENGINE_ACCEL * Math.sin(0.26)), 0.3, 0.9);
   // Reduce engine power progressively as the wings begin supporting the ship.
-  const wingSupport = smoothStep((0.5 * rho * speed ** 2 - 4000) / 8000) * s.wingProgress;
+  const wingSupport = smoothStep((0.5 * rho * speed ** 2 - 4000) / 8000) * (balance?.span ?? s.wingProgress);
   const power = climbPower + (0.18 - climbPower) * wingSupport;
   s.throttle = TAKEOFF_ROLL_POWER + rotation * (power - TAKEOFF_ROLL_POWER);
   s.wingsDeployed = rho > 0;
@@ -427,6 +454,7 @@ function runwayGuidance(
 function landingGuidance(
   s: ShipState, planet: PlanetDef, radial: Vec3, r: number, headingHint: Vec3 | null,
   target: LandingTargetState | null, deorbitDepth: number, c: EffectiveShipConstants,
+  balance?: FlightBalance,
 ): LandingGuidance {
   const groundRadius = samplePlanetTerrain(planet, radial).collisionRadius;
   const agl = Math.max(0, r - groundRadius - c.GEAR_HEIGHT);
@@ -439,7 +467,7 @@ function landingGuidance(
   const vHoriz = length(drift);
   const speed = length(s.velocity);
   const altitude = r - planet.radius;
-  const aero = aerodynamicForce(s.velocity, density(planet, altitude), s, c).force;
+  const aero = aerodynamicForce(s.velocity, density(planet, altitude), s, c, balance).force;
   const runway = s.gearMode === 'WHEELS' ? runwayFrame(planet) : null;
   const site = runway ? runwayIntercept(runway) : target;
   const approach = site ? siteApproach(s, planet, radial, r, agl, drift, site, aero, c) : null;
@@ -724,9 +752,15 @@ function angleOfAttack(forwardSpeed: number, upSpeed: number) {
   return Math.abs(forwardSpeed) + Math.abs(upSpeed) < 1e-8 ? 0 : Math.atan2(-upSpeed, forwardSpeed);
 }
 
+function liftScale(c: EffectiveShipConstants, balance?: FlightBalance, legacySpan = 0) {
+  const rating = clamp(c.GLIDE_LIFT_MUL * (balance?.loadingFactor ?? 1), ...BOUNDED_STAT_LIMITS.GLIDE_LIFT_MUL);
+  return (1 + 0.85 * (balance?.span ?? legacySpan)) * rating;
+}
+
 /** Return proper acceleration and the signed wing contribution at the same instant. */
 function aerodynamicForce(
   velocity: Vec3, rho: number, ship: ShipState, c: EffectiveShipConstants = DEFAULT_CONSTANTS,
+  balance?: FlightBalance,
 ) {
   const speed = length(velocity);
   if (rho <= 0 || speed < 1e-4) return { force: zero(), lift: 0, alpha: 0 };
@@ -756,8 +790,8 @@ function aerodynamicForce(
     * (1 - 0.9 * stall);
   // Increasing span raises effective area and reduces induced drag. The
   // lifting body still carries the ship with the wings swept aft.
-  const span = smoothStep(wingProgress) * (1 - hypersonic);
-  const loading = q * wing * 0.001 * (1 + 0.85 * span) * c.GLIDE_LIFT_MUL;
+  const span = balance?.span ?? smoothStep(wingProgress) * (1 - hypersonic);
+  const loading = q * wing * 0.001 * liftScale(c, balance, span);
   const limit = 38 - 20 * hypersonic;
   // Dump lift on automatic entry to avoid skipping back out of the atmosphere.
   const lift = limit * Math.tanh(loading * cl * (1 - 0.72 * hypersonic) / limit)
@@ -790,6 +824,7 @@ export class FlightController {
   private planet: PlanetDef;
   private traffic: OrbitalTraffic;
   private shipSpec: ShipSpec;
+  private airframe?: Airframe;
   private clearingPort = false;
   private touchdownBurst = 0;
   private manualWings = false;
@@ -815,6 +850,7 @@ export class FlightController {
   getShipSpec(): ShipSpec { return this.shipSpec; }
 
   setShipConfig(config: Partial<ShipConfig>): ShipSpec {
+    this.airframe = undefined;
     this.shipSpec = computeShipSpec(config);
     this.refreshTelemetry();
     return this.shipSpec;
@@ -822,6 +858,7 @@ export class FlightController {
 
   setBlockBlueprint(blueprint: Partial<BlockShipBlueprint>): BlockShipSpec {
     const blockSpec = computeBlockShipSpec(blueprint);
+    this.airframe = new Airframe(blockSpec.blueprint);
     this.shipSpec = {
       ...this.shipSpec,
       constants: blockSpec.constants,
@@ -1451,7 +1488,9 @@ export class FlightController {
     const c = this.shipSpec.constants;
     const departing = s.takeoffStage && s.takeoffStage !== 'ABORT';
     const rho = density(p, r - p.radius);
-    const departureTarget = departing ? takeoffGuidance(s, p, radial, g, rho, c) : null;
+    const balance = rho && (departing || s.autoLandAssist)
+      ? this.airframe?.sample(s.fuel, s.wingProgress, length(s.velocity)) : undefined;
+    const departureTarget = departing ? takeoffGuidance(s, p, radial, g, rho, c, balance) : null;
     const orbitGuid = s.orbitAssist && !departing ? orbitGuidance(s, p, radial, r, c) : null;
     if (orbitGuid) {
       if (orbitGuid.done) {
@@ -1468,7 +1507,7 @@ export class FlightController {
       s.orbitStage = null;
     }
     const guidance = s.autoLandAssist
-      ? landingGuidance(s, p, radial, r, this.landingHeading, this.landingTarget, this.deorbitDepth, c)
+      ? landingGuidance(s, p, radial, r, this.landingHeading, this.landingTarget, this.deorbitDepth, c, balance)
       : null;
     if (guidance) {
       s.landingStage = guidance.stage;
@@ -1508,10 +1547,12 @@ export class FlightController {
     }
     s.wingProgress = clamp(s.wingProgress + (s.wingsDeployed ? 1 : -1) * dt / 1.5);
     s.airbrakeProgress = clamp(s.airbrakeProgress + (s.airbrakeDeployed ? 1 : -1) * dt / 0.4);
+    const speed = length(s.velocity);
+    const deployed = rho ? this.airframe?.sample(s.fuel, s.wingProgress, speed) : undefined;
     if (s.landingStage !== 'ROLLOUT') {
       updateAttitude(
         s, radial, dt, autoTarget ? undefined : input,
-        guidance?.level ?? (s.landed ? s.surfaceNormal : radial), autoTarget, rho, g, c
+        guidance?.level ?? (s.landed ? s.surfaceNormal : radial), autoTarget, rho, g, c, deployed
       );
     }
     const thrust = docking?.thrust ?? propulsion(s, p, input, radial, r, dt, guidance, orbitGuid?.vtolFraction, c);
@@ -1526,9 +1567,8 @@ export class FlightController {
       s.retroBrake = localFwd < -2;
     }
     const rotating = s.takeoffStage === 'ROTATE';
-    const groundForce = departing && s.landed ? add(thrust, aerodynamicForce(s.velocity, rho, s, c).force) : thrust;
+    const groundForce = departing && s.landed ? add(thrust, aerodynamicForce(s.velocity, rho, s, c, deployed).force) : thrust;
     const lifting = dot(groundForce, radial) > g && s.takeoffStage !== 'ROLL' && s.takeoffStage !== 'ABORT';
-    const speed = length(s.velocity);
     // Pronounced atmospheric reentry heating across upper/mid entry speeds (> 220 m/s)
     const heat = rho > 0 && speed > 220
       ? clamp((rho ** 0.72) * ((speed - 220) ** 2.35) / 2.6e6)
@@ -1584,14 +1624,16 @@ export class FlightController {
     const s = this.ship;
     const p = this.planet;
     const c = this.shipSpec.constants;
-    const force = add(thrust, aerodynamicForce(s.velocity, rho, s, c).force);
+    const balance = rho ? this.airframe?.sample(s.fuel, s.wingProgress, length(s.velocity)) : undefined;
+    const force = add(thrust, aerodynamicForce(s.velocity, rho, s, c, balance).force);
     const accel = add(gravity(s.position, p.mu), force);
     const half = add(s.velocity, scale(accel, dt / 2));
     s.position = add(s.position, scale(half, dt));
     const altitude = length(s.position) - p.radius;
     const endDensity = density(p, altitude);
     const predicted = add(half, scale(accel, dt / 2));
-    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, s, c).force);
+    const endBalance = endDensity ? this.airframe?.sample(s.fuel, s.wingProgress, length(predicted)) : undefined;
+    const endForce = add(thrust, aerodynamicForce(predicted, endDensity, s, c, endBalance).force);
     s.velocity = add(half, scale(add(gravity(s.position, p.mu), endForce), dt / 2));
     s.gForce = length(endForce) / 9.81;
     return altitude;
@@ -1714,12 +1756,15 @@ export class FlightController {
     s.atmosphericDensity = density(p, s.altitudeASL);
     const c = this.shipSpec.constants;
     if (!s.landed && s.atmosphericDensity > 0.0005) {
-      const { alpha, lift } = aerodynamicForce(s.velocity, s.atmosphericDensity, s, c);
+      const balance = this.airframe?.sample(s.fuel, s.wingProgress, s.speed);
+      const { alpha, lift } = aerodynamicForce(s.velocity, s.atmosphericDensity, s, c, balance);
+      s.liftOffset = balance && Math.abs(lift) > 0.01 ? balance.arm.z : null;
       s.mach = s.speed / soundSpeed(p, s.atmosphericDensity);
       s.aoaDeg = s.speed < 5 ? 0 : clamp(alpha * 180 / Math.PI, -180, 180);
       s.liftG = Math.abs(lift) / 9.81;
     } else {
       s.mach = s.aoaDeg = s.liftG = 0;
+      s.liftOffset = null;
     }
     const exhaust = p.landable && s.altitudeAGL < 85
       ? (1 - s.altitudeAGL / 85) * clamp(s.throttle * 1.15 + s.vtolThrottle * 1.1) : 0;

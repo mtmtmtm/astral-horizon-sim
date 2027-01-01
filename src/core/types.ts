@@ -280,6 +280,7 @@ export interface ShipState {
   mach: number; // Atmospheric Mach number (0 in vacuum)
   aoaDeg: number; // Aerodynamic angle of attack in degrees (0 in vacuum/landed)
   liftG: number; // Aerodynamic lifting acceleration in Earth g's
+  liftOffset: number | null; // Longitudinal CL relative to CG in metres (+aft), null without lift
   reentryHeat: number; // 0..1 thermal glow intensity
   gForce: number; // Felt proper acceleration in Earth g's
   twr: number; // Local Thrust-to-Weight Ratio (max main accel / local g)

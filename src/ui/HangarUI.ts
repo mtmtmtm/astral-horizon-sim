@@ -13,6 +13,7 @@ import {
 } from '../core/blockShip.ts';
 import { FINISH_CATALOG, type FinishId } from '../core/shipConfig.ts';
 import { button, el, setData, setPressed, setText } from './dom.ts';
+import { HangarBalance } from './HangarBalance.ts';
 
 export type HangarCameraPreset = 'overview' | 'bow' | 'chase' | 'profile' | 'belly' | 'cockpit';
 export type HangarToolMode = 'place' | 'delete';
@@ -88,6 +89,7 @@ export function defaultBuildToolState(): HangarBuildToolState {
 export class HangarUI {
   readonly root: HTMLElement;
   readonly viewport: HTMLElement;
+  readonly balance: HangarBalance;
   private readonly callbacks: HangarCallbacks;
 
   private open = false;
@@ -139,6 +141,7 @@ export class HangarUI {
     this.root = el('div', 'ah-hangar', container);
     this.root.hidden = true;
     this.viewport = el('div', 'ah-hangar-viewport', this.root);
+    this.balance = new HangarBalance(this.viewport);
     this.buildTopBar();
     this.buildLeftPanel();
     this.buildRightPanel();
@@ -642,6 +645,7 @@ export class HangarUI {
 
   private renderSpecs(): void {
     const spec = computeBlockShipSpec(this.draftBlueprint);
+    this.balance.setBlueprint(spec.blueprint);
     const c = spec.constants;
 
     const setBar = (key: string, ratio: number, text: string): void => {

@@ -446,6 +446,7 @@ export class HudManager {
   private deltaV!: Readout;
   private atmosphere!: Readout;
   private aero!: Readout;
+  private liftOffset!: Readout;
   private heat!: Gauge;
   private apoapsis!: Readout;
   private timeToApoapsis!: Readout;
@@ -896,7 +897,8 @@ export class HudManager {
       'AERO',
       'Mach number and angle of attack, then lift (full panel only): GLIDE means the hull carries the ship'
     );
-    for (const { root: row } of [this.atmosphere, this.aero]) row.classList.add('ah-row--dense');
+    this.liftOffset = new Readout(panel, 'CL / CG', 'Center of lift relative to the center of gravity');
+    for (const { root: row } of [this.atmosphere, this.aero, this.liftOffset]) row.classList.add('ah-row--dense');
     this.heat = new Gauge(panel, 'HEAT', 'heat', false);
 
     panel = el('div', 'ah-telemetry-group', root);
@@ -1279,6 +1281,12 @@ export class HudManager {
           : pressure
     );
     this.aero.set(...aeroReading(ship, this.layout === 'wide'));
+    const offset = ship.liftOffset;
+    this.liftOffset.root.hidden = offset == null;
+    if (offset != null) {
+      const label = Math.abs(offset) < 0.05 ? 'ALIGNED' : Math.abs(offset).toFixed(2) + (offset > 0 ? ' m AFT' : ' m FWD');
+      this.liftOffset.set(label, offset < -0.05 ? 'warn' : '');
+    }
     this.heat.setLabel(
       `${Math.round(clamp01(ship.reentryHeat) * 100)}%`,
       ship.reentryHeat > 0.65 ? 'bad' : ''

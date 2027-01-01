@@ -779,6 +779,7 @@ export class GameEngine {
     this.hangarBay.setVisible(true);
     this.scene.background = this.hangarBgColor;
     this.touchControls.setVisible(false);
+    this.hangarUI.balance.setFuel(this.flight.getShipState().fuel);
     this.hangarUI.setOpen(true, this.draftBlueprint);
   }
 
@@ -1681,6 +1682,7 @@ export class GameEngine {
     this.flightPass.enabled = false;
     this.shipRenderer.group.updateMatrixWorld(true);
     this.camera.updateMatrixWorld(true);
+    this.hangarUI.balance.update(wings, this.shipRenderer.getVerticalOffset(), this.shipRenderer.group.matrixWorld, this.camera, area, isCockpit);
     this.updateHangarRaycast();
 
     if (this.composer) {
